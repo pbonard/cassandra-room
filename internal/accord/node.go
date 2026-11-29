@@ -401,6 +401,8 @@ const (
 	// stale: the transaction's epoch is older than the replica's
 	// synchronised epoch; the coordinator must use a newer one.
 	stale
+	// insufficient: the replica lacks what a minimal Apply leaves out.
+	insufficient
 )
 
 type preAcceptReq struct {
@@ -471,6 +473,10 @@ type applyReq struct {
 	Txn       *Txn
 	Writes    Writes
 	Result    []byte
+	// Minimal: only the id (Apply.Kind.Minimal): a replica that has the
+	// outcome answers once it applied it; one that does not answers
+	// insufficient, and is sent the full Apply.
+	Minimal bool `json:",omitempty"`
 }
 
 type applyReply struct {

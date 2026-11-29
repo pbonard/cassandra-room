@@ -184,13 +184,17 @@ names, not its class structure.
   the transaction durable once all replicas have applied it (by sending
   `InformDurable` to all of them). If the coordinator crashes before
   finishing — or if a replica misses `InformDurable` — any replica with
-  `Applied && !Durable` runs `ensureDurable` from its progress log (a
-  background ticker every 100 ms by default, home shard first): once all
-  replicas are alive, it broadcasts the full `Apply` outcome to every
-  replica (already-applied replicas treat it as a no-op, while any replica
-  that missed it gets everything it needs to apply from scratch), retrying
-  `Apply` on future ticks until every replica replies `ok`, and then sends
-  `InformDurable` (best-effort) to all replicas (including itself).
+  `Applied && !Durable` runs `ensureDurable` from its progress log (when
+  it falls due in the progress log's timer queue, home shard first). Like
+  accord's CheckStatus then Propagate (Apply `Minimal`, then `Maximal`),
+  it first sends every replica a minimal `Apply` carrying only the id: a
+  replica that already has the outcome answers once it has applied it,
+  and one that missed it answers `insufficient` and only then gets the
+  full `Apply` (everything it needs to apply from scratch). Once every
+  replica has replied `ok`, it sends `InformDurable` (best-effort) to all
+  replicas (including itself); otherwise it retries when next due. A
+  replica known to be down delays only this last step: the replicas that
+  are up still get the outcome.
 
     **Home shard and delay (`homeDelay`):** the **home key** is `keys[0]`
     (the first partition key in `txn.Keys`), and the **home shard** is the replica set
@@ -248,12 +252,23 @@ names, not its class structure.
   the client (stale-epoch/barrier refusals retry automatically with a new
   `TxnID`); if it crashed, the client sees a disconnect or timeout. Either
   way the transaction never ran, so retrying is safe.
-- **Progress log** (`SimpleProgressLog`) finds stalled transactions:
+- **Progress log** (`DefaultProgressLog`) finds stalled transactions:
   - an undecided command left untouched;
-  - a stable command waiting on a dependency.
+  - a stable command waiting on a dependency;
+  - an applied command not yet durable (see Execute).
 
   It first fetches the outcome from other replicas (`FetchData`,
   `Propagate`), and recovers the transaction when nobody has finished it.
+  It is a timer queue, as in accord: each command is queued at the time it
+  next needs looking at (its stall, its truncation after `RetainApplied`,
+  or its tombstone's expiry), and requeued whenever it changes. A tick
+  (every `ProgressInterval`) looks only at the commands due, never at
+  every command the node keeps. A stall that waits on a live coordinator
+  is looked at again every tenth of `RecoverAfter`, as it is due sooner
+  once that coordinator goes down. The sweeps that depend on the
+  redundancy and majority bounds (forgetting records, dropping local
+  dependencies) run when those bounds move, as accord cleans up when
+  `RedundantBefore` changes.
 - **Ephemeral reads** (`CoordinateEphemeralRead`): a single-key read-only
   transaction is not committed or journaled.
   1. A quorum of every shard reports the writes on the key that are not yet
@@ -618,7 +633,8 @@ names, not its class structure.
   - Accept reaching a newer epoch's replicas;
   - a transaction applied at a quorum whose coordinator stopped before
     reaching the last replica, which never heard of it: the progress log
-    re-sends the outcome to every replica, then marks it durable;
+    sends the full outcome to that replica only (the others get the id),
+    then marks it durable;
   - a dependency recovered by a node that does not know it, on keys it does
     not touch: those shards have no votes for it, which must not count as
     "no fast path" (that invalidated a transaction decided on the fast

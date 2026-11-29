@@ -112,6 +112,7 @@ func (s *store) markRedundantLocked2(id TxnID, ranges []Range) error {
 		s.redundant = addBound(s.redundant, r, id.Timestamp)
 		s.barriers = addBound(s.barriers, r, id.Timestamp)
 	}
+	s.boundsMoved = true
 	c := s.get(id)
 	if c.Txn == nil {
 		c.Txn = &Txn{Kind: SyncPoint, Ranges: ranges}
@@ -133,6 +134,7 @@ func (s *store) markMajority(id TxnID, ranges []Range) {
 		s.majority = addBound(s.majority, r, id.Timestamp)
 		s.barriers = addBound(s.barriers, r, id.Timestamp)
 	}
+	s.boundsMoved = true
 }
 
 // compactMajorityLocked drops the local dependencies of applied commands
@@ -141,19 +143,22 @@ func (s *store) compactMajorityLocked() {
 	if len(s.majority) == 0 {
 		return
 	}
-	for id, c := range s.cmds {
-		if c.Status != Applied || c.LocalDeps == nil || len(c.Keys) == 0 {
-			continue
-		}
-		below := true
-		for _, k := range c.Keys {
-			below = below && id.Timestamp.Less(boundFor(s.majority, k))
-		}
-		if below {
-			c.LocalDeps = nil
-			_ = s.saveLocked(c)
+	for _, c := range s.cmds {
+		s.compactMajorityOneLocked(c)
+	}
+}
+
+func (s *store) compactMajorityOneLocked(c *command) {
+	if len(s.majority) == 0 || c.Status != Applied || c.LocalDeps == nil || len(c.Keys) == 0 {
+		return
+	}
+	for _, k := range c.Keys {
+		if !c.ID.Timestamp.Less(boundFor(s.majority, k)) {
+			return
 		}
 	}
+	c.LocalDeps = nil
+	_ = s.saveLocked(c)
 }
 
 // rangeTopologies returns the shards of a range in every epoch not yet
