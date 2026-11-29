@@ -37,6 +37,8 @@ type simNet struct {
 	// rng draws the network's delays and losses, and the tests' faults
 	// (under mu), from the test's seed.
 	rng *rand.Rand
+	// observe, if set, sees every request sent (under mu).
+	observe func(from, to NodeID, payload []byte)
 }
 
 // up is the failure detector's view: a node crashed is seen down.
@@ -57,6 +59,9 @@ func (t *simTransport) Request(ctx context.Context, to NodeID, payload []byte) (
 	n := nt.nodes[to]
 	fail := nt.down[to] || nt.down[t.from] || nt.cut[[2]NodeID{t.from, to}] || nt.cut[[2]NodeID{to, t.from}] || nt.rng.Float64() < nt.drop
 	wait := time.Duration(nt.rng.Int64N(int64(nt.maxWait) + 1))
+	if nt.observe != nil {
+		nt.observe(t.from, to, payload)
+	}
 	nt.mu.Unlock()
 	if fail || n == nil {
 		select {

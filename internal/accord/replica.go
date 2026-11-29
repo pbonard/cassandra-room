@@ -113,6 +113,9 @@ type command struct {
 	blockedSince time.Time
 	lastChange   time.Time
 	appliedAt    time.Time
+	// dueAt is when the progress log next looks at the command (zero: not
+	// queued).
+	dueAt time.Time
 	// recoveries counts the recoveries this node started without the
 	// command changing since: each waits twice as long as the previous.
 	recoveries int
@@ -157,6 +160,10 @@ type store struct {
 	lastSeq uint64
 	waiters map[TxnID][]TxnID
 	appends int
+	// progress is the progress log's timer queue; boundsMoved: the
+	// redundancy or majority bounds moved since the store was last swept.
+	progress    progressQueue
+	boundsMoved bool
 	// bootstrapRec and syncedRec are the journal records of the bootstrap
 	// points and of the synced epoch.
 	bootstrapRec, syncedRec *Command
@@ -179,6 +186,7 @@ func (s *store) get(id TxnID) *command {
 	if c == nil {
 		c = &command{Command: Command{ID: id}, changed: make(chan struct{})}
 		s.cmds[id] = c
+		s.scheduleLocked(c, s.n.cfg.Now().Add(s.n.cfg.ProgressInterval))
 	}
 	return c
 }
@@ -187,6 +195,7 @@ func (s *store) get(id TxnID) *command {
 func (s *store) saveLocked(c *command) error {
 	c.lastChange = s.n.cfg.Now()
 	c.recoveries = 0
+	s.scheduleLocked(c, c.lastChange.Add(s.n.cfg.ProgressInterval))
 	if s.gc != nil {
 		b, err := json.Marshal(&c.Command)
 		if err != nil {
@@ -651,6 +660,11 @@ func (s *store) apply(ctx context.Context, r *applyReq) (*applyReply, error) {
 		// that set it applied here after this transaction.
 		return &applyReply{Outcome: ok}, s.unlock()
 	}
+	if r.Minimal {
+		if c := s.cmds[r.ID]; c == nil || c.Status < PreApplied {
+			return &applyReply{Outcome: insufficient}, s.unlock()
+		}
+	}
 	c := s.get(r.ID)
 	if c.Status == Invalidated {
 		return &applyReply{Outcome: redundant}, s.unlock()
@@ -720,6 +734,7 @@ func (s *store) maybeExecuteLocked(c *command) {
 		if id, blocked := s.blockerLocked(c, c.owned, &c.skipped); blocked {
 			if c.blockedOn == nil || *c.blockedOn != id {
 				c.blockedOn, c.blockedSince = &id, s.n.cfg.Now()
+				s.scheduleLocked(c, c.blockedSince.Add(s.n.recheck()))
 				if !slices.Contains(s.waiters[id], c.ID) {
 					s.waiters[id] = append(s.waiters[id], c.ID)
 				}
@@ -936,23 +951,31 @@ func (s *store) informDurableLocked2(id TxnID) error {
 // long enough ago (Cleanup): only their outcome and timestamp remain, as
 // they cannot be needed again (CASSANDRA-18365: an erased command is only
 // adopted once it is durably decided everywhere).
+// The progress log does it per command, when due (cleanupLocked); the
+// redundancy and majority bounds rescan the store when they move.
 func (s *store) truncateLocked() {
-	s.forgetLocked()
-	s.compactMajorityLocked()
-	now := s.n.cfg.Now()
-	for _, c := range s.cmds {
-		if c.Status != Applied || !c.Durable || now.Sub(c.appliedAt) < s.n.cfg.RetainApplied {
-			continue
-		}
-		for _, k := range c.owned {
-			f := s.keyLocked(k)
-			if i, found := slices.BinarySearchFunc(f.ids, c.ID, TxnID.Compare); found {
-				f.ids = slices.Delete(f.ids, i, i+1)
-			}
-		}
-		c.Status, c.Txn, c.Deps, c.LocalDeps, c.Writes, c.Result = Truncated, nil, nil, nil, nil, nil
-		_ = s.saveLocked(c)
+	if s.boundsMoved {
+		s.boundsMoved = false
+		s.forgetLocked()
+		s.compactMajorityLocked()
 	}
+	s.compactJournalLocked()
+}
+
+func (s *store) truncateOneLocked(c *command) {
+	for _, k := range c.owned {
+		f := s.keyLocked(k)
+		if i, found := slices.BinarySearchFunc(f.ids, c.ID, TxnID.Compare); found {
+			f.ids = slices.Delete(f.ids, i, i+1)
+		}
+	}
+	c.Status, c.Txn, c.Deps, c.LocalDeps, c.Writes, c.Result = Truncated, nil, nil, nil, nil, nil
+	_ = s.saveLocked(c)
+}
+
+// compactJournalLocked rewrites the journal once it holds many more
+// records than commands.
+func (s *store) compactJournalLocked() {
 	if s.appends > 4*len(s.cmds)+1024 {
 		var all []*Command
 		for _, c := range s.cmds {
@@ -997,12 +1020,14 @@ func (s *store) replay() error {
 		}
 		c := &command{Command: *saved, changed: make(chan struct{}), lastChange: now, appliedAt: now}
 		s.cmds[c.ID] = c
+		s.scheduleLocked(c, now.Add(s.n.cfg.ProgressInterval))
 		s.n.clock.Observe(max(c.ID.HLC, c.ExecuteAt.HLC, c.UniqueHLC))
 		if c.Txn != nil && c.Txn.Kind == SyncPoint && c.Status != Invalidated {
 			for _, r := range c.Txn.Ranges {
 				s.barriers = addBound(s.barriers, r, c.ID.Timestamp)
 				if c.Redundant {
 					s.redundant = addBound(s.redundant, r, c.ID.Timestamp)
+					s.boundsMoved = true
 				}
 			}
 		}
@@ -1190,56 +1215,72 @@ func (s *store) ephemeralRead(ctx context.Context, r *ephemeralReq) (*ephemeralR
 // path again: it is recovered and invalidated.
 func (s *store) forgetLocked() {
 	now := s.n.cfg.Now()
-	for id, c := range s.cmds {
-		terminal := c.Status == Applied || c.Status == Invalidated || c.Status == Truncated
-		var drop bool
-		switch {
-		case c.Status == NotDefined && c.Promised.IsZero() && len(c.Keys) > 0 && len(s.redundant) > 0 && s.belowRedundantLocked(id, c.Keys):
-			drop = true // a placeholder for a dependency made redundant
-		case !terminal && !c.Status.decided() && c.ID.Kind != SyncPoint && len(c.Keys) > 0 && len(s.redundant) > 0 && s.belowRedundantLocked(id, c.Keys):
-			// Undecided below the redundancy bound: had it been a dependency
-			// of the durable sync point, that sync point could not have
-			// applied here before it. So it never commits: invalidated here.
-			c.Status = Invalidated
-			_ = s.saveLocked(c)
-		case !terminal:
-		case c.Txn != nil && c.Txn.Kind == SyncPoint:
-			// A sync point superseded by a newer redundancy bound on every
-			// one of its ranges.
-			drop = len(s.redundant) > 0
-			for _, r := range c.Txn.Ranges {
-				newer := false
-				for _, b := range s.redundant {
-					if b.R == r && id.Timestamp.Less(b.TS) {
-						newer = true
-					}
-				}
-				drop = drop && newer
-			}
-		case len(s.redundant) > 0 && len(c.Keys) > 0 && s.belowRedundantLocked(id, c.Keys):
-			// RedundantBefore: every replica applied it (or it never
-			// committed); it can never be needed again.
-			drop = true
-		case s.n.cfg.DurabilityRanges == nil:
-			// Without durability rounds: forget truncated or invalidated
-			// records after a retention period.
-			drop = (c.Status == Truncated || c.Status == Invalidated) && now.Sub(c.lastChange) >= s.n.cfg.TombstoneRetention
-		}
-		if !drop {
-			continue
-		}
-		for _, k := range c.owned {
-			if f := s.keys[keyString(k)]; f != nil {
-				if i, found := slices.BinarySearchFunc(f.ids, id, TxnID.Compare); found {
-					f.ids = slices.Delete(f.ids, i, i+1)
+	for _, c := range s.cmds {
+		s.forgetOneLocked(c, now)
+	}
+	s.forgetKeysLocked()
+}
+
+// forgetOneLocked forgets c if nothing can need it again (or invalidates
+// it, if undecided below the redundancy bound); it reports whether c was
+// forgotten.
+func (s *store) forgetOneLocked(c *command, now time.Time) bool {
+	id := c.ID
+	terminal := c.Status == Applied || c.Status == Invalidated || c.Status == Truncated
+	var drop bool
+	switch {
+	case c.Status == NotDefined && c.Promised.IsZero() && len(c.Keys) > 0 && len(s.redundant) > 0 && s.belowRedundantLocked(id, c.Keys):
+		drop = true // a placeholder for a dependency made redundant
+	case !terminal && !c.Status.decided() && c.ID.Kind != SyncPoint && len(c.Keys) > 0 && len(s.redundant) > 0 && s.belowRedundantLocked(id, c.Keys):
+		// Undecided below the redundancy bound: had it been a dependency
+		// of the durable sync point, that sync point could not have
+		// applied here before it. So it never commits: invalidated here.
+		c.Status = Invalidated
+		_ = s.saveLocked(c)
+	case !terminal:
+	case c.Txn != nil && c.Txn.Kind == SyncPoint:
+		// A sync point superseded by a newer redundancy bound on every
+		// one of its ranges.
+		drop = len(s.redundant) > 0
+		for _, r := range c.Txn.Ranges {
+			newer := false
+			for _, b := range s.redundant {
+				if b.R == r && id.Timestamp.Less(b.TS) {
+					newer = true
 				}
 			}
+			drop = drop && newer
 		}
-		if s.forgetRecordLocked(id) == nil {
-			delete(s.cmds, id)
-			delete(s.waiters, id)
+	case len(s.redundant) > 0 && len(c.Keys) > 0 && s.belowRedundantLocked(id, c.Keys):
+		// RedundantBefore: every replica applied it (or it never
+		// committed); it can never be needed again.
+		drop = true
+	case s.n.cfg.DurabilityRanges == nil:
+		// Without durability rounds: forget truncated or invalidated
+		// records after a retention period.
+		drop = (c.Status == Truncated || c.Status == Invalidated) && now.Sub(c.lastChange) >= s.n.cfg.TombstoneRetention
+	}
+	if !drop {
+		return false
+	}
+	for _, k := range c.owned {
+		if f := s.keys[keyString(k)]; f != nil {
+			if i, found := slices.BinarySearchFunc(f.ids, id, TxnID.Compare); found {
+				f.ids = slices.Delete(f.ids, i, i+1)
+			}
 		}
 	}
+	if s.forgetRecordLocked(id) != nil {
+		return false
+	}
+	delete(s.cmds, id)
+	delete(s.waiters, id)
+	return true
+}
+
+// forgetKeysLocked forgets the keys with nothing left below the
+// redundancy bound.
+func (s *store) forgetKeysLocked() {
 	// A key with no transactions left whose latest timestamp is below its
 	// redundancy bound is forgotten too: the barrier refuses anything that
 	// timestamp would have ordered.

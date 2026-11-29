@@ -269,27 +269,54 @@ func latest(a, b time.Time) time.Time {
 	return b
 }
 
-// ensureDurable sends an applied transaction's outcome to every replica
-// and, once all have applied it, tells them it is durable (the end of
-// Persist, for a transaction whose coordinator stopped first: a replica
-// that never heard of it would otherwise never apply it). It does nothing
-// while a replica is known to be down: it cannot become durable yet.
+// ensureDurable makes an applied transaction durable, for one whose
+// coordinator stopped before Persist finished (or whose InformDurable this
+// replica missed): a replica that never heard of it would otherwise never
+// apply it. Like accord's progress log (CheckStatus, then Propagate to the
+// replicas behind), it first asks every replica with a minimal Apply (the
+// id alone), which those that have the outcome answer once they applied
+// it, and sends the full outcome only to those without it. Once every
+// replica applied it, it tells them it is durable; not while one is known
+// to be down (those up still get the outcome).
 func (n *Node) ensureDurable(ctx context.Context, req *applyReq) {
 	ats, err := n.applyTopologies(ctx, req.Txn.Keys, req.ID, req.ExecuteAt)
 	if err != nil {
 		return
 	}
 	nodes := ats.applyNodes()
+	all := true
+	var ask []NodeID
 	for _, to := range nodes {
-		if !n.alive(to) {
-			return
+		switch {
+		case to == n.cfg.ID:
+			// Applied here (or the command would not be undurable).
+		case n.alive(to):
+			ask = append(ask, to)
+		default:
+			all = false
 		}
 	}
-	ch := broadcast[applyReply](ctx, n, nodes, mApply, func(NodeID) any { return req })
-	for range nodes {
-		if r := <-ch; r.err != nil || r.reply.Outcome != ok {
-			return
+	minimal := &applyReq{ID: req.ID, ExecuteAt: req.ExecuteAt, Minimal: true}
+	var behind []NodeID
+	ch := broadcast[applyReply](ctx, n, ask, mApply, func(NodeID) any { return minimal })
+	for range ask {
+		switch r := <-ch; {
+		case r.err != nil:
+			all = false
+		case r.reply.Outcome == insufficient:
+			behind = append(behind, r.from)
+		case r.reply.Outcome != ok:
+			all = false
 		}
+	}
+	ch = broadcast[applyReply](ctx, n, behind, mApply, func(NodeID) any { return req })
+	for range behind {
+		if r := <-ch; r.err != nil || r.reply.Outcome != ok {
+			all = false
+		}
+	}
+	if !all {
+		return
 	}
 	for _, to := range nodes {
 		_ = n.send(ctx, to, mInformDurable, &checkStatusReq{ID: req.ID}, nil)
@@ -896,11 +923,13 @@ func (n *Node) awaitDecided(ctx context.Context, id TxnID, keys []Key) error {
 
 // ---- progress log ----
 
-// progressLog looks for stalled transactions (SimpleProgressLog): commands
+// progressLog looks for stalled transactions (DefaultProgressLog): commands
 // not decided long after they were last changed (their coordinator may have
-// failed), and stable commands waiting long on a dependency or for their
-// writes. It fetches what other replicas know, and recovers what nobody
-// completes.
+// failed), stable commands waiting long on a dependency or for their
+// writes, and applied ones not yet applied everywhere. It fetches what
+// other replicas know, recovers what nobody completes, and makes applied
+// transactions durable. Each tick looks only at the commands due
+// (progressLocked).
 func (n *Node) progressLog() {
 	defer n.wg.Done()
 	t := time.NewTicker(n.cfg.ProgressInterval)
@@ -911,60 +940,9 @@ func (n *Node) progressLog() {
 			return
 		case <-t.C:
 		}
-		type stalled struct {
-			id   TxnID
-			txn  *Txn
-			keys []Key
-		}
-		var todo []stalled
-		var undurable []*applyReq
 		now := n.cfg.Now()
-		after := jitter(n.cfg.RecoverAfter)
 		n.s.mu.Lock()
-		for _, c := range n.s.cmds {
-			switch {
-			case c.Status == Applied && !c.Durable && c.ID.Kind != SyncPoint && c.Txn != nil && len(c.Keys) > 0 &&
-				now.Sub(latest(c.appliedAt, c.lastChange)) > 4*n.homeDelay(c.Keys, n.stallAfter(c.ID, after))<<min(c.recoveries, 2):
-				// Applied here but not known applied at every replica: its
-				// coordinator stopped before telling them all (Persist), or
-				// this replica missed that it did. The home shard finishes
-				// the job, the other replicas later if it does not.
-				undurable = append(undurable, &applyReq{ID: c.ID, ExecuteAt: c.ExecuteAt, UniqueHLC: c.UniqueHLC,
-					Deps: c.Deps, Txn: c.Txn, Writes: c.Writes, Result: c.Result})
-				c.lastChange = now
-				c.recoveries++
-			case c.Status == Applied || c.Status == Invalidated || c.Status == Truncated:
-			case c.ID.Kind == SyncPoint && c.Status < PreApplied:
-				// Never recovered: one its coordinator abandoned is
-				// invalidated here after a while (its barrier stays).
-				if now.Sub(c.lastChange) > 10*n.cfg.RecoverAfter {
-					c.Status = Invalidated
-					_ = n.s.saveLocked(c)
-				}
-			case c.blockedOn != nil && now.Sub(c.blockedSince) > n.stallAfter(*c.blockedOn, after):
-				dep := n.s.cmds[*c.blockedOn]
-				var txn *Txn
-				// The keys the dependency is on (never others: a recovery
-				// asking shards the transaction does not touch finds no
-				// votes there and may wrongly invalidate it).
-				keys := depKeys(c.Deps, *c.blockedOn)
-				if dep != nil {
-					txn = dep.Txn
-					if len(keys) == 0 && len(dep.Keys) > 0 {
-						keys = dep.Keys
-					}
-				}
-				if len(keys) == 0 {
-					keys = c.owned
-				}
-				todo = append(todo, stalled{*c.blockedOn, txn, keys})
-				c.blockedSince = now
-			case now.Sub(c.lastChange) > n.homeDelay(c.Keys, n.stallAfter(c.ID, after))<<min(c.recoveries, 4) && (c.Status != NotDefined || !c.Promised.IsZero()) && len(c.Keys) > 0:
-				todo = append(todo, stalled{c.ID, c.Txn, c.Keys})
-				c.lastChange = now
-				c.recoveries++
-			}
-		}
+		todo, undurable := n.s.progressLocked(now)
 		n.s.truncateLocked()
 		n.s.mu.Unlock()
 		for _, req := range undurable {

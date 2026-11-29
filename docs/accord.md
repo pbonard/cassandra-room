@@ -71,9 +71,12 @@ names, not its class structure.
   replica that missed them, and marks the transaction durable once all
   have applied it. If the coordinator stops first, the progress log of a
   replica holding the transaction applied but not durable finishes the
-  job (the home shard's replicas first): it sends the outcome to every
-  replica, which a replica that never heard of the transaction needs, then
-  marks it durable everywhere.
+  job (the home shard's replicas first). Like accord's CheckStatus then
+  Propagate, it first sends every replica a minimal `Apply` (the id
+  alone): a replica that has the outcome answers once it has applied it;
+  one that does not answers `insufficient` and only then gets the full
+  outcome. Once every replica has applied it, it marks it durable
+  everywhere. A replica known to be down delays only the last step.
 - **Recovery** (`Recover`, `BeginRecovery`): any replica's progress log
   recovers a transaction that has stalled: after `RecoverAfter`, or a
   tenth of it once its coordinator is known to be down (`Config.Alive`).
@@ -114,12 +117,23 @@ names, not its class structure.
   not.
 - **Invalidation** (`Invalidate`): AcceptInvalidate at a quorum, then the
   invalidation is committed everywhere.
-- **Progress log** (`SimpleProgressLog`) finds stalled transactions:
+- **Progress log** (`DefaultProgressLog`) finds stalled transactions:
   - an undecided command left untouched;
-  - a stable command waiting on a dependency.
+  - a stable command waiting on a dependency;
+  - an applied command not yet durable (see Execute).
 
   It first fetches the outcome from other replicas (`FetchData`,
   `Propagate`), and recovers the transaction when nobody has finished it.
+  It is a timer queue, as in accord: each command is queued at the time it
+  next needs looking at (its stall, its truncation after `RetainApplied`,
+  or its tombstone's expiry), and requeued whenever it changes. A tick
+  (every `ProgressInterval`) looks only at the commands due, never at
+  every command the node keeps. A stall that waits on a live coordinator
+  is looked at again every tenth of `RecoverAfter`, as it is due sooner
+  once that coordinator goes down. The sweeps that depend on the
+  redundancy and majority bounds (forgetting records, dropping local
+  dependencies) run when those bounds move, as accord cleans up when
+  `RedundantBefore` changes.
 - **Ephemeral reads** (`CoordinateEphemeralRead`): a single-key read-only
   transaction is not committed or journaled.
   1. A quorum of every shard reports the writes on the key that are not yet
@@ -472,7 +486,8 @@ names, not its class structure.
   - Accept reaching a newer epoch's replicas;
   - a transaction applied at a quorum whose coordinator stopped before
     reaching the last replica, which never heard of it: the progress log
-    re-sends the outcome to every replica, then marks it durable;
+    sends the full outcome to that replica only (the others get the id),
+    then marks it durable;
   - a dependency recovered by a node that does not know it, on keys it does
     not touch: those shards have no votes for it, which must not count as
     "no fast path" (that invalidated a transaction decided on the fast
