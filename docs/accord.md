@@ -23,8 +23,36 @@ names, not its class structure.
   transactions about 1 ms apart, which under load ran the clock ahead of
   the wall clock and let a transaction's cells beat ordinary writes made
   just after it.
-- **PreAccept** (`replica.go`, `Commands.preaccept`): If the transaction's TxnID is in the current epoch and newer than every conflicting transaction the replica has seen on those keys, the replica votes to execute it at TxnID. Otherwise, it proposes a later timestamp. It returns the conflicting transactions with lower ids
-  (its dependencies).
+- **Ballots** (`primitives.go`): a `Ballot` is a `Timestamp` (`Epoch`,
+  `HLC`, `Node`) that orders competing coordinators for the same
+  transaction (like a Paxos ballot number). The original coordinator
+  always uses the zero ballot (`Ballot{}`), while any recovery coordinator
+  mints a fresh non-zero ballot from its own clock (`clock.Next(0)` and
+  its node id). Replicas record the highest ballot they have promised
+  (`Promised`) and refuse any `Accept`, `AcceptInvalidate`,
+  `DecideUniqueHlc`, or privileged fast-path commit from a lower
+  ballot—preempting stale coordinators without needing a central counter.
+- **PreAccept** (`replica.go`, `Commands.preaccept`): If the transaction's
+  TxnID is in the current epoch and newer than every conflicting
+  transaction the replica has seen on those keys, the replica votes to
+  execute it at TxnID. Otherwise, it proposes a later timestamp. It
+  returns the conflicting transactions with lower ids (its dependencies).
+
+  Example (replica `n1` already saw writes `T1 (100)` and `T3 (300)` on
+  `acctA`):
+  - **No newer conflict (`T4 (400)`):** `400 > 300`, so `n1` votes to
+    execute `T4` at `400` (`FastVote = true`) and returns dependencies
+    `[T1 (100), T3 (300)]` (everything `< 400`).
+  - **Newer conflict (`T2 (200)` arrived after `T3`):** `200 < 300`, so
+    `n1` refuses the fast path (`FastVote = false`), proposes executing
+    `T2` at `301`, and returns `[T1 (100)]` (everything `< 200`); the
+    subsequent `Accept` round at `301` recomputes dependencies `< 301` and
+    picks up `T3 (300)` too. `T2` is pushed after `T3` because `T3`
+    already arrived without seeing `T2` and may have committed on the fast
+    path; `T2` then executes second and stamps its cells at `301` so its
+    writes supersede `T3`'s (`300`). Because `T2` and `T3` were
+    concurrent, `T3 -> T2` is a valid serial order: every replica ends up
+    with the same sequential result (no lost updates).
 - **Fast path** (`coordinate.go`, `CoordinateTransaction`): if a fast
   quorum of every shard voted for the TxnID, the transaction executes there
   with the merged dependencies of the fast votes. Fast quorums follow
@@ -39,17 +67,51 @@ names, not its class structure.
   was never taken; if recovery cannot reach it, recovery assumes it may
   have voted. As in cassandra-accord `fc4a769`, multi-key transactions
   don't use it.
+
+  Example (replicas `{n0, n1, n2}`, privileged coordinator `n0`, fast
+  quorum = 2 of 3):
+  1. **Fast path on `n0`:** `n0` votes locally (`FastVote = true`), gets a
+     second fast vote from `n1`, and calls `fastCommit` locally under its
+     lock. It succeeds only if `n0.Promised == 0`; if a recovery already
+     promised a higher ballot on `n0`, `n0` aborts the fast path.
+  2. **Recovery reaches `n0` (quorum `{n0, n2}`, ballot `B1 > 0`):**
+     - If `n0` ran `fastCommit` first, `n0` replies `Committed` and
+       recovery finishes executing `T`.
+     - If `Recover(B1)` arrived first, `n0` sets `Promised = B1` and
+       replies `PreAccepted` (undecided). Because `n0` can no longer
+       fast-commit, recovery knows the fast path was never taken and
+       safely invalidates `T`.
+  3. **Recovery cannot reach `n0` (quorum `{n1, n2}`):**
+     - If `n1` voted `FastVote = true` and `n2` voted `FastVote = false`
+       (1 vote against), `n0` might have already fast-committed with `n1`
+       (`n0 + n1 = 2/3`). Recovery assumes `n0` may have voted fast and
+       preserves `T` by proposing it at `TxnID`.
+     - If both `n1` and `n2` voted `FastVote = false` (2 votes against,
+       `2 > 3 - 2`), even assuming `n0` voted fast leaves at most 1 fast
+       vote — not enough for 2 of 3 — so recovery safely invalidates `T`.
 - **Medium path**: if a slow quorum of every shard (but not a fast quorum)
   voted for the TxnID, one Accept round of that proposal commits it, with
   the votes' dependencies. The replicas don't compute new ones. It is off
   for privileged transactions (cassandra-accord `fc4a769`: the medium path
   with coordinator-optimised quorums is not correctly implemented).
-- **Reads** go to the coordinator itself, then to the nearest replicas
-  (same rack, then same data center), as upstream picks read candidates.
-  If none of a shard's read replicas could read (a dependency still
-  recovering, a replica unreachable), the coordinator asks again every
-  50 ms until its deadline: the decision is final, so giving up early only
-  loses the outcome.
+
+  Example (continuing `T2 (200)` and `T3 (300)` on replicas `{n1, n2, n3}` —
+  why `T3` cannot execute before `T2` on `n1` even though `T3` arrived at
+  `n1` first):
+  1. **Why `T2 (200)` still commits at `200`:** `n1` saw `T3` first and
+     voted `FastVote = false` (`301`) for `T2`, but `n2` and `n3` saw `T2`
+     before `T3` and both voted `FastVote = true` (`200`) — a 2-of-3
+     medium quorum. `T2` commits at `200`, and `n1` overwrites its
+     tentative `301` with `200`.
+  2. **What happens when `T3 (300)` tries to commit:** `n1` alone cannot
+     execute `T3`; `T3`'s coordinator must get a quorum (at least 2 of 3),
+     which must include `n2` or `n3`. Both already witnessed `T2 (200)`
+     before `T3 (300)`, so they return `T2 (200)` inside `T3`'s `Deps`.
+  3. **How `T3` is held back on `n1`:** when `T3`'s coordinator sends
+     `Commit(ExecuteAt = 300, Deps = [T1, T2])` to `n1`, `n1` sees
+     `T2 (200) < T3 (300)` in `T3.Deps` and `blockerLocked` holds `T3`
+     back until `T2` finishes applying. All three replicas execute
+     `T2 (200)` first, then `T3 (300)` second.
 - **Slow path** (`Propose`): the coordinator proposes the latest timestamp
   to every replica in an Accept round. The Accept round also recomputes
   dependencies against that timestamp.
@@ -62,21 +124,85 @@ names, not its class structure.
   trip. The remaining replicas are marked `Stable` right after the commit
   quorum succeeds. Any dependencies a recovery adds to a stable decision
   execute after the transaction, so they cannot change its reads.
+
+  Example (`acctA` starts at `$100`; `T1 (100)` withdraws `$100`;
+  `T2 (200)` runs `IF balance >= 100 THEN withdraw 100` with
+  `D1 = [T1 (100)]`):
+  - **Why `Deps` matter on reads:** when `Stable + Read` for `T2 (200)`
+    arrives at `n1`, `n1` must wait for `T1 (100)` to apply before reading
+    `acctA`. Without waiting, `n1` would read stale `100` and `T2` would
+    double-spend; waiting ensures `n1` reads `0` and `T2`'s `IF` is false.
+  - **Why recovery adding a dep later cannot change `n1`'s read:** suppose
+    `T2 (200)` committed on quorum `{n1, n2}` with `D1 = [T1 (100)]`, the
+    coordinator crashes after `n1` reads, and a recovery on `{n2, n3}`
+    discovers another conflicting transaction `T3` on `n3` and produces
+    `D2 = [T1 (100), T3]`. `T3` can never execute before `200` (say at
+    `150`):
+    1. *Before `T2`:* if `T3` had already committed at `150`, its 2-of-3
+       quorum would have intersected `{n1, n2}`, so `T3` would already be
+       in `D1`.
+    2. *After `T2`:* any 2-of-3 quorum for `T3 (150)` must hit `n1` or
+       `n2`, which already recorded `T2 (200)`. Seeing `150 < 200`, they
+       refuse the fast path and push `T3` past `200` (e.g. `201`); at most
+       `n3` alone voted `150`, so `T3` is forced to `ExecuteAt >= 201` (or
+       invalidated).
+
+    Since `T2 (200)` only waits for dependencies with `ExecuteAt < 200`,
+    `n1`'s read with `D1` and recovery's read with `D2` always see the
+    exact same rows.
+- **Reads** happen only **after** `ExecuteAt` and `Deps` are decided —
+  piggybacked on the `Commit` round as `Stable + Read` (`StableThenRead`)
+  to save a round trip. The coordinator picks the nearest replica from
+  cluster topology metadata (`DataCenter` / `Rack`): itself first, then
+  same rack, then same data center, then other data centers (as upstream
+  picks read candidates). That replica waits until all earlier `Deps` have
+  applied locally, then reads the rows and replies. If none of a shard's
+  read replicas could read (a dependency still recovering, a replica
+  unreachable), the coordinator retries the read every 50 ms until its
+  deadline: the decision is already final (the transaction will apply
+  anyway and can no longer be cancelled), so giving up early only loses
+  the outcome for the client. If the deadline still expires, the
+  coordinator returns `ErrTimeout`, but the transaction is **not** rolled
+  back — a replica's progress log later recovers and finishes applying it.
+  From the client's perspective, a timeout can happen either before a
+  quorum agreed (likely invalidated) or after (will finish applying), so
+  there are three client outcomes:
+
+  | Response to client | Meaning | Client action |
+  | --- | --- | --- |
+  | Success | Definitely applied | - |
+  | `ErrInvalidated` / `Unavailable` | Definitely not applied | Safe to retry as-is |
+  | `ErrTimeout` | Unknown (may apply or be invalidated) | Check state or retry with an idempotency key |
 - **Execute** (`ExecuteTxn`, `StableThenRead`): a replica answers a read
   once every dependency that executes earlier has applied. The read
   happens under the store lock, so the command's own writes cannot slip in
   between. The coordinator computes the writes and result
-  (`Agent.Execute`) and applies them everywhere (`Persist`). It answers
-  once a quorum of every shard has applied them, then keeps retrying any
-  replica that missed them, and marks the transaction durable once all
-  have applied it. If the coordinator stops first, the progress log of a
-  replica holding the transaction applied but not durable finishes the
-  job (the home shard's replicas first): it sends the outcome to every
-  replica, which a replica that never heard of the transaction needs, then
-  marks it durable everywhere.
+  (`Agent.Execute`) and applies them everywhere (`Persist`). It returns
+  the result to the client as soon as a majority (`slow path quorum`, e.g. 2 of
+  3) has applied them — even for fast-path transactions —
+  then keeps retrying any remaining replica in the background, and marks
+  the transaction durable once all replicas have applied it (by sending
+  `InformDurable` to all of them). If the coordinator crashes before
+  finishing — or if a replica misses `InformDurable` — any replica with
+  `Applied && !Durable` runs `ensureDurable` from its progress log (a
+  background ticker every 100 ms by default, home shard first): once all
+  replicas are alive, it broadcasts the full `Apply` outcome to every
+  replica (already-applied replicas treat it as a no-op, while any replica
+  that missed it gets everything it needs to apply from scratch), retrying
+  `Apply` on future ticks until every replica replies `ok`, and then sends
+  `InformDurable` (best-effort) to all replicas (including itself).
+
+    **Home shard and delay (`homeDelay`):** the **home key** is `keys[0]`
+    (the first partition key in `txn.Keys`), and the **home shard** is the replica set
+    owning `keys[0]`. For example, for `[acc_1, acc_2]` where `{n1, n2, n3}`
+    own `acc_1` and `{n4, n5, n6}` own `acc_2`, `{n1, n2, n3}` are always
+    the home shard (`1×` delay with jitter) and `{n4, n5, n6}` wait `3×`
+    longer as a backup. Once a home-shard replica finishes and sends `InformDurable`,
+    the non-home replicas stop without doing duplicate work.
 - **Recovery** (`Recover`, `BeginRecovery`): any replica's progress log
-  recovers a transaction that has stalled: after `RecoverAfter`, or a
-  tenth of it once its coordinator is known to be down (`Config.Alive`).
+  recovers a transaction that has stalled: after `RecoverAfter` (default
+  2 s), or `RecoverAfter / 10` (200 ms, at least `ProgressInterval`) once
+  its coordinator is known to be down (`Config.Alive`).
   When a replica recovers an unknown dependency `D`, it only contacts the
   keys where `D` was recorded as a dependency — never unrelated shards.
   Shards that `D` does not touch have no fast-path votes for `D`, and
@@ -112,8 +238,16 @@ names, not its class structure.
   the answer then sees its writes; this matters on tables whose
   conditional statements, or writes, run on Accord while their reads do
   not.
-- **Invalidation** (`Invalidate`): AcceptInvalidate at a quorum, then the
-  invalidation is committed everywhere.
+- **Invalidation** (`Invalidate`): permanently cancels a transaction so it
+  will never execute or write anything (unblocking later transactions
+  waiting on it as a dependency). Recovery gets `AcceptInvalidate` at a
+  slow quorum so no other coordinator can revive it, then commits
+  `Invalidated` everywhere. Recovery only invalidates after proving the
+  transaction never committed. If the original coordinator is still alive,
+  it gets preempted, awaits the outcome, and returns `ErrInvalidated` to
+  the client (stale-epoch/barrier refusals retry automatically with a new
+  `TxnID`); if it crashed, the client sees a disconnect or timeout. Either
+  way the transaction never ran, so retrying is safe.
 - **Progress log** (`SimpleProgressLog`) finds stalled transactions:
   - an undecided command left untouched;
   - a stable command waiting on a dependency.
@@ -152,10 +286,11 @@ names, not its class structure.
     back to an older epoch it already knew, it didn't yet realize it was a
     pending replica for a moving key—so it applied the transaction without
     that key and permanently lost that key's write once it caught up.
-  - **HLC order:** transactions execute in timestamp order (epoch
-    first, then HLC, then node), while their writes are cells timestamped
-    with an HLC alone. Two mechanisms keep the written cells in execution
-    order without changing the SSTable cell format:
+  - **HLC order:** `ExecuteAt` (`{Epoch, HLC, Node}`) decides the order
+    transactions execute in, while Cassandra cells only store a single
+    `int64` HLC (no epoch or node). So writes use a separate cell
+    timestamp, `UniqueHLC` (`>= ExecuteAt.HLC`), to keep written cells in
+    execution order without changing the SSTable cell format:
     1. An execution timestamp exceeds every conflicting one its replicas
        witnessed in HLC too (`mergeMax`, as upstream's
        `Timestamp.mergeMax`).
@@ -164,10 +299,21 @@ names, not its class structure.
        keys (and above any streamed bootstrap bound); the coordinator
        executes and persists with `UniqueHLC = max(ExecuteAt.HLC, MinHLC)`
        (`TimestampWithUniqueHlc` / `ExecuteTxn` in upstream). This covers
-       both an older-epoch transaction taking the slow path at a higher
-       HLC after a newer-epoch fast-path transaction committed, and two
-       slow-path transactions across shards proposing the same microsecond
-       HLC on different nodes.
+       two cases where `T2` executes after `T1` but `T2`'s `ExecuteAt.HLC`
+       is not strictly higher:
+       - **Same HLC across shards (different coordinators, slow path):**
+         `T1` (`{keyA, keyB}`, coordinator `n1`) and `T2` (`{keyA, keyC}`,
+         coordinator `n2`) both take the slow path; `keyB` and `keyC`
+         propose the exact same microsecond (`500`) on different nodes, so
+         on shared `keyA`, `T1` executes at `{1, 500, "n1"}` and `T2` at
+         `{1, 500, "n2"}` (`"n2" > "n1"`). `UniqueHLC` bumps `T2`'s cell
+         timestamp to `501` so it supersedes `T1`'s `500`.
+       - **Lower HLC in a newer epoch (even on one key):** `T1` in Epoch 1
+         takes the slow path at `{1, 500, "n1"}`, while `T2` in Epoch 2
+         (on a node with a slightly slower clock) takes the fast path at
+         `{2, 400, "n2"}`. Because Epoch compares first, `T2` runs after
+         `T1` despite `400 < 500`; `UniqueHLC` bumps `T2`'s cell timestamp
+         to `501` so it does not lose to `T1`'s `500`.
     3. That HLC is decided before any replica applies the transaction
        (`DecideUniqueHlc`): because `UniqueHLC` depends on whichever
        replica answered the read, the original coordinator and a recovery
