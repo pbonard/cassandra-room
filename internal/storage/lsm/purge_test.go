@@ -646,7 +646,7 @@ func TestRecoveredSeqAfterPurge(t *testing.T) {
 // TestTimeWindowRules checks the rules inside past windows: a recent one
 // is compacted until no two of its sstables overlap, without waiting for
 // other compactions; it is then sealed, and late runs landing in it are
-// compacted with each other by UCS, not with the window's sealed shards.
+// compacted with each other (size-tiered by run), not with the window's sealed shards.
 func TestTimeWindowRules(t *testing.T) {
 	hour := time.Hour
 	tbl := &Table{}
@@ -673,7 +673,7 @@ func TestTimeWindowRules(t *testing.T) {
 	require.Nil(t, tbl.pickCompactionLocked())
 	require.False(t, tbl.recentWindows[5])
 	// Late runs land in window 5: not recent, so no whole-window rewrite;
-	// UCS compacts them together once four overlap, without the shards.
+	// they are size-tiered: compacted together once four overlap, without the shards.
 	for range 3 {
 		tbl.files = append(tbl.files, f(5, small, "b", "u"))
 	}
@@ -779,6 +779,26 @@ func TestTimeWindowShardedFlush(t *testing.T) {
 	require.Equal(t, map[int64]int{9: 4, 10: 4}, perWindow)
 	require.Len(t, runs[9], 1, "one run per window")
 	require.Len(t, runs[10], 1)
+
+	// Window 10 is now the newest seen: a second flush cuts its rows into
+	// shards, but not window 9's (late writes), which go to one file.
+	before := map[uint64]bool{}
+	for _, f := range files {
+		before[f.num] = true
+	}
+	for i := uint64(0); i < 400; i++ {
+		w := int64(10 - i%2)
+		cells := []row.Cell{{Column: 1, Timestamp: w*h + 1000 + int64(i), LocalDeletionTime: row.NoDeletionTime, Value: []byte("v")}}
+		require.NoError(t, e.Put(1, tokenKey(i*(math.MaxUint64/400)), row.Append(nil, &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: row.NoTimestamp}, Cells: cells}), NoSync))
+	}
+	require.NoError(t, tbl.Flush())
+	perWindow = map[int64]int{}
+	for _, f := range tableFileList(e, tbl) {
+		if !before[f.num] {
+			perWindow[f.maxTS/h]++
+		}
+	}
+	require.Equal(t, map[int64]int{9: 1, 10: 4}, perWindow)
 }
 
 // TestAggressiveExpiration checks unsafe_aggressive_sstable_expiration: a

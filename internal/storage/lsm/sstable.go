@@ -284,6 +284,7 @@ func writeByWindow(fs vfs.FS, dir string, alloc func() uint64, wo sstable.Writer
 	}
 	shard := 0
 	chains := map[int64]*chain{}
+	var windows windowCap
 	var out []*fileMeta
 	fail := func(err error) ([]*fileMeta, error) {
 		for _, c := range chains {
@@ -321,28 +322,11 @@ func writeByWindow(fs vfs.FS, dir string, alloc func() uint64, wo sstable.Writer
 		if err != nil {
 			return fail(err)
 		}
+		if parts, err = windows.capParts(parts, merger); err != nil {
+			return fail(err)
+		}
 		for _, p := range parts {
 			w := p.Bucket
-			if chains[w] == nil && len(chains) >= maxSegregatedWindows {
-				// Too many windows: share the oldest kept window's run.
-				oldest := int64(math.MaxInt64)
-				for k := range chains {
-					oldest = min(oldest, k)
-				}
-				if w > oldest {
-					// Newer than the oldest kept: replace nothing, co-locate
-					// with the newest window not after it.
-					best := oldest
-					for k := range chains {
-						if k <= w && k > best {
-							best = k
-						}
-					}
-					w = best
-				} else {
-					w = oldest
-				}
-			}
 			c := chains[w]
 			if c == nil {
 				c = &chain{}
@@ -388,6 +372,58 @@ func writeByWindow(fs vfs.FS, dir string, alloc func() uint64, wo sstable.Writer
 // maxSegregatedWindows bounds the windows one flush or compaction writes
 // separate sstables for (ScyllaDB's max_data_segregation_window_count).
 const maxSegregatedWindows = 100
+
+// windowCap caps the windows one write segregates (maxSegregatedWindows):
+// once that many have output, a part of another window joins the newest
+// kept window before it (the oldest kept, if none), so a backfill spanning
+// thousands of windows does not open a file for each.
+type windowCap struct{ kept map[int64]bool }
+
+// capParts maps the parts of one row to kept windows, merging those that
+// land in the same window: a writer takes each key once (two parts of one
+// key in one sstable would not be in increasing order).
+func (c *windowCap) capParts(parts []row.Part, merger Merger) ([]row.Part, error) {
+	if c.kept == nil {
+		c.kept = map[int64]bool{}
+	}
+	out := make([]row.Part, 0, len(parts))
+	for _, p := range parts {
+		w := p.Bucket
+		if !c.kept[w] {
+			if len(c.kept) < maxSegregatedWindows {
+				c.kept[w] = true
+			} else {
+				w = c.nearest(w)
+			}
+		}
+		if i := slices.IndexFunc(out, func(q row.Part) bool { return q.Bucket == w }); i >= 0 {
+			v, err := merger.Merge(nil, out[i].Value, p.Value)
+			if err != nil {
+				return nil, err
+			}
+			out[i].Value = v
+			continue
+		}
+		out = append(out, row.Part{Bucket: w, Value: p.Value})
+	}
+	return out, nil
+}
+
+// nearest returns the newest kept window not after w, or the oldest kept.
+func (c *windowCap) nearest(w int64) int64 {
+	best, oldest := int64(math.MinInt64), int64(math.MaxInt64)
+	found := false
+	for k := range c.kept {
+		oldest = min(oldest, k)
+		if k <= w && (!found || k > best) {
+			best, found = k, true
+		}
+	}
+	if found {
+		return best
+	}
+	return oldest
+}
 
 // writeSharded writes the rows next returns, in key order, to sstables, a
 // new one starting at each shard boundary and, with a positive fragment

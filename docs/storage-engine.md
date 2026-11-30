@@ -399,7 +399,9 @@ With a window (TimeWindowCompactionStrategy's `compaction_window_unit` and
    is split by the window of each cell's write timestamp
    (`row.SplitByTimestamp`; a row deletion goes with its timestamp, and a
    row whose cells fall in several windows is split cell by cell), up to
-   100 windows per write (ScyllaDB's `segregate_by_timestamp`). No sstable
+   100 windows per write (ScyllaDB's `segregate_by_timestamp`; past that,
+   parts join the newest kept window before theirs, and parts of one row
+   landing in one window are merged). No sstable
    holds two windows' data, so each window's sstables expire whole
    together. Files are grouped by the window of their newest data.
 2. **UCS inside each window.** Each window gets its own UCS pick over its
@@ -418,26 +420,47 @@ Windows differ by age. The current window is the newest one ever seen
 - **Recent windows** follow ScyllaDB's `recent_active_windows`: a window is
   recent once it has been the newest, and sealed when the compaction that
   leaves none of its sstables overlapping is picked (or when none overlap).
-  Writes landing in it after that are late data. Sealing does not wait for
-  other compactions; each shard's bucket is compacted on its own, in
-  parallel.
+  Writes landing in it after that are late data. Each shard's bucket is
+  compacted on its own, in parallel. A pick seals the window only if it
+  takes its whole bucket (not the oldest `max_sstables_to_compact`), and
+  not while a UCS compaction of the window, started while it was the
+  newest, still runs (its output may overlap); seals of other buckets do
+  not hold it back.
+- **Which windows are recent:** the windows are recorded when the engine
+  opens, and on every flush, import and pick. A window newer than the
+  newest seen is recent, and so is every window between them (a flush or
+  import can bring several at once, and a skipped window would never be
+  sealed). Recent windows are not kept across restarts: on opening, the
+  newest two are recent (the one before the newest may not have been
+  sealed yet); older ones are taken as sealed, as resealing all of them
+  would rewrite every window with its late runs. Changing the window
+  length (ALTER TABLE) starts over: window numbers of one length mean
+  nothing in another.
 - **Sealed windows are size-tiered.** Late writes reach an old window in
   runs much smaller than a flush (a few percent of each flush). UCS would
   put them all in level 0 (which reaches about three flushes) and merge
   any four overlapping ones regardless of size: a new run with a bigger one
   made of earlier runs, again and again, and with the sealed data itself
   while the window is small. Instead, a sealed window's runs are bucketed
-  as STCS does (0.5 to 1.5 times the bucket's average size), and the
-  overlapping runs of a bucket are compacted once they reach the level-0
-  threshold (4 with T4). Late data thus grows fourfold at each merge and
-  reaches the sealed run only once it is as large. Runs that do not
-  overlap are never merged: a sharded window's seal leaves one run per
-  shard, all of similar size.
+  as STCS does, by density (size over the share of the token space the
+  run covers, so a shard of the sealed data counts as the whole window):
+  0.5 to 1.5 times the bucket's average, and every run below a floor (a
+  sixteenth of the flush size, like STCS's `min_sstable_size`: 16 MiB for
+  256 MiB flushes) in one bucket, so late runs of scattered small sizes
+  still merge. In a bucket, the sstables over a common key are compacted
+  once that key is covered by the level-0 threshold's number of runs (4
+  with T4). Late data thus grows fourfold at each merge and reaches the
+  sealed data only once it is as dense. A late run spanning several
+  sealed shards does not pull them all in, and runs that do not overlap
+  are never merged.
 - **Choosing across windows:** each window's pick is scored by how far it
   is past its threshold (overlap, or runs for a sealed window, over the
   threshold); the highest
   wins, ties going to the newer window, so ingestion never waits for an
   older window's compaction.
+- **Major compaction and cleanup** of several windows are sharded for
+  one window's density (the largest), not all windows' at once, as the
+  output is split by window too.
 - **Sharding keeps whole-file expiry.** Each shard of a window holds only
   that window's timestamps, so a window's shards expire together
   (`fullyExpiredLocked` drops them without reading them). The newest
@@ -470,7 +493,7 @@ the same workload:
 |---|---|---|---|---|
 | ScyllaDB rules (before) | 3.01 | 20.43 | 125 | — |
 | Default (UCS T4 in each window) | 2.86 | 20.44 | 175 | 30 |
-| Sharded (shard targets scaled down) | 3.02 | 20.53 | 721 | 130 |
+| Sharded (shard targets scaled down) | 3.21 | 20.52 | 636 | 136 |
 | + aggressive expiry | 2.86 | 20.44 | 175 | 30 |
 
 With twice the writes per hour: 2.93 against 3.11. With the benchmark's
@@ -478,8 +501,9 @@ earlier setup (hours not aligned on windows, so two windows take writes at
 once, and 0.2 MiB flushes): 1.76 against 2.97. Disk use is the same. More
 sstables remain (late runs in sealed windows wait for three similar
 ones), so a read spanning old windows may check a few more files.
-Sharding costs about 5 % more writes on windows this small (4 MiB cut into
-256 KiB shards); on real windows it splits each window's compactions into
+Sharding costs about 10 % more writes on windows this small (4 MiB cut
+into 256 KiB shards, and a window is not sealed while a compaction from
+when it was the newest still runs); on real windows it splits each window's compactions into
 parallel pieces instead of one large single-threaded one.
 
 ## 9. Purging (M5)
