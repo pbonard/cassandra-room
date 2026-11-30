@@ -179,8 +179,8 @@ events of their own.
 Table compaction options map to the engine: UnifiedCompactionStrategy
 options one to one (scaling_parameters, base_shard_count,
 target_sstable_size, min_sstable_size, sstable_growth, ...);
-TimeWindowCompactionStrategy to the time-window mode (window unit and size,
-unsafe_aggressive_sstable_expiration); SizeTiered and Leveled run as UCS with
+TimeWindowCompactionStrategy to UCS partitioned by time window (window unit
+and size, unsafe_aggressive_sstable_expiration); SizeTiered and Leveled run as UCS with
 T4 and L10. gc_grace_seconds sets the purge horizon. The compression map
 selects the sstables' block compression (validated as Cassandra's
 CompressionParams; see storage-engine.md). Options changed by ALTER TABLE

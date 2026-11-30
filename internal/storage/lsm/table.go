@@ -33,12 +33,16 @@ type Table struct {
 	flushSize float64
 	// lastExpiredCheck is when fully expired sstables were last looked for.
 	lastExpiredCheck time.Time
-	// highestWindowSeen is the time-window mode's current window: the
+	// highestWindowSeen is the current time window: the
 	// newest seen, never moving back.
 	highestWindowSeen int64
 	windowSeen        bool
-	// recentWindows are past windows not yet compacted into one run since
-	// they were the newest (ScyllaDB's recent_active_windows).
+	// currentWindow is highestWindowSeen, for flushes (shardFromWindow).
+	currentWindow     atomic.Int64
+	currentWindowSeen atomic.Bool
+	// recentWindows are past windows not yet compacted down to one run (no
+	// two sstables overlapping) since they were the newest (ScyllaDB's
+	// recent_active_windows).
 	recentWindows map[int64]bool
 	// majorPending pauses background compactions while Compact waits.
 	majorPending bool
@@ -55,11 +59,8 @@ type immMemTable struct {
 
 // flushBoundaries returns the shard boundaries a flush of mem is split at:
 // UCS shards flush output like compaction output, by its density (the
-// memtable covers the whole token space).
+// memtable covers the whole token space), in each time window too.
 func (t *Table) flushBoundaries(mem *memTable) [][]byte {
-	if t.o().TimeWindow > 0 {
-		return nil
-	}
 	return t.own.Load().boundaries(t.o().numShards(float64(mem.approximateSize())))
 }
 

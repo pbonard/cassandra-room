@@ -800,35 +800,38 @@ func BenchmarkMajorCompactionSpace(b *testing.B) {
 	}
 }
 
-// BenchmarkTimeWindow runs a TTL workload through the time-window mode: 30
-// simulated hours, 20k writes per hour, each a cell with a 6-hour TTL
-// (gc_grace_seconds 0, as for TTL-only tables); one write in ten arrives
-// late, timestamped 1-4 hours back (hints, repair). After each hour the
-// clock moves on and compactions settle. It reports bytes written over
-// bytes flushed, average and final sstable bytes, files mixing windows at
-// the end, and fully expired sstables dropped. "cassandra" uses
-// Cassandra's TWCS rules; "scylla" the default rules (output split by
-// window, recent windows); "scylla-aggressive" adds
+// BenchmarkTimeWindow runs a TTL workload through time windows: 30
+// simulated hours (one-hour windows, hours aligned on them), 100k writes
+// per hour flushed every 25k (about 1 MiB, UCS's smallest flush size), each
+// a cell with a 6-hour TTL (gc_grace_seconds 0, as for TTL-only tables);
+// one write in ten arrives late, timestamped 1-4 hours back (hints,
+// repair). After each hour the clock moves on and compactions settle. It
+// reports bytes written over bytes flushed, average and final sstable
+// bytes, sstables at the end and those mixing windows, and fully expired
+// sstables dropped. "default" uses the defaults (UCS T4 in each window; a
+// window holds about 4 MiB, so one shard); "sharded" scales UCS's shard targets down to the benchmark, so
+// windows split into shards as a larger table's would; "aggressive" adds
 // unsafe_aggressive_sstable_expiration (safe here: TTL-only writes).
-// STCS's min_sstable_size is scaled down to the benchmark: at 50 MiB every
-// run of a 1 MiB window would count as small and be compacted together.
 func BenchmarkTimeWindow(b *testing.B) {
-	const hours, perHour, ttlHours = 30, 20000, 6
-	for _, mode := range []string{"cassandra", "scylla", "scylla-aggressive"} {
+	const hours, perHour, flushEvery, ttlHours = 30, 100000, 25000, 6
+	for _, mode := range []string{"default", "sharded", "aggressive"} {
 		b.Run(mode, func(b *testing.B) {
 			for n := 0; n < b.N; n++ {
 				var clock atomic.Int64
 				start := int64(1_700_000_000)
+				start -= start % 3600 // hours are windows
 				clock.Store(start)
 				e, err := Open("db", &Options{FS: vfs.NewMem(), MemTableBudget: 64 << 20,
 					Now: func() time.Time { return time.Unix(clock.Load(), 0) },
 					TableOptions: func(TableID) TableOptions {
-						return TableOptions{TimeWindow: time.Hour, GCGraceSeconds: -1, ExpiredCheckInterval: -1,
-							TimeWindowCassandra: mode == "cassandra", UnsafeAggressiveExpiration: mode == "scylla-aggressive",
-							// min_sstable_size scaled to the benchmark (a window
-							// holds about 1 MiB, not gigabytes), as UCS's shard
-							// targets are in BenchmarkWriteSustainedTokens.
-							STCSMinSSTableSize: 16 << 10}
+						o := TableOptions{TimeWindow: time.Hour, GCGraceSeconds: -1, ExpiredCheckInterval: -1,
+							UnsafeAggressiveExpiration: mode == "aggressive"}
+						if mode == "sharded" {
+							// Shard targets scaled to the benchmark, as in
+							// BenchmarkWriteSustainedTokens.
+							o.TargetSSTableSize, o.MinSSTableSize = 256<<10, -1
+						}
+						return o
 					}})
 				if err != nil {
 					b.Fatal(err)
@@ -865,7 +868,7 @@ func BenchmarkTimeWindow(b *testing.B) {
 						if err := e.Put(1, tokenBenchKey(h*perHour+i), v, NoSync); err != nil {
 							b.Fatal(err)
 						}
-						if (i+1)%5000 == 0 {
+						if (i+1)%flushEvery == 0 {
 							if err := tbl.Flush(); err != nil {
 								b.Fatal(err)
 							}
@@ -892,6 +895,9 @@ func BenchmarkTimeWindow(b *testing.B) {
 				b.ReportMetric(sizeSum/hours/(1<<20), "MiB-avg")
 				b.ReportMetric(sizeNow()/(1<<20), "MiB-end")
 				b.ReportMetric(float64(mixed), "mixed-files")
+				e.mu.Lock()
+				b.ReportMetric(float64(len(tbl.files)), "files-end")
+				e.mu.Unlock()
 				b.ReportMetric(float64(m.ExpiredSSTablesDropped), "expired-dropped")
 				if err := e.Close(); err != nil {
 					b.Fatal(err)

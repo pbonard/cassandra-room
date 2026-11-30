@@ -721,7 +721,7 @@ func compressionOption(m map[string]string) (lsm.Compression, error) {
 
 // compactionOptions translates a table's compaction map to the storage
 // engine's options. UCS options map one to one; TimeWindowCompactionStrategy
-// selects the time-window mode; other strategies run as UCS with their
+// sets UCS's time windows; other strategies run as UCS with their
 // closest parameters (STCS as T4, LCS as L10).
 func compactionOptions(m map[string]string, gcGrace int) (lsm.TableOptions, error) {
 	var o lsm.TableOptions
@@ -778,10 +778,10 @@ func compactionOptions(m map[string]string, gcGrace int) (lsm.TableOptions, erro
 			o.SSTableGrowth, err = strconv.ParseFloat(v, 64)
 		case "max_sstables_to_compact":
 			o.MaxSSTablesToCompact, err = strconv.Atoi(v)
-		case "min_threshold":
-			o.MinThreshold, err = strconv.Atoi(v)
-		case "max_threshold":
-			o.MaxThreshold, err = strconv.Atoi(v)
+		case "min_threshold", "max_threshold":
+			// Size-tiered options, validated but unused: every strategy
+			// runs as UCS (time windows too, in each window).
+			_, err = strconv.Atoi(v)
 		case "tombstone_threshold":
 			o.TombstoneThreshold, err = strconv.ParseFloat(v, 64)
 		case "unchecked_tombstone_compaction":

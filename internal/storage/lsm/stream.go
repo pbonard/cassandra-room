@@ -340,10 +340,7 @@ func (t *Table) rewriteImported(ext []*externalTable, alloc func() uint64, creat
 	if len(mi.sources) == 0 {
 		return nil, nil
 	}
-	var boundaries [][]byte
-	if t.o().TimeWindow <= 0 {
-		boundaries = t.own.Load().boundaries(t.o().numShards(float64(size)))
-	}
+	boundaries := t.own.Load().boundaries(t.o().numShards(float64(size)))
 	started := false
 	next := func() ([]byte, []byte, uint64, bool, error) {
 		var ok bool
@@ -362,7 +359,7 @@ func (t *Table) rewriteImported(ext []*externalTable, alloc func() uint64, creat
 	var metas []*fileMeta
 	var err error
 	if split := t.timeSplitter(); split != nil {
-		metas, err = writeByWindow(e.fs, t.dir, alloc, t.writerOpts(), e.merger, next, split, t.o().fragmentSize(), created)
+		metas, err = writeByWindow(e.fs, t.dir, alloc, t.writerOpts(), e.merger, next, split, boundaries, t.shardFromWindow(), t.o().fragmentSize(), created)
 	} else {
 		metas, err = writeSharded(e.fs, t.dir, alloc, t.writerOpts(), e.merger, next, boundaries, t.o().fragmentSize(), created)
 	}

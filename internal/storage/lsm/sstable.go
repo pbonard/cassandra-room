@@ -253,12 +253,12 @@ func (b *sstBuilder) abort() {
 // numbers. It returns no files if the memtable is empty; on error it removes
 // what it wrote.
 //
-// With split (the time-window mode), rows are instead split by time window
+// With split (time windows), rows are instead split by time window
 // and each window's parts go to their own sstables (writeByWindow).
-func writeTable(fs vfs.FS, dir string, alloc func() uint64, wo sstable.WriterOptions, merger Merger, mem *memTable, boundaries [][]byte, fragment int64, split func([]byte) ([]row.Part, error), created int64) ([]*fileMeta, error) {
+func writeTable(fs vfs.FS, dir string, alloc func() uint64, wo sstable.WriterOptions, merger Merger, mem *memTable, boundaries [][]byte, fragment int64, split func([]byte) ([]row.Part, error), shardFrom int64, created int64) ([]*fileMeta, error) {
 	it := memIter{merger: merger, n: mem.first()}
 	if split != nil {
-		return writeByWindow(fs, dir, alloc, wo, merger, it.next, split, fragment, created)
+		return writeByWindow(fs, dir, alloc, wo, merger, it.next, split, boundaries, shardFrom, fragment, created)
 	}
 	return writeSharded(fs, dir, alloc, wo, merger, it.next, boundaries, fragment, created)
 }
@@ -266,17 +266,23 @@ func writeTable(fs vfs.FS, dir string, alloc func() uint64, wo sstable.WriterOpt
 // writeByWindow writes the rows next returns, in key order, split by time
 // window, to one run of sstables per window (ScyllaDB's
 // segregate_by_timestamp), each cut into fragments of about fragment bytes
-// at partition boundaries. Late or out-of-order writes thus never share an
+// at partition boundaries. The windows from shardFrom on are also cut at
+// the shard boundaries, as writeSharded does; the boundaries are sized for
+// all the rows, which older windows (late writes) hold few of, so their
+// runs are not cut into tiny shards (compaction shards them by their own
+// density). Late or out-of-order writes thus never share an
 // sstable with another window's data, so each window's sstables expire
 // together. At most maxSegregatedWindows windows get their own run; the
 // parts of older windows beyond that share the run of the oldest one kept.
 func writeByWindow(fs vfs.FS, dir string, alloc func() uint64, wo sstable.WriterOptions, merger Merger,
-	next func() (key, value []byte, trailer uint64, ok bool, err error), split func([]byte) ([]row.Part, error), fragment int64, created int64) ([]*fileMeta, error) {
+	next func() (key, value []byte, trailer uint64, ok bool, err error), split func([]byte) ([]row.Part, error), boundaries [][]byte, shardFrom int64, fragment int64, created int64) ([]*fileMeta, error) {
 	type chain struct {
 		b       *sstBuilder
 		lastKey []byte
 		run     uint64
+		shard   int // of the open builder
 	}
+	shard := 0
 	chains := map[int64]*chain{}
 	var out []*fileMeta
 	fail := func(err error) ([]*fileMeta, error) {
@@ -307,6 +313,9 @@ func writeByWindow(fs vfs.FS, dir string, alloc func() uint64, wo sstable.Writer
 		}
 		if !ok {
 			break
+		}
+		for shard < len(boundaries) && bytes.Compare(key, boundaries[shard]) >= 0 {
+			shard++
 		}
 		parts, err := split(value)
 		if err != nil {
@@ -339,7 +348,8 @@ func writeByWindow(fs vfs.FS, dir string, alloc func() uint64, wo sstable.Writer
 				c = &chain{}
 				chains[w] = c
 			}
-			if c.b != nil && fragment > 0 && c.b.w.EstimatedSize() >= uint64(fragment) && keyToken(key) != keyToken(c.lastKey) {
+			if c.b != nil && (w >= shardFrom && c.shard != shard ||
+				fragment > 0 && c.b.w.EstimatedSize() >= uint64(fragment) && keyToken(key) != keyToken(c.lastKey)) {
 				if err := finish(c); err != nil {
 					return fail(err)
 				}
@@ -352,6 +362,7 @@ func writeByWindow(fs vfs.FS, dir string, alloc func() uint64, wo sstable.Writer
 				if c.b, err = newSSTBuilder(fs, dir, num, wo, merger, true, created); err != nil {
 					return fail(err)
 				}
+				c.shard = shard
 			}
 			if err := c.b.add(key, p.Value, trailer); err != nil {
 				return fail(err)
