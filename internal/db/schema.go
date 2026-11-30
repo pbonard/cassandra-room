@@ -171,6 +171,9 @@ func (k *Keyspace) resolve(name string) (*types.Type, error) {
 	if t, ok := k.types[name]; ok {
 		return t, nil
 	}
+	if name == "vector" {
+		return nil, invalidf("vector types are not supported")
+	}
 	return nil, invalidf("Unknown type %s.%s", k.Name, name)
 }
 
