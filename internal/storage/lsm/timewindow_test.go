@@ -79,7 +79,7 @@ func TestSealedPickNoBridge(t *testing.T) {
 }
 
 // TestSealedPickSmallRunsFloor: late runs of scattered small sizes, below a
-// quarter of the flush size, are compacted together.
+// sixteenth of the flush size, are compacted together.
 func TestSealedPickSmallRunsFloor(t *testing.T) {
 	tbl, f := twTable(TableOptions{FlushSizeOverride: 64 << 20})
 	tbl.files = []*fileMeta{f(9, 1, 0, 63, 0)}
@@ -319,4 +319,55 @@ func TestNewTableWindowsRecent(t *testing.T) {
 	require.True(t, tbl.recentWindows[5])
 	require.True(t, tbl.recentWindows[4])
 	require.False(t, tbl.recentWindows[3], "reopened: older windows taken as sealed")
+}
+
+// TestEmptyTableWindowsRecent: a table with no sstables yet is new to its
+// windows on every path (reopened with its rows only in the WAL, or after
+// an ALTER of the window length): its first flush makes all its windows
+// recent.
+func TestEmptyTableWindowsRecent(t *testing.T) {
+	h := time.Hour.Microseconds()
+	fs := vfs.NewCrashableMem()
+	opts := &Options{FS: fs, DisableCompactions: true,
+		TableOptions: func(TableID) TableOptions { return TableOptions{TimeWindow: time.Hour} }}
+	e, err := Open("db", opts)
+	require.NoError(t, err)
+	_, err = e.CreateTable(1)
+	require.NoError(t, err)
+	for w := int64(1); w <= 5; w++ {
+		putCell(t, e, fmt.Sprintf("k%d", w), liveCell(w*h, "v"))
+	}
+	require.NoError(t, e.SyncWAL())
+	crashed := fs.CrashClone(vfs.CrashCloneCfg{})
+	require.NoError(t, e.Close())
+
+	// Reopened with the rows only in the WAL: the replay flushes them.
+	opts.FS = crashed
+	e, err = Open("db", opts)
+	require.NoError(t, err)
+	tbl := e.mu.tables[1]
+	e.mu.Lock()
+	for w := int64(1); w <= 5; w++ {
+		require.True(t, tbl.recentWindows[w], "replayed: window %d", w)
+	}
+	e.mu.Unlock()
+	require.NoError(t, e.Close())
+
+	// ALTER before any flush.
+	e, err = Open("db2", &Options{FS: vfs.NewMem(), DisableCompactions: true,
+		TableOptions: func(TableID) TableOptions { return TableOptions{TimeWindow: time.Hour} }})
+	require.NoError(t, err)
+	defer e.Close()
+	tbl, err = e.CreateTable(1)
+	require.NoError(t, err)
+	tbl.SetOptions(TableOptions{TimeWindow: 2 * time.Hour})
+	for w := int64(1); w <= 5; w++ {
+		putCell(t, e, fmt.Sprintf("k%d", w), liveCell(2*w*h, "v"))
+	}
+	require.NoError(t, tbl.Flush())
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for w := int64(1); w <= 5; w++ {
+		require.True(t, tbl.recentWindows[w], "after ALTER: window %d", w)
+	}
 }
