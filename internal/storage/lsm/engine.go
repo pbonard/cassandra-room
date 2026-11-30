@@ -176,6 +176,10 @@ func (e *Engine) newTable(id TableID) *Table {
 	}
 	o.ensureDefaults()
 	t.opts.Store(&o)
+	// No sstables: every window the first flush or import brings is new,
+	// none sealed, so all are recent (observeWindowsLocked). recover takes
+	// a table opened with sstables as seen before.
+	t.windowSeen, t.highestWindowSeen = true, math.MinInt64
 	return t
 }
 
@@ -207,6 +211,11 @@ func (e *Engine) recover() error {
 			bump(f.num)
 		}
 		sortFilesNewestFirst(t.files)
+		if len(t.files) > 0 {
+			// Its windows were seen before the restart: older ones than
+			// the newest two are taken as sealed (observeWindowsLocked).
+			t.windowSeen = false
+		}
 		t.observeWindowsLocked(t.files)
 		e.mu.tables[id] = t
 	}
@@ -454,10 +463,6 @@ func (e *Engine) CreateTable(id TableID) (*Table, error) {
 		return nil, err
 	}
 	t.flushedSeq = e.lastSeq
-	// A new table: every window its first flush or import brings is new,
-	// none sealed yet, so all are recent (observeWindowsLocked), unlike a
-	// table reopened with files.
-	t.windowSeen, t.highestWindowSeen = true, math.MinInt64
 	edit := &versionEdit{tables: []*tableEdit{{id: id, created: true, flushedSeq: e.lastSeq}}}
 	if err := manifest.write(edit); err != nil {
 		e.setBackgroundError(fmt.Errorf("lsm: manifest write failed: %w", err))

@@ -634,7 +634,8 @@ func (t *Table) resetWindowsLocked() {
 	for _, f := range t.files {
 		f.sealing = false // of windows of the old length
 	}
-	t.highestWindowSeen, t.windowSeen, t.recentWindows = 0, false, nil
+	// With no sstables, as a new table (newTable): all windows recent.
+	t.highestWindowSeen, t.windowSeen, t.recentWindows = math.MinInt64, len(t.files) == 0, nil
 	t.currentWindowSeen.Store(false)
 	t.observeWindowsLocked(t.files)
 }
