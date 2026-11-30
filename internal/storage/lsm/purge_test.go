@@ -2,6 +2,7 @@ package lsm
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -318,64 +319,49 @@ func TestMajorCompaction(t *testing.T) {
 	require.NoError(t, e.WaitForCompactions())
 }
 
-// TestSTCSBuckets checks the port of SizeTieredCompactionStrategy.getBuckets
-// and mostInterestingBucket.
-func TestSTCSBuckets(t *testing.T) {
-	o := TableOptions{STCSMinSSTableSize: 10}
-	o.ensureDefaults()
-	o.STCSMinSSTableSize = 10
-	f := func(size uint64) *fileMeta { return &fileMeta{size: size} }
-	files := []*fileMeta{f(100), f(110), f(1000), f(90), f(5), f(3), f(1100), f(105), f(95)}
-	buckets := stcsBuckets(files, &o)
-	sizes := func(b []*fileMeta) []uint64 {
-		var out []uint64
-		for _, x := range b {
-			out = append(out, x.size)
-		}
-		return out
-	}
-	require.Len(t, buckets, 3)
-	require.Equal(t, []uint64{3, 5}, sizes(buckets[0]))                  // both below the minimum size
-	require.Equal(t, []uint64{90, 95, 100, 105, 110}, sizes(buckets[1])) // within 0.5-1.5x of the average
-	require.Equal(t, []uint64{1000, 1100}, sizes(buckets[2]))
-	// Needs min_threshold sstables; among eligible buckets the largest
-	// average size wins (Collections.max over the comparator).
-	require.Equal(t, []uint64{90, 95, 100, 105, 110}, sizes(mostInterestingBucket(buckets, 4, 32)))
-	require.Equal(t, []uint64{1000, 1100}, sizes(mostInterestingBucket(buckets, 2, 32)))
-	require.Equal(t, []uint64{90, 95}, sizes(mostInterestingBucket(buckets[1:2], 2, 2)))
-	require.Nil(t, mostInterestingBucket(buckets, 6, 32))
-}
-
-// TestTimeWindowCurrentWindow checks Cassandra's TWCS rules: the newest window ever
-// seen needs min_threshold sstables (size-tiered), an older one only two,
-// and the current window does not move back when newer files disappear.
+// TestTimeWindowCurrentWindow checks that the newest window seen gets
+// UCS's rules (T4: four overlapping sstables) and does not move back when
+// newer files disappear, while a window that stops being the newest is
+// compacted from two overlapping sstables.
 func TestTimeWindowCurrentWindow(t *testing.T) {
 	hour := time.Hour
 	tbl := &Table{}
-	tbl.opts.Store(&TableOptions{TimeWindow: hour, TimeWindowCassandra: true})
+	tbl.opts.Store(&TableOptions{TimeWindow: hour})
 	tbl.o().ensureDefaults()
 	h := hour.Microseconds()
+	num := uint64(0)
 	f := func(window int64, size uint64) *fileMeta {
-		return &fileMeta{maxTS: window*h + 1, size: size, smallest: makeKey("a"), largest: makeKey("z")}
+		num++
+		return &fileMeta{num: num, maxTS: window*h + 1, size: size, smallest: makeKey("a"), largest: makeKey("z")}
 	}
-	// Window 5 is current with 3 files: below min_threshold, nothing.
+	// Window 5 is current with 3 overlapping files: below T4's threshold.
 	tbl.files = []*fileMeta{f(5, 100), f(5, 100), f(5, 100)}
 	require.Nil(t, tbl.pickCompactionLocked())
-	// A fourth file of similar size: size-tiered compaction of all four.
+	// A fourth: UCS compacts all four.
 	tbl.files = append(tbl.files, f(5, 110))
 	require.Len(t, tbl.pickCompactionLocked(), 4)
-	// Only window 4 left, with 2 files: still older than the highest window
-	// seen (5), so they are compacted.
+	// Only window 4 left, with 2 files: older than the highest window seen
+	// (5), but it never was the newest, so UCS's rules apply: nothing yet.
 	tbl.files = []*fileMeta{f(4, 100), f(4, 300)}
+	require.Nil(t, tbl.pickCompactionLocked())
+	// Window 5 with 2 overlapping files once 6 is newest: sealed, as it was
+	// the newest.
+	tbl.files = []*fileMeta{f(5, 100), f(5, 300), f(6, 100)}
 	require.Len(t, tbl.pickCompactionLocked(), 2)
-	// Older windows are compacted up to max_threshold smallest sstables.
-	tbl.files = nil
-	for i := 0; i < 40; i++ {
-		tbl.files = append(tbl.files, f(1, uint64(1000-i)))
+	// A recent window is sealed MaxSSTablesToCompact (64) oldest at a time.
+	tbl.files = []*fileMeta{f(7, 1)}
+	require.Nil(t, tbl.pickCompactionLocked())
+	for i := 0; i < 70; i++ {
+		x := f(7, uint64(1000-i))
+		x.maxTS += int64(i)
+		tbl.files = append(tbl.files, x)
 	}
+	tbl.files = append(tbl.files, f(8, 1))
 	p := tbl.pickCompactionLocked()
-	require.Len(t, p, 32)
-	require.EqualValues(t, 961, p[0].size)
+	require.Len(t, p, 64)
+	for _, x := range p {
+		require.Less(t, x.maxTS, 7*h+1+64, "the oldest first")
+	}
 }
 
 // TestWorthDroppingTombstones checks the overlap check of
@@ -657,48 +643,51 @@ func TestRecoveredSeqAfterPurge(t *testing.T) {
 	require.True(t, liveAt(t, tbl, "b", clock.Load()), "synced write lost after the second crash")
 }
 
-// TestTimeWindowScyllaRules checks the default time-window rules (from
-// ScyllaDB): a past window is compacted whole while it is recent; once it
-// holds one run it is not, and later stray runs in it get size-tiered
-// compaction from two similar runs instead.
-func TestTimeWindowScyllaRules(t *testing.T) {
+// TestTimeWindowRules checks the rules inside past windows: a recent one
+// is compacted until no two of its sstables overlap, without waiting for
+// other compactions; it is then sealed, and late runs landing in it are
+// compacted with each other by UCS, not with the window's sealed shards.
+func TestTimeWindowRules(t *testing.T) {
 	hour := time.Hour
 	tbl := &Table{}
-	tbl.opts.Store(&TableOptions{TimeWindow: hour})
+	tbl.opts.Store(&TableOptions{TimeWindow: hour, FlushSizeOverride: 1 << 20})
 	tbl.o().ensureDefaults()
 	h := hour.Microseconds()
-	// Above and below STCS's min_sstable_size (50 MiB), which groups all
-	// smaller runs together.
 	const big, small = 100 << 20, 1 << 20
 	num := uint64(0)
-	f := func(window int64, size uint64, run uint64) *fileMeta {
+	f := func(window int64, size uint64, lo, hi string) *fileMeta {
 		num++
-		return &fileMeta{num: num, run: run, maxTS: window*h + 1, size: size, smallest: makeKey("a"), largest: makeKey("z")}
+		return &fileMeta{num: num, maxTS: window*h + 1, size: size, smallest: makeKey(lo), largest: makeKey(hi)}
 	}
-	// Window 5 current with 3 runs: below min_threshold.
-	tbl.files = []*fileMeta{f(5, big, 0), f(5, big, 0), f(5, big, 0)}
+	// Window 5 current with 3 overlapping runs: below T4's threshold.
+	tbl.files = []*fileMeta{f(5, big, "a", "z"), f(5, big, "a", "z"), f(5, big, "a", "z")}
 	require.Nil(t, tbl.pickCompactionLocked())
-	// Window 6 starts; window 5 is now recent and past: compacted whole.
-	tbl.files = append(tbl.files, f(6, big, 0))
-	p := tbl.pickCompactionLocked()
-	require.Len(t, p, 3)
-	// Window 5 compacted into one run of three fragments: done, and no
-	// longer recent.
-	tbl.files = []*fileMeta{f(5, big, 50), f(5, big, 50), f(5, big, 50), f(6, big, 0)}
+	// Window 6 starts; window 5 is now recent and past: compacted whole,
+	// even with another compaction running.
+	busy := f(6, big, "a", "z")
+	busy.compacting = true
+	tbl.files = append(tbl.files, f(6, big, "a", "z"), busy)
+	require.Len(t, tbl.pickCompactionLocked(), 3)
+	// Window 5 compacted into four shards that do not overlap: sealed.
+	tbl.files = []*fileMeta{f(5, big, "a", "f"), f(5, big, "g", "m"), f(5, big, "n", "s"), f(5, big, "t", "z"), f(6, big, "a", "z")}
 	require.Nil(t, tbl.pickCompactionLocked())
 	require.False(t, tbl.recentWindows[5])
-	// A stray late run lands in window 5: not recent, so no whole-window
-	// rewrite, and a run of very different size is not compacted with it.
-	tbl.files = append(tbl.files, f(5, small, 0))
+	// Late runs land in window 5: not recent, so no whole-window rewrite;
+	// UCS compacts them together once four overlap, without the shards.
+	for range 3 {
+		tbl.files = append(tbl.files, f(5, small, "b", "u"))
+	}
 	require.Nil(t, tbl.pickCompactionLocked())
-	// Two similar stray runs are compacted together (size-tiered, from 2),
-	// without the window's big run.
-	tbl.files = append(tbl.files, f(5, small, 0))
-	p = tbl.pickCompactionLocked()
-	require.Len(t, p, 2)
+	tbl.files = append(tbl.files, f(5, small, "b", "u"))
+	p := tbl.pickCompactionLocked()
+	require.Len(t, p, 4)
 	for _, x := range p {
 		require.EqualValues(t, small, x.size)
 	}
+	// Picks of two windows: the one further past its threshold wins.
+	tbl.files = append(tbl.files, f(6, big, "a", "z"), f(6, big, "a", "z"), f(6, big, "a", "z"), f(6, big, "a", "z"))
+	p = tbl.pickCompactionLocked()
+	require.Len(t, p, 5, "window 6: five overlapping, 5/4 > 4/4")
 }
 
 // TestTimeWindowSegregation checks that flushes split late and
@@ -740,16 +729,42 @@ func TestTimeWindowSegregation(t *testing.T) {
 	}
 	require.Len(t, windows, 5) // 6-10: late writes into 7-9, and cells one window back
 	require.Equal(t, want, scanAll(t, tbl, nil, nil))
-	// Cassandra's behaviour keeps one file.
-	e2, err := Open("db2", &Options{FS: vfs.NewMem(), DisableCompactions: true,
-		TableOptions: func(TableID) TableOptions { return TableOptions{TimeWindow: time.Hour, TimeWindowCassandra: true} }})
+}
+
+// TestTimeWindowShardedFlush checks that a flush splits each window's rows
+// at UCS's shard boundaries too.
+func TestTimeWindowShardedFlush(t *testing.T) {
+	e, err := Open("db", &Options{FS: vfs.NewMem(), DisableCompactions: true,
+		TableOptions: func(TableID) TableOptions {
+			return TableOptions{TimeWindow: time.Hour, BaseShardCount: 4, MinSSTableSize: -1}
+		}})
 	require.NoError(t, err)
-	defer e2.Close()
-	tbl2, _ := e2.CreateTable(1)
-	require.NoError(t, e2.Put(1, []byte("a"), row.Append(nil, &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: row.NoTimestamp},
-		Cells: []row.Cell{{Column: 1, Timestamp: 1, LocalDeletionTime: row.NoDeletionTime}, {Column: 2, Timestamp: 5 * h, LocalDeletionTime: row.NoDeletionTime}}}), NoSync))
-	require.NoError(t, tbl2.Flush())
-	require.Len(t, tableFileList(e2, tbl2), 1)
+	defer e.Close()
+	tbl, _ := e.CreateTable(1)
+	h := time.Hour.Microseconds()
+	for i := uint64(0); i < 400; i++ {
+		w := int64(10 - i%2) // two windows
+		cells := []row.Cell{{Column: 1, Timestamp: w*h + int64(i), LocalDeletionTime: row.NoDeletionTime, Value: []byte("v")}}
+		require.NoError(t, e.Put(1, tokenKey(i*(math.MaxUint64/400)), row.Append(nil, &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: row.NoTimestamp}, Cells: cells}), NoSync))
+	}
+	require.NoError(t, tbl.Flush())
+	files := tableFileList(e, tbl)
+	perWindow := map[int64]int{}
+	runs := map[int64]map[uint64]bool{}
+	for _, f := range files {
+		w := f.maxTS / h
+		require.Equal(t, w, f.minTS/h)
+		perWindow[w]++
+		if runs[w] == nil {
+			runs[w] = map[uint64]bool{}
+		}
+		runs[w][f.run] = true
+		// Within one quarter of the token space.
+		require.Equal(t, keyToken(f.smallest.UserKey)>>62, keyToken(f.largest.UserKey)>>62, "file %d crosses a shard", f.num)
+	}
+	require.Equal(t, map[int64]int{9: 4, 10: 4}, perWindow)
+	require.Len(t, runs[9], 1, "one run per window")
+	require.Len(t, runs[10], 1)
 }
 
 // TestAggressiveExpiration checks unsafe_aggressive_sstable_expiration: a

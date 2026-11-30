@@ -64,30 +64,22 @@ type TableOptions struct {
 	// negative disables it.
 	FragmentSize int64
 
-	// TimeWindow, if positive, selects the time-window mode for insert-only
-	// TTL tables (Cassandra's TimeWindowCompactionStrategy): sstables are
-	// grouped by window of their maximum write timestamp (microseconds, as
-	// Cassandra's); the newest window seen is compacted with size-tiered
-	// rules, every older window down to one sstable, so whole files expire
-	// together. Output is not sharded. Cassandra's default window is one day.
+	// TimeWindow, if positive, partitions the table by time window for
+	// insert-only TTL tables (what Cassandra's TimeWindowCompactionStrategy
+	// is for): flushes and compactions split rows by the window of their
+	// write timestamps (microseconds, as Cassandra's), so no sstable holds
+	// two windows' data, and UCS runs inside each window on its own (its
+	// levels, buckets and shards). A window that stops being the newest is
+	// then compacted until no two of its sstables overlap (one run per
+	// shard), so its sstables expire whole together. Zero is one window
+	// holding everything: plain UCS. Cassandra's default window is one day.
 	TimeWindow time.Duration
-	// TimeWindowCassandra selects Cassandra's TWCS behaviour instead of the
-	// default ScyllaDB-derived one: sstables are not split by window, every
-	// past window with two sstables is compacted whole, and no fragments.
-	TimeWindowCassandra bool
 	// UnsafeAggressiveExpiration is TWCS's
-	// unsafe_aggressive_sstable_expiration: in the time-window mode, fully
+	// unsafe_aggressive_sstable_expiration: with time windows, fully
 	// expired sstables are dropped without checking overlapping data. Only
 	// for tables written with TTLs and never deleted from or overwritten:
 	// otherwise dropped deletions can resurrect data.
 	UnsafeAggressiveExpiration bool
-	// MinThreshold and MaxThreshold are the table's min_threshold and
-	// max_threshold (4 and 32), used by the time-window mode.
-	MinThreshold, MaxThreshold int
-	// Size-tiered options used in the newest time window (bucket_low 0.5,
-	// bucket_high 1.5, min_sstable_size 50 MiB).
-	STCSBucketLow, STCSBucketHigh float64
-	STCSMinSSTableSize            int64
 
 	// Purging (M5). GCGraceSeconds is gc_grace_seconds: zero uses the
 	// default, 864000 (10 days); negative means 0.
@@ -135,21 +127,6 @@ func (o *TableOptions) ensureDefaults() {
 	if o.FragmentSize == 0 {
 		o.FragmentSize = 1 << 30
 	}
-	if o.MinThreshold <= 0 {
-		o.MinThreshold = 4
-	}
-	if o.MaxThreshold <= 0 {
-		o.MaxThreshold = 32
-	}
-	if o.STCSBucketLow <= 0 {
-		o.STCSBucketLow = 0.5
-	}
-	if o.STCSBucketHigh <= 0 {
-		o.STCSBucketHigh = 1.5
-	}
-	if o.STCSMinSSTableSize <= 0 {
-		o.STCSMinSSTableSize = 50 << 20
-	}
 	if o.GCGraceSeconds == 0 {
 		o.GCGraceSeconds = 864000
 	}
@@ -168,18 +145,11 @@ func (o *TableOptions) ensureDefaults() {
 // purged.
 func (o *TableOptions) gcBefore(nowSec int64) int64 { return nowSec - max(o.GCGraceSeconds, 0) }
 
-// fragmentSize is the fragment size in effect: none in the time-window
-// mode, whose windows must each end as a single sstable (TWCS compacts a
-// past window until it holds one, so fragments would recompact forever).
-func (o *TableOptions) fragmentSize() int64 {
-	if o.TimeWindow > 0 && o.TimeWindowCassandra {
-		return 0
-	}
-	return max(o.FragmentSize, 0)
-}
+// fragmentSize is the fragment size in effect.
+func (o *TableOptions) fragmentSize() int64 { return max(o.FragmentSize, 0) }
 
 // TimeSplitter is implemented by Mergers that can split a row by write
-// timestamp (row.Merger does); the time-window mode uses it to keep each
+// timestamp (row.Merger does); time windows use it to keep each
 // sstable within one window.
 type TimeSplitter interface {
 	SplitByTimestamp(v []byte, bucket func(ts int64) int64) ([]row.Part, error)
@@ -199,10 +169,10 @@ func (o *TableOptions) windowOfTS(ts int64) int64 {
 }
 
 // timeSplitter returns the function splitting rows by time window, or nil
-// when output is not segregated (outside the time-window mode, in
-// Cassandra's TWCS behaviour, or with a Merger that cannot split).
+// when output is not segregated (no time windows, or a Merger that cannot
+// split).
 func (t *Table) timeSplitter() func(v []byte) ([]row.Part, error) {
-	if t.o().TimeWindow <= 0 || t.o().TimeWindowCassandra {
+	if t.o().TimeWindow <= 0 {
 		return nil
 	}
 	sp, ok := t.e.merger.(TimeSplitter)
@@ -485,8 +455,17 @@ func (t *Table) selectPickSize(index, count, maxToCompact int) int {
 // per-level scaling parameters can discard a valid pick from a lower level;
 // here only levels with a pick compete.
 func (t *Table) ucsPickLocked(files []*fileMeta) []*fileMeta {
+	p, _ := t.ucsPickScoredLocked(files)
+	return p
+}
+
+// ucsPickScoredLocked is ucsPickLocked, also returning how far the pick's
+// level is past its threshold (its overlap over the threshold), which
+// ranks picks of different time windows.
+func (t *Table) ucsPickScoredLocked(files []*fileMeta) ([]*fileMeta, float64) {
 	var best []*fileMeta
 	bestOverlap := 0
+	score := 0.0
 	for _, level := range t.formLevelsLocked(files) {
 		threshold := t.o().threshold(level.index)
 		var chosen *ucsBucket
@@ -509,8 +488,9 @@ func (t *Table) ucsPickLocked(files []*fileMeta) []*fileMeta {
 		}
 		bestOverlap = chosen.maxOverlap
 		best = t.constructPick(level.index, chosen)
+		score = float64(chosen.maxOverlap) / float64(threshold)
 	}
-	return best
+	return best, score
 }
 
 // timeWindow returns the window of a file's newest data
@@ -525,13 +505,26 @@ func (o *TableOptions) timeWindow(f *fileMeta) int64 {
 	return q
 }
 
-// timeWindowPickLocked follows TimeWindowCompactionStrategy
-// (getCompactionCandidates, newestBucket): sstables are grouped by window;
-// the newest window ever seen (highestWindowSeen, which only moves forward)
-// is compacted with size-tiered rules once it holds MinThreshold sstables;
-// any older window with two or more sstables is compacted, its
-// MaxThreshold smallest sstables at a time. Windows are visited newest
-// first and the first eligible one wins.
+// timeWindowPickLocked runs UCS inside each time window (TableOptions.
+// TimeWindow): files are grouped by the window of their newest data, and
+// each window gets its own UCS pick over its own levels, so data of
+// different windows is never compacted together. Two kinds of windows
+// differ:
+//
+//   - a past window still "recent" (it was the newest seen, which never
+//     moves back, and has not been sealed since; ScyllaDB's
+//     recent_active_windows) is compacted down to one run, the sstables
+//     sharing a key with another all at once (UCS's buckets with a
+//     threshold of 2), until no two of its sstables overlap; it is then
+//     sealed, and expires whole;
+//   - any other window, the newest one included, gets the table's UCS
+//     rules: late writes into an old window (repair, hints, streaming)
+//     land in its lowest density level and compact with each other, not
+//     with the window's large sealed shards.
+//
+// Across windows, the pick furthest past its threshold wins (overlap over
+// threshold); ties go to the newer window, so ingestion never waits for an
+// older window's compaction.
 func (t *Table) timeWindowPickLocked(files []*fileMeta) []*fileMeta {
 	windows := map[int64][]*fileMeta{}
 	var keys []int64
@@ -549,242 +542,117 @@ func (t *Table) timeWindowPickLocked(files []*fileMeta) []*fileMeta {
 	slices.Reverse(keys)
 	if !t.windowSeen || keys[0] > t.highestWindowSeen {
 		t.highestWindowSeen, t.windowSeen = keys[0], true
-	}
-	now := t.highestWindowSeen
-	for _, w := range keys {
-		fs := windows[w]
-		switch {
-		case len(fs) >= t.o().MinThreshold && w >= now:
-			if p := mostInterestingBucket(stcsBuckets(fs, t.o()), t.o().MinThreshold, t.o().MaxThreshold); p != nil {
-				return p
-			}
-		case len(fs) >= 2 && w < now:
-			// trimToThreshold: the smallest sstables, up to MaxThreshold.
-			slices.SortStableFunc(fs, func(a, b *fileMeta) int { return cmp.Compare(a.size, b.size) })
-			return fs[:min(len(fs), t.o().MaxThreshold)]
-		}
-	}
-	return nil
-}
-
-// twUnit is a run within a time window: the files one flush or compaction
-// wrote for that window. The time-window mode counts and compacts whole
-// runs, so a window compacted into a run of fragments counts as one.
-type twUnit struct {
-	files []*fileMeta
-	size  uint64
-}
-
-func runUnits(files []*fileMeta) []*twUnit {
-	byRun := map[uint64]*twUnit{}
-	var order []uint64
-	for _, f := range files {
-		r := f.run
-		if r == 0 {
-			r = f.num
-		}
-		u := byRun[r]
-		if u == nil {
-			u = &twUnit{}
-			byRun[r] = u
-			order = append(order, r)
-		}
-		u.files = append(u.files, f)
-		u.size += f.size
-	}
-	slices.Sort(order)
-	units := make([]*twUnit, len(order))
-	for i, r := range order {
-		units[i] = byRun[r]
-	}
-	return units
-}
-
-func unitFiles(units []*twUnit) []*fileMeta {
-	var out []*fileMeta
-	for _, u := range units {
-		out = append(out, u.files...)
-	}
-	return out
-}
-
-// timeWindowPickScyllaLocked follows ScyllaDB's
-// time_window_compaction_strategy (get_compaction_candidates, newest_bucket,
-// compaction_mode, window_min_threshold), over runs rather than sstables:
-//
-//   - the newest window seen (highest_window_seen, never moving back) is
-//     compacted with size-tiered rules once it holds MinThreshold runs;
-//   - a past window still "recent" (it was the newest window, and has not
-//     yet been compacted into one run since) with two or more runs is
-//     compacted whole, its MaxThreshold smallest runs at a time, but only
-//     while the table has no other compaction running;
-//   - any other past window gets size-tiered compaction from two similar
-//     runs, so data arriving late into an old window (repair, hints,
-//     streaming) is not rewritten together with the whole window each time.
-//
-// Windows are visited newest first and the first eligible pick wins.
-func (t *Table) timeWindowPickScyllaLocked(files []*fileMeta) []*fileMeta {
-	windows := map[int64][]*fileMeta{}
-	var keys []int64
-	for _, f := range files {
-		w := t.o().timeWindow(f)
-		if windows[w] == nil {
-			keys = append(keys, w)
-		}
-		windows[w] = append(windows[w], f)
-	}
-	if len(keys) == 0 {
-		return nil
-	}
-	slices.Sort(keys)
-	slices.Reverse(keys)
-	if !t.windowSeen || keys[0] > t.highestWindowSeen {
-		t.highestWindowSeen, t.windowSeen = keys[0], true
+		t.currentWindow.Store(keys[0])
+		t.currentWindowSeen.Store(true)
 	}
 	if t.recentWindows == nil {
 		t.recentWindows = map[int64]bool{}
 	}
 	now := t.highestWindowSeen
-	ongoing := slices.ContainsFunc(t.files, func(f *fileMeta) bool { return f.compacting })
+	var best []*fileMeta
+	bestScore := 0.0
+	sealing, sealed := false, int64(0)
 	for _, w := range keys {
-		units := runUnits(windows[w])
-		last := w >= now
-		if last {
+		fs := windows[w]
+		if w >= now {
 			t.recentWindows[w] = true
 		}
-		threshold := 2
-		if last {
-			threshold = t.o().MinThreshold
-		}
+		var pick []*fileMeta
+		var score float64
+		last := false
 		switch {
-		case len(units) >= 2 && !last && t.recentWindows[w]:
-			if ongoing {
-				continue // serialized: wait for running compactions
+		case w < now && t.recentWindows[w]:
+			pick, score, last = t.sealPickLocked(fs)
+			if pick == nil && !t.windowCompactingLocked(w) {
+				delete(t.recentWindows, w) // sealed: one run
 			}
-			// trim_to_threshold: the smallest runs, up to MaxThreshold.
-			slices.SortStableFunc(units, func(a, b *twUnit) int { return cmp.Compare(a.size, b.size) })
-			return unitFiles(units[:min(len(units), t.o().MaxThreshold)])
-		case len(units) >= threshold:
-			sizes := make([]uint64, len(units))
-			for i, u := range units {
-				sizes[i] = u.size
-			}
-			var picked []*twUnit
-			for _, i := range mostInterestingBucketIdx(stcsBucketsIdx(sizes, t.o()), sizes, threshold, t.o().MaxThreshold) {
-				picked = append(picked, units[i])
-			}
-			if len(picked) > 0 {
-				return unitFiles(picked)
-			}
+		case w < now:
+			pick, score = t.ucsPickScoredLocked(withoutLargestRun(fs))
 		default:
-			// Compacted into one run: no longer needs a whole-window
-			// compaction.
-			if !last {
-				delete(t.recentWindows, w)
-			}
+			pick, score = t.ucsPickScoredLocked(fs)
+		}
+		if len(pick) >= 2 && score > bestScore {
+			best, bestScore = pick, score
+			sealing, sealed = last, w
 		}
 	}
-	return nil
-}
-
-// stcsBucketsIdx is stcsBuckets over sizes, returning indexes.
-func stcsBucketsIdx(sizes []uint64, o *TableOptions) [][]int {
-	files := make([]*fileMeta, len(sizes))
-	idx := map[*fileMeta]int{}
-	for i, sz := range sizes {
-		files[i] = &fileMeta{size: sz}
-		idx[files[i]] = i
-	}
-	var out [][]int
-	for _, b := range stcsBuckets(files, o) {
-		var bi []int
-		for _, f := range b {
-			bi = append(bi, idx[f])
-		}
-		out = append(out, bi)
-	}
-	return out
-}
-
-// mostInterestingBucketIdx is mostInterestingBucket over indexes into sizes.
-func mostInterestingBucketIdx(buckets [][]int, sizes []uint64, minThreshold, maxThreshold int) []int {
-	var best []int
-	var bestAvg uint64
-	for _, b := range buckets {
-		b = b[:min(len(b), maxThreshold)]
-		if len(b) < minThreshold {
-			continue
-		}
-		var total uint64
-		for _, i := range b {
-			total += sizes[i]
-		}
-		avg := total / uint64(len(b))
-		if best == nil || avg > bestAvg {
-			best, bestAvg = b, avg
-		}
+	if sealing {
+		// The pick seals the window: what lands in it from now on is late
+		// data, for UCS (not another whole-window compaction).
+		delete(t.recentWindows, sealed)
 	}
 	return best
 }
 
-// stcsBuckets follows SizeTieredCompactionStrategy.getBuckets: sstables
-// sorted by size join the first bucket whose average size is within
-// [bucketLow, bucketHigh] times theirs, or which, like them, is below the
-// minimum sstable size; buckets are kept in creation order (Cassandra's
-// HashMap order is unspecified).
-func stcsBuckets(files []*fileMeta, o *TableOptions) [][]*fileMeta {
-	files = slices.Clone(files)
-	slices.SortStableFunc(files, func(a, b *fileMeta) int { return cmp.Compare(a.size, b.size) })
-	type bucket struct {
-		avg   uint64
-		files []*fileMeta
+// runID identifies the run f belongs to: the files one flush or compaction
+// wrote together (a file written alone is its own run).
+func (f *fileMeta) runID() uint64 {
+	if f.run != 0 {
+		return f.run
 	}
-	var buckets []*bucket
-outer:
+	return f.num
+}
+
+// withoutLargestRun returns files without those of their largest run (by
+// total size): a past window's sealed data, which late runs landing in the
+// window are not compacted with until they outgrow it (UCS would put it in
+// their level whenever the window is small, below a few flushes). A run
+// is the files one flush or compaction wrote (fileMeta.run).
+func withoutLargestRun(files []*fileMeta) []*fileMeta {
+	sizes := map[uint64]uint64{}
+	var largest uint64
 	for _, f := range files {
-		size := f.size
-		for _, b := range buckets {
-			if (float64(size) > float64(b.avg)*o.STCSBucketLow && float64(size) < float64(b.avg)*o.STCSBucketHigh) ||
-				(int64(size) < o.STCSMinSSTableSize && int64(b.avg) < o.STCSMinSSTableSize) {
-				b.avg = (b.avg*uint64(len(b.files)) + size) / uint64(len(b.files)+1)
-				b.files = append(b.files, f)
-				continue outer
-			}
+		r := f.runID()
+		sizes[r] += f.size
+		if largest == 0 || sizes[r] > sizes[largest] {
+			largest = r
 		}
-		buckets = append(buckets, &bucket{avg: size, files: []*fileMeta{f}})
 	}
-	out := make([][]*fileMeta, len(buckets))
-	for i, b := range buckets {
-		out[i] = b.files
-	}
-	return out
+	return slices.DeleteFunc(slices.Clone(files), func(f *fileMeta) bool { return f.runID() == largest })
 }
 
-// mostInterestingBucket follows SizeTieredCompactionStrategy's: buckets
-// trimmed to maxThreshold sstables, of at least minThreshold, compared by
-// read hotness and then by average size. The engine keeps no read meters,
-// so hotness is always 0, as for Cassandra's unread sstables, and the
-// comparator decides. Collections.max over that comparator picks the
-// largest average size (its comment says the smallest; the code is
-// followed).
-func mostInterestingBucket(buckets [][]*fileMeta, minThreshold, maxThreshold int) []*fileMeta {
-	var best []*fileMeta
-	var bestAvg uint64
-	for _, b := range buckets {
-		b = b[:min(len(b), maxThreshold)]
-		if len(b) < minThreshold {
-			continue
-		}
-		var total uint64
-		for _, f := range b {
-			total += f.size
-		}
-		avg := total / uint64(len(b))
-		if best == nil || avg > bestAvg {
-			best, bestAvg = b, avg
+// sealPickLocked picks, among a window's files, the sstables to compact so
+// that no two overlap: the bucket of overlapping sstables (threshold 2)
+// with the most sstables over a common key, its oldest MaxSSTablesToCompact
+// at most. Its score is that overlap over 2; last reports that no two of
+// the window's other files overlap: once it is compacted, the window is
+// sealed (its buckets share no file, so their outputs do not overlap).
+func (t *Table) sealPickLocked(files []*fileMeta) (pick []*fileMeta, score float64, last bool) {
+	var chosen *ucsBucket
+	buckets := assignBuckets(2, overlapSets(files))
+	for i := range buckets {
+		if chosen == nil || buckets[i].maxOverlap > chosen.maxOverlap {
+			chosen = &buckets[i]
 		}
 	}
-	return best
+	if chosen == nil {
+		return nil, 0, false
+	}
+	limit := max(2, t.o().MaxSSTablesToCompact)
+	pick = chosen.files()
+	if len(pick) > limit {
+		pick = chosen.pullOldest(limit)
+	}
+	rest := slices.DeleteFunc(slices.Clone(files), func(f *fileMeta) bool { return slices.Contains(pick, f) })
+	n, _ := maxOverlap(rest)
+	last = n < 2
+	return pick, float64(chosen.maxOverlap) / 2, last
+}
+
+// shardFromWindow is the oldest window whose flushed (or imported) rows
+// are cut at shard boundaries: the newest window seen, or every window
+// until one is.
+func (t *Table) shardFromWindow() int64 {
+	if !t.currentWindowSeen.Load() {
+		return math.MinInt64
+	}
+	return t.currentWindow.Load()
+}
+
+// windowCompactingLocked reports whether a compaction is using a file of
+// window w (the window cannot be told sealed from the other files alone).
+func (t *Table) windowCompactingLocked(w int64) bool {
+	return slices.ContainsFunc(t.files, func(f *fileMeta) bool { return f.compacting && t.o().timeWindow(f) == w })
 }
 
 // pickCompactionLocked chooses the next compaction for the table among the
@@ -797,10 +665,7 @@ func (t *Table) pickCompactionLocked() []*fileMeta {
 		}
 	}
 	if t.o().TimeWindow > 0 {
-		if t.o().TimeWindowCassandra {
-			return t.timeWindowPickLocked(candidates)
-		}
-		return t.timeWindowPickScyllaLocked(candidates)
+		return t.timeWindowPickLocked(candidates)
 	}
 	return t.ucsPickLocked(candidates)
 }
@@ -821,8 +686,8 @@ type compactionPick struct {
 
 // nextCompactionLocked chooses the next compaction for the table: fully
 // expired sstables first (checked every ExpiredCheckInterval), then UCS's
-// (or the time-window mode's) pick, then an sstable worth compacting for its
-// tombstones.
+// pick (in each time window, with windows), then an sstable worth
+// compacting for its tombstones.
 func (t *Table) nextCompactionLocked() *compactionPick {
 	now := t.e.opts.Now()
 	if t.o().ExpiredCheckInterval < 0 || now.Sub(t.lastExpiredCheck) >= t.o().ExpiredCheckInterval {
@@ -923,15 +788,9 @@ func (t *Table) spaceAmplificationJobLocked() []*fileMeta {
 	// The fragments of one run can fall in different density levels (a
 	// shard's last fragment is smaller); compacting a single run with
 	// itself would only rewrite it, again and again.
-	runOf := func(f *fileMeta) uint64 {
-		if f.run != 0 {
-			return f.run
-		}
-		return f.num
-	}
 	runs := map[uint64]bool{}
 	for _, f := range append(slices.Clone(top.files), next.files...) {
-		runs[runOf(f)] = true
+		runs[f.runID()] = true
 	}
 	if len(runs) < 2 {
 		return nil
@@ -1112,8 +971,8 @@ func uncoveredTokenShare(f *fileMeta, overlaps []*fileMeta) float64 {
 }
 
 // dueFileLocked returns an sstable worth compacting on its own for its
-// tombstones (worthDroppingTombstonesLocked): with the time-window mode the
-// smallest such sstable, as TimeWindowCompactionStrategy picks; otherwise
+// tombstones (worthDroppingTombstonesLocked): with time windows the one
+// holding the oldest data, as ScyllaDB's TWCS picks; otherwise
 // the largest, as SizeTieredCompactionStrategy picks. Cassandra 5.0's UCS
 // has no single-sstable tombstone compactions; the engine adds them to UCS
 // tables, as this design's due-file picking.
@@ -1133,10 +992,8 @@ func (t *Table) dueFileLocked(nowSec int64) *fileMeta {
 		switch {
 		case best == nil:
 			best = f
-		case t.o().TimeWindow > 0 && !t.o().TimeWindowCassandra && f.minTS < best.minTS:
+		case t.o().TimeWindow > 0 && f.minTS < best.minTS:
 			best = f // ScyllaDB's TWCS: the oldest data first
-		case t.o().TimeWindow > 0 && t.o().TimeWindowCassandra && f.size < best.size:
-			best = f
 		case t.o().TimeWindow <= 0 && f.size > best.size:
 			best = f
 		}
@@ -1275,9 +1132,6 @@ var errCompactionAborted = errors.New("lsm: compaction aborted")
 // fixed token boundaries chosen from the output's estimated density, so a
 // partition is never split and shards can be written in parallel.
 func (t *Table) outputShards(inputs []*fileMeta) [][2][]byte {
-	if t.o().TimeWindow > 0 {
-		return [][2][]byte{{nil, nil}}
-	}
 	lo, hi := inputs[0].smallest.UserKey, inputs[0].largest.UserKey
 	for _, f := range inputs {
 		if bytes.Compare(f.smallest.UserKey, lo) < 0 {
@@ -1685,8 +1539,8 @@ func (c *compaction) compactShard(s int) error {
 		defer lookup.close()
 	}
 
-	// Output builders, one per bucket: the time window of the data in the
-	// time-window mode (rows split by timestamp), a single bucket otherwise.
+	// Output builders, one per bucket: the time window of the data with
+	// time windows (rows split by timestamp), a single bucket otherwise.
 	split := t.timeSplitter()
 	type outBuilder struct {
 		b                 *sstBuilder

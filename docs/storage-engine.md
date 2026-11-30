@@ -10,8 +10,8 @@ Pebble's reader and writer. Compaction is Cassandra 5's Unified Compaction
 Strategy (UCS) per table.
 
 Status: M6 is done: Cassandra's architecture and timestamp semantics, a
-merging iterator, UCS compaction with sharding and parallel compactions, a
-time-window mode, Cassandra's purge rules, read and on-disk snapshots,
+merging iterator, UCS compaction with sharding and parallel compactions
+(optionally by time window), Cassandra's purge rules, read and on-disk snapshots,
 streaming (export and validated import) and Merkle trees for repair, all
 checked by a randomized model test with crashes. Benchmarks against Pebble
 for each milestone are in section 10.
@@ -23,8 +23,8 @@ for each milestone are in section 10.
   tables do not interfere with each other's compaction.
 - **Cassandra's semantics**: last-write-wins by cell timestamp, timestamped
   tombstones, TTLs, `gc_grace_seconds`.
-- **UCS compaction per table**, as in Cassandra 5, plus a time-window mode
-  for insert-only TTL tables (M4).
+- **UCS compaction per table**, as in Cassandra 5, optionally partitioned
+  into time windows for insert-only TTL tables (M4).
 - **Partitions never split across sstables in a level or shard.** Shard
   boundaries are token boundaries, so this follows from the layout.
 - **Performance at least equal to the Pebble fork** on the workloads in
@@ -366,8 +366,8 @@ and `unified/Controller.java`.
   reclaimed as soon as readers finish with it, not when the compaction
   ends. In `BenchmarkMajorCompactionSpace` (8 runs of 200k distinct rows,
   then one full compaction), the extra space during compaction falls from
-  71.5 MiB to 9.2 MiB with 1 MiB fragments. Not used in the time-window
-  mode, whose windows must end as one file.
+  71.5 MiB to 9.2 MiB with 1 MiB fragments. In time windows too: a sealed
+  window is one run, however many fragments and shards it holds.
 - **Cross-level jobs (from ICS), when the table has no other compaction
   running, as there:**
   - *Garbage collection* (`find_garbage_collection_job`): an sstable whose
@@ -381,22 +381,6 @@ and `unified/Controller.java`.
     Two levels holding fragments of a single run are skipped (one run's
     last fragments are smaller, so they can fall a level lower, and
     compacting a run with itself would repeat forever).
-- **Time-window mode (`TableOptions.TimeWindow`):** a port of
-  `TimeWindowCompactionStrategy.getNextBackgroundSSTables` and
-  `newestBucket`: sstables are grouped by the window of their maximum write
-  timestamp. The current window is the newest one ever seen
-  (`highestWindowSeen`, which never moves back, not the wall clock); it is
-  compacted with size-tiered rules (`SizeTieredCompactionStrategy.getBuckets`
-  and `mostInterestingBucket`, `bucket_low` 0.5, `bucket_high` 1.5,
-  `min_sstable_size` 50 MiB) once it holds `min_threshold` (4) sstables. Any
-  older window with two or more sstables is compacted, its `max_threshold`
-  (32) smallest at a time (`trimToThreshold`). Windows are visited newest
-  first; the first eligible wins. Output is not sharded, so a window ends
-  as one file that expires as a whole. STCS ranks buckets by read hotness;
-  the engine has no read meters, so every hotness is 0 (as for Cassandra's
-  unread sstables) and the tie-break decides: `Collections.max` over it
-  picks the bucket with the largest average size (the code's comment says
-  the smallest; the code is followed).
 - **Choosing among buckets:** within a level, UCS picks uniformly at random
   among the buckets with the highest overlap (reservoir sampling), as
   `Level.getCompactionPick` does. One deliberate difference: Cassandra
@@ -404,54 +388,90 @@ and `unified/Controller.java`.
   level's threshold, which with per-level scaling parameters can discard a
   lower level's valid pick; the engine compares only levels with a pick.
 
-### TWCS compared with ScyllaDB's
+### Time windows (TWCS as UCS)
 
-ScyllaDB's `time_window_compaction_strategy.cc` differs from Cassandra's.
-Time-window mode follows ScyllaDB by default; `TimeWindowCassandra` keeps
-the Cassandra behaviour (no output splitting, past windows compacted to one
-sstable whenever they have more than one). ScyllaDB's rules, as
-implemented:
+`TableOptions.TimeWindow` is not a separate strategy: it is one more axis
+of UCS. Zero is a single window holding everything, which is plain UCS.
+With a window (TimeWindowCompactionStrategy's `compaction_window_unit` and
+`compaction_window_size` set it), compaction runs in two nested steps:
 
-- past windows are compacted down to one sstable only while they are
-  recent (`recent_active_windows`); afterwards stray writes into them
-  (repair, streaming) get size-tiered compaction instead of rewriting the
-  whole window each time;
-- size-tiered compaction in past windows needs only 2 similar sstables;
-- flush and compaction output is split by window
-  (`make_interposer_consumer`, up to 100 windows), so out-of-order writes
-  do not mix windows in one sstable;
-- the single sstable compacted for tombstones is the one with the oldest
-  minimum timestamp; `worth_dropping_tombstones` has no overlap check;
-- a past window's whole-window compaction waits while the table has
-  another compaction running.
+1. **Partition by time window.** Flush, compaction and streamed-in output
+   is split by the window of each cell's write timestamp
+   (`row.SplitByTimestamp`; a row deletion goes with its timestamp, and a
+   row whose cells fall in several windows is split cell by cell), up to
+   100 windows per write (ScyllaDB's `segregate_by_timestamp`). No sstable
+   holds two windows' data, so each window's sstables expire whole
+   together. Files are grouped by the window of their newest data.
+2. **UCS inside each window.** Each window gets its own UCS pick over its
+   own files: levels, overlap buckets, shards and parallel output, as for
+   any UCS table. Data of two windows is never compacted together.
 
-Also as in ScyllaDB:
+Windows differ by age. The current window is the newest one ever seen
+(`highestWindowSeen`, which never moves back; not the wall clock).
 
-- a window's files are counted by run, not by file, so the fragments of
-  one compaction output (`FragmentSize`) do not make the window look like
-  it needs compacting again; run ids persist in the manifest;
-- a row whose cells fall in several windows is split cell by cell
-  (`row.SplitByTimestamp`; a row deletion goes with its timestamp), so each
-  window's sstables hold only that window's timestamps and expire whole;
-- `UnsafeAggressiveExpiration` (Scylla's
-  `unsafe_aggressive_sstable_expiration`) drops fully expired sstables
-  without checking that they shadow nothing in other sstables. It is only
-  safe for TTL-only workloads without explicit deletes or overwrites.
+| Window | What compacts it |
+|---|---|
+| Current (newest seen) | The table's UCS rules (`scaling_parameters`), sharded by density. |
+| Just closed (recent) | Compacted until no two of its sstables overlap: UCS's buckets with a threshold of 2, one run per shard at the end. Then it is sealed. |
+| Older (sealed) | UCS, without the window's largest run: late writes (repair, hints, streaming) compact with each other, not with the sealed data. |
 
-`BenchmarkTimeWindow` (30 hourly windows, 6 h TTL, 10 % of writes 1–4 h
-late, one run, `STCSMinSSTableSize` scaled to the ~1 MiB windows):
+- **Recent windows** follow ScyllaDB's `recent_active_windows`: a window is
+  recent once it has been the newest, and sealed when the compaction that
+  leaves none of its sstables overlapping is picked (or when none overlap).
+  Writes landing in it after that are late data. Sealing does not wait for
+  other compactions; each shard's bucket is compacted on its own, in
+  parallel.
+- **Sealed windows leave out their largest run.** UCS would otherwise put
+  a small window's sealed data in the same density level as the late runs
+  landing in it (level 0 reaches about three flushes), and rewrite it with
+  every few of them. Late runs merge with each other until one outgrows
+  the sealed run.
+- **Choosing across windows:** each window's pick is scored by how far its
+  overlap is past its threshold (overlap over threshold); the highest
+  wins, ties going to the newer window, so ingestion never waits for an
+  older window's compaction.
+- **Sharding keeps whole-file expiry.** Each shard of a window holds only
+  that window's timestamps, so a window's shards expire together
+  (`fullyExpiredLocked` drops them without reading them). The newest
+  window's flushed rows are cut at the flush's shard boundaries. Older
+  windows' rows in a flush (late writes) are not: those boundaries are
+  sized for the whole memtable, and would cut a few kilobytes of late data
+  into dozens of tiny files. Compaction shards them by their own density.
+- **Tombstone compactions** pick the qualifying sstable with the oldest
+  data, as ScyllaDB's TWCS does. ICS's cross-level jobs (garbage
+  collection, space amplification) are not used with windows.
+- **`UnsafeAggressiveExpiration`** (`unsafe_aggressive_sstable_expiration`)
+  drops fully expired sstables without checking that they shadow nothing
+  in other sstables. It is only safe for TTL-only workloads without
+  explicit deletes or overwrites.
+- **Size-tiered options** (`min_threshold`, `max_threshold`) are accepted
+  and ignored: every strategy runs as UCS.
 
-| mode | ns/write | write-amp | avg disk MiB | end disk MiB | mixed-window files | whole files expired |
-|---|---|---|---|---|---|---|
-| Cassandra | 3981 | 1.99 | 7.24 | 8.52 | 10 | 20 |
-| ScyllaDB rules | 4288 | 2.94 | 4.68 | 5.12 | 0 | 114 |
-| + aggressive expiry | 4512 | 2.94 | 4.68 | 5.12 | 0 | 115 |
+Keep `TimeWindow` at 0 for tables that are updated or deleted from: with
+K live windows a key can be in K windows' sstables, so a read spanning all
+time checks K sets (partition Bloom filters keep point and partition reads
+cheap).
 
-Splitting by window costs write amplification (late writes create small
-runs in old windows, which are compacted again), and buys 35–40 % less
-disk because expired data leaves in whole files instead of waiting in
-sstables that mix windows. With the default 50 MiB `min_sstable_size` and
-windows this small, every run counts as small and write-amp was 8.8.
+`BenchmarkTimeWindow` (30 hourly windows aligned on the hours, 100k writes
+an hour flushed every 25k, about 1 MiB, the smallest flush size UCS uses;
+6 h TTL, 10 % of writes 1–4 h late). The previous implementation is
+ScyllaDB's TWCS rules (size-tiered current window, unsharded output) on
+the same workload:
+
+| Mode | write-amp | avg disk MiB | whole files expired | sstables at end |
+|---|---|---|---|---|
+| ScyllaDB rules (before) | 3.01 | 20.43 | 125 | — |
+| Default (UCS T4 in each window) | 2.99 | 20.43 | 109 | 18 |
+| Sharded (shard targets scaled down) | 3.31 | 20.51 | 509 | 95 |
+| + aggressive expiry | 2.99 | 20.43 | 109 | 18 |
+
+Write amplification and disk use match the size-tiered rules. With twice
+the writes per hour it is 3.30 against 3.11: late runs much smaller than a
+flush all fall in UCS's level 0, which is not size-tiered inside, so they
+are merged a few more times than STCS's size buckets would. Sharding costs
+about 10 % more writes on windows this small (4 MiB cut into 256 KiB
+shards); on real windows it splits each window's compactions into parallel
+pieces instead of one large single-threaded one.
 
 ## 9. Purging (M5)
 
@@ -525,9 +545,9 @@ differences it found were fixed or are listed.) Cell reconciliation
   overlapping sstables' token ranges times that ratio still exceeds the
   threshold (Cassandra estimates the share from index samples, the engine
   from token spans, assuming keys spread evenly; BTI sstables, like these,
-  always count as informative). The time-window mode picks the smallest
-  qualifying sstable, as TWCS does; UCS tables pick the largest, as STCS
-  does. Cassandra 5.0's UCS has no such compactions: for UCS tables they
+  always count as informative). With time windows the sstable with the
+  oldest data is picked, as ScyllaDB's TWCS does; otherwise the largest,
+  as STCS does. Cassandra 5.0's UCS has no such compactions: for UCS tables they
   are this design's due-file picking, an extension. A file written in the
   current second never qualifies, so with an interval of 0 a file whose
   tombstones cannot be dropped yet is not rewritten in a loop.
@@ -802,6 +822,6 @@ Where the engine is still slower, and why:
 | **M2** (done) | Cassandra's timestamp semantics (row codec, merge on read and flush, timestamp-ordered reads); periodic and group commit log sync; the speed fixes in section 10. |
 | **M3** (done) | Merging iterator, UCS for one shard per table, model test, reference-counted read states. |
 | **M3.1** (done) | Speed: compaction reads outside the block cache, copy-free merging iterator, WAL segment recycling, fewer read allocations. |
-| **M4** (done) | UCS sharding of flushes and compactions, overlap buckets, parallel output shards and concurrent compactions per table, time-window mode. |
+| **M4** (done) | UCS sharding of flushes and compactions, overlap buckets, parallel output shards and concurrent compactions per table, time windows. |
 | **M5** (done) | Purge rule in compactions, per-sstable summaries in the manifest, fully expired sstable drops, single-sstable tombstone compactions. |
 | **M6** (done) | Read snapshots, on-disk snapshots, range export and validated import (linked when possible), Merkle trees for repair; final benchmarks against Pebble. |
