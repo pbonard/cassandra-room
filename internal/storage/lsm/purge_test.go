@@ -684,6 +684,20 @@ func TestTimeWindowRules(t *testing.T) {
 	for _, x := range p {
 		require.EqualValues(t, small, x.size)
 	}
+	// Those four merged into one run four times bigger: new small runs are
+	// size-tiered apart from it (and from the sealed shards).
+	sealedShards := slices.Clone(tbl.files[:5])
+	tbl.files = append(sealedShards, f(5, 4*small, "b", "u"))
+	for range 3 {
+		tbl.files = append(tbl.files, f(5, small, "b", "u"))
+	}
+	require.Nil(t, tbl.pickCompactionLocked())
+	tbl.files = append(tbl.files, f(5, small, "b", "u"))
+	p = tbl.pickCompactionLocked()
+	require.Len(t, p, 4)
+	for _, x := range p {
+		require.EqualValues(t, small, x.size, "not with the bigger run")
+	}
 	// Picks of two windows: the one further past its threshold wins.
 	tbl.files = append(tbl.files, f(6, big, "a", "z"), f(6, big, "a", "z"), f(6, big, "a", "z"), f(6, big, "a", "z"))
 	p = tbl.pickCompactionLocked()

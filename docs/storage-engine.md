@@ -413,7 +413,7 @@ Windows differ by age. The current window is the newest one ever seen
 |---|---|
 | Current (newest seen) | The table's UCS rules (`scaling_parameters`), sharded by density. |
 | Just closed (recent) | Compacted until no two of its sstables overlap: UCS's buckets with a threshold of 2, one run per shard at the end. Then it is sealed. |
-| Older (sealed) | UCS, without the window's largest run: late writes (repair, hints, streaming) compact with each other, not with the sealed data. |
+| Older (sealed) | Size-tiered by run: late writes (repair, hints, streaming) compact with overlapping runs of similar size, not with the sealed data. |
 
 - **Recent windows** follow ScyllaDB's `recent_active_windows`: a window is
   recent once it has been the newest, and sealed when the compaction that
@@ -421,13 +421,21 @@ Windows differ by age. The current window is the newest one ever seen
   Writes landing in it after that are late data. Sealing does not wait for
   other compactions; each shard's bucket is compacted on its own, in
   parallel.
-- **Sealed windows leave out their largest run.** UCS would otherwise put
-  a small window's sealed data in the same density level as the late runs
-  landing in it (level 0 reaches about three flushes), and rewrite it with
-  every few of them. Late runs merge with each other until one outgrows
-  the sealed run.
-- **Choosing across windows:** each window's pick is scored by how far its
-  overlap is past its threshold (overlap over threshold); the highest
+- **Sealed windows are size-tiered.** Late writes reach an old window in
+  runs much smaller than a flush (a few percent of each flush). UCS would
+  put them all in level 0 (which reaches about three flushes) and merge
+  any four overlapping ones regardless of size: a new run with a bigger one
+  made of earlier runs, again and again, and with the sealed data itself
+  while the window is small. Instead, a sealed window's runs are bucketed
+  as STCS does (0.5 to 1.5 times the bucket's average size), and the
+  overlapping runs of a bucket are compacted once they reach the level-0
+  threshold (4 with T4). Late data thus grows fourfold at each merge and
+  reaches the sealed run only once it is as large. Runs that do not
+  overlap are never merged: a sharded window's seal leaves one run per
+  shard, all of similar size.
+- **Choosing across windows:** each window's pick is scored by how far it
+  is past its threshold (overlap, or runs for a sealed window, over the
+  threshold); the highest
   wins, ties going to the newer window, so ingestion never waits for an
   older window's compaction.
 - **Sharding keeps whole-file expiry.** Each shard of a window holds only
@@ -461,17 +469,18 @@ the same workload:
 | Mode | write-amp | avg disk MiB | whole files expired | sstables at end |
 |---|---|---|---|---|
 | ScyllaDB rules (before) | 3.01 | 20.43 | 125 | — |
-| Default (UCS T4 in each window) | 2.99 | 20.43 | 109 | 18 |
-| Sharded (shard targets scaled down) | 3.31 | 20.51 | 509 | 95 |
-| + aggressive expiry | 2.99 | 20.43 | 109 | 18 |
+| Default (UCS T4 in each window) | 2.86 | 20.44 | 175 | 30 |
+| Sharded (shard targets scaled down) | 3.02 | 20.53 | 721 | 130 |
+| + aggressive expiry | 2.86 | 20.44 | 175 | 30 |
 
-Write amplification and disk use match the size-tiered rules. With twice
-the writes per hour it is 3.30 against 3.11: late runs much smaller than a
-flush all fall in UCS's level 0, which is not size-tiered inside, so they
-are merged a few more times than STCS's size buckets would. Sharding costs
-about 10 % more writes on windows this small (4 MiB cut into 256 KiB
-shards); on real windows it splits each window's compactions into parallel
-pieces instead of one large single-threaded one.
+With twice the writes per hour: 2.93 against 3.11. With the benchmark's
+earlier setup (hours not aligned on windows, so two windows take writes at
+once, and 0.2 MiB flushes): 1.76 against 2.97. Disk use is the same. More
+sstables remain (late runs in sealed windows wait for three similar
+ones), so a read spanning old windows may check a few more files.
+Sharding costs about 5 % more writes on windows this small (4 MiB cut into
+256 KiB shards); on real windows it splits each window's compactions into
+parallel pieces instead of one large single-threaded one.
 
 ## 9. Purging (M5)
 

@@ -517,13 +517,14 @@ func (o *TableOptions) timeWindow(f *fileMeta) int64 {
 //     sharing a key with another all at once (UCS's buckets with a
 //     threshold of 2), until no two of its sstables overlap; it is then
 //     sealed, and expires whole;
-//   - any other window, the newest one included, gets the table's UCS
-//     rules: late writes into an old window (repair, hints, streaming)
-//     land in its lowest density level and compact with each other, not
-//     with the window's large sealed shards.
+//   - a sealed window (past, no longer recent) only receives late writes
+//     (repair, hints, streaming): its runs are size-tiered
+//     (sealedPickLocked), so late runs compact with runs of their size,
+//     not with the window's sealed data;
+//   - the newest window gets the table's UCS rules.
 //
-// Across windows, the pick furthest past its threshold wins (overlap over
-// threshold); ties go to the newer window, so ingestion never waits for an
+// Across windows, the pick furthest past its threshold wins (overlap, or
+// runs, over threshold); ties go to the newer window, so ingestion never waits for an
 // older window's compaction.
 func (t *Table) timeWindowPickLocked(files []*fileMeta) []*fileMeta {
 	windows := map[int64][]*fileMeta{}
@@ -567,7 +568,7 @@ func (t *Table) timeWindowPickLocked(files []*fileMeta) []*fileMeta {
 				delete(t.recentWindows, w) // sealed: one run
 			}
 		case w < now:
-			pick, score = t.ucsPickScoredLocked(withoutLargestRun(fs))
+			pick, score = t.sealedPickLocked(fs)
 		default:
 			pick, score = t.ucsPickScoredLocked(fs)
 		}
@@ -593,22 +594,93 @@ func (f *fileMeta) runID() uint64 {
 	return f.num
 }
 
-// withoutLargestRun returns files without those of their largest run (by
-// total size): a past window's sealed data, which late runs landing in the
-// window are not compacted with until they outgrow it (UCS would put it in
-// their level whenever the window is small, below a few flushes). A run
-// is the files one flush or compaction wrote (fileMeta.run).
-func withoutLargestRun(files []*fileMeta) []*fileMeta {
-	sizes := map[uint64]uint64{}
-	var largest uint64
+// sealedPickLocked picks the late runs to compact in a sealed window: runs
+// (the files one flush or compaction wrote) are size-tiered, as STCS
+// buckets them, so a run is only compacted with runs of similar size (0.5
+// to 1.5 times the bucket's average). Late writes reach an old window in
+// runs much smaller than a flush, which UCS would all put in its level 0
+// and merge regardless of size, again and again with the bigger runs made
+// of earlier ones, and with the window's sealed data while the window is
+// small. Here they grow by the threshold's factor at each merge instead,
+// and reach the sealed run only once they are as large. The overlapping
+// runs of one size bucket are compacted once they reach the level-0
+// threshold (the most runs win, ties to the smaller sizes), at most
+// MaxSSTablesToCompact files; the score is runs over the threshold.
+func (t *Table) sealedPickLocked(files []*fileMeta) ([]*fileMeta, float64) {
+	type run struct {
+		files []*fileMeta
+		size  uint64
+	}
+	byID := map[uint64]*run{}
+	var runs []*run
 	for _, f := range files {
-		r := f.runID()
-		sizes[r] += f.size
-		if largest == 0 || sizes[r] > sizes[largest] {
-			largest = r
+		r := byID[f.runID()]
+		if r == nil {
+			r = &run{}
+			byID[f.runID()] = r
+			runs = append(runs, r)
+		}
+		r.files = append(r.files, f)
+		r.size += f.size
+	}
+	slices.SortStableFunc(runs, func(a, b *run) int { return cmp.Compare(a.size, b.size) })
+	type bucket struct {
+		runs []*run
+		avg  float64
+	}
+	var buckets []*bucket
+	for _, r := range runs {
+		sz := float64(r.size)
+		if n := len(buckets); n > 0 {
+			if b := buckets[n-1]; sz >= 0.5*b.avg && sz <= 1.5*b.avg {
+				b.avg = (b.avg*float64(len(b.runs)) + sz) / float64(len(b.runs)+1)
+				b.runs = append(b.runs, r)
+				continue
+			}
+		}
+		buckets = append(buckets, &bucket{runs: []*run{r}, avg: sz})
+	}
+	// Within a size bucket, only runs that overlap are compacted together:
+	// the runs of a sharded window's seal (one per shard) are of similar
+	// size but share no key, and merging them would gain nothing.
+	threshold := t.o().threshold(0)
+	var best []*run
+	for _, b := range buckets {
+		if len(b.runs) < threshold {
+			continue
+		}
+		var fs []*fileMeta
+		runOf := map[*fileMeta]*run{}
+		for _, r := range b.runs {
+			fs = append(fs, r.files...)
+			for _, f := range r.files {
+				runOf[f] = r
+			}
+		}
+		for _, ob := range assignBuckets(2, overlapSets(fs)) {
+			var rs []*run
+			for _, f := range ob.files() {
+				if r := runOf[f]; !slices.Contains(rs, r) {
+					rs = append(rs, r)
+				}
+			}
+			if len(rs) >= threshold && len(rs) > len(best) {
+				best = rs
+			}
 		}
 	}
-	return slices.DeleteFunc(slices.Clone(files), func(f *fileMeta) bool { return f.runID() == largest })
+	if best == nil {
+		return nil, 0
+	}
+	slices.SortStableFunc(best, func(a, b *run) int { return cmp.Compare(a.size, b.size) })
+	var pick []*fileMeta
+	for _, r := range best {
+		if len(pick)+len(r.files) > max(2, t.o().MaxSSTablesToCompact) && len(pick) >= 2 {
+			break
+		}
+		pick = append(pick, r.files...)
+	}
+	return pick, float64(len(best)) / float64(threshold)
 }
 
 // sealPickLocked picks, among a window's files, the sstables to compact so
