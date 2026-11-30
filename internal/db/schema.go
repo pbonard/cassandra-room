@@ -758,6 +758,9 @@ func compactionOptions(m map[string]string, gcGrace int) (lsm.TableOptions, erro
 		default:
 			return o, invalidf("%s is not valid for compaction_window_unit", unit)
 		}
+		if int64(size) > math.MaxInt64/int64(time.Second)/d {
+			return o, invalidf("%s is too large", "compaction_window_size")
+		}
 		o.TimeWindow = time.Duration(d*int64(size)) * time.Second
 		o.UnsafeAggressiveExpiration = strings.EqualFold(m["unsafe_aggressive_sstable_expiration"], "true")
 	default:

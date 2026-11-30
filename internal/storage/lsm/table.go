@@ -109,8 +109,12 @@ func (t *Table) o() *TableOptions { return t.opts.Load() }
 // options they started with.
 func (t *Table) SetOptions(o TableOptions) {
 	o.ensureDefaults()
-	t.opts.Store(&o)
 	t.e.mu.Lock()
+	old := t.o().TimeWindow
+	t.opts.Store(&o)
+	if o.TimeWindow != old {
+		t.resetWindowsLocked()
+	}
 	t.e.maybeScheduleCompactionsLocked()
 	t.e.mu.Unlock()
 }

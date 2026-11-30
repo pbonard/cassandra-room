@@ -206,6 +206,7 @@ func (e *Engine) recover() error {
 			bump(f.num)
 		}
 		sortFilesNewestFirst(t.files)
+		t.observeWindowsLocked(t.files)
 		e.mu.tables[id] = t
 	}
 
@@ -307,6 +308,7 @@ func (e *Engine) recover() error {
 			return err
 		}
 		t.files = append(slices.Clone(metas), t.files...)
+		t.observeWindowsLocked(metas)
 	}
 
 	walNum := nextFileNum
@@ -968,6 +970,7 @@ func (e *Engine) flushOne() error {
 				size += m.size
 			}
 			t.files = append(slices.Clone(metas), t.files...)
+			t.observeWindowsLocked(metas)
 			t.observeFlushLocked(size)
 			e.metrics.bytesFlushed.Add(int64(size))
 			e.metrics.flushes.Add(1)

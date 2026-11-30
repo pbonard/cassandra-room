@@ -160,13 +160,17 @@ func (o *TableOptions) windowOfTS(ts int64) int64 {
 	if ts == math.MinInt64 {
 		return math.MinInt64
 	}
-	w := o.TimeWindow.Microseconds()
+	w := o.windowMicros()
 	q := ts / w
 	if ts%w < 0 {
 		q--
 	}
 	return q
 }
+
+// windowMicros is the window length in microseconds, the timestamps' unit
+// (at least one).
+func (o *TableOptions) windowMicros() int64 { return max(o.TimeWindow.Microseconds(), 1) }
 
 // timeSplitter returns the function splitting rows by time window, or nil
 // when output is not segregated (no time windows, or a Merger that cannot
@@ -496,14 +500,7 @@ func (t *Table) ucsPickScoredLocked(files []*fileMeta) ([]*fileMeta, float64) {
 // timeWindow returns the window of a file's newest data
 // (TimeWindowCompactionStrategy.getWindowBoundsInMillis, by maximum
 // timestamp in microseconds).
-func (o *TableOptions) timeWindow(f *fileMeta) int64 {
-	w := o.TimeWindow.Microseconds()
-	q := f.maxTS / w
-	if f.maxTS%w < 0 {
-		q-- // floor
-	}
-	return q
-}
+func (o *TableOptions) timeWindow(f *fileMeta) int64 { return o.windowOfTS(f.maxTS) }
 
 // timeWindowPickLocked runs UCS inside each time window (TableOptions.
 // TimeWindow): files are grouped by the window of their newest data, and
@@ -541,18 +538,11 @@ func (t *Table) timeWindowPickLocked(files []*fileMeta) []*fileMeta {
 	}
 	slices.Sort(keys)
 	slices.Reverse(keys)
-	if !t.windowSeen || keys[0] > t.highestWindowSeen {
-		t.highestWindowSeen, t.windowSeen = keys[0], true
-		t.currentWindow.Store(keys[0])
-		t.currentWindowSeen.Store(true)
-	}
-	if t.recentWindows == nil {
-		t.recentWindows = map[int64]bool{}
-	}
+	t.observeWindowsLocked(files)
 	now := t.highestWindowSeen
 	var best []*fileMeta
 	bestScore := 0.0
-	sealing, sealed := false, int64(0)
+	sealing, seal, sealed := false, false, int64(0)
 	for _, w := range keys {
 		fs := windows[w]
 		if w >= now {
@@ -560,11 +550,12 @@ func (t *Table) timeWindowPickLocked(files []*fileMeta) []*fileMeta {
 		}
 		var pick []*fileMeta
 		var score float64
-		last := false
+		last, isSeal := false, false
 		switch {
 		case w < now && t.recentWindows[w]:
+			isSeal = true
 			pick, score, last = t.sealPickLocked(fs)
-			if pick == nil && !t.windowCompactingLocked(w) {
+			if pick == nil && !t.windowCompactingLocked(w, true) {
 				delete(t.recentWindows, w) // sealed: one run
 			}
 		case w < now:
@@ -574,15 +565,74 @@ func (t *Table) timeWindowPickLocked(files []*fileMeta) []*fileMeta {
 		}
 		if len(pick) >= 2 && score > bestScore {
 			best, bestScore = pick, score
-			sealing, sealed = last, w
+			// Not while a compaction other than a seal of another bucket
+			// (a UCS one, started while the window was the newest) uses
+			// the window's files: its output may overlap this one's.
+			sealing, seal, sealed = last && !t.windowCompactingLocked(w, false), isSeal, w
+		}
+	}
+	if seal {
+		for _, f := range best {
+			f.sealing = true
 		}
 	}
 	if sealing {
 		// The pick seals the window: what lands in it from now on is late
-		// data, for UCS (not another whole-window compaction).
+		// data, size-tiered (sealedPickLocked), not another whole-window
+		// compaction.
 		delete(t.recentWindows, sealed)
 	}
 	return best
+}
+
+// observeWindowsLocked records the windows of files the table now holds
+// (on open, flush, import and each pick). A window newer than the newest
+// seen becomes the newest, and it and every window between the two are
+// recent, to be sealed once past: a flush or import can bring several
+// windows at once, and a window skipped over would never be sealed. The
+// first time (an engine opening, or a table's first flush), the newest two
+// windows are recent: the one before the newest may not have been sealed
+// before a restart (recent windows are not kept across restarts); older
+// ones are taken as sealed, as resealing each would rewrite them all with
+// their late runs.
+func (t *Table) observeWindowsLocked(files []*fileMeta) {
+	if t.o().TimeWindow <= 0 || len(files) == 0 {
+		return
+	}
+	if t.recentWindows == nil {
+		t.recentWindows = map[int64]bool{}
+	}
+	var ws []int64
+	for _, f := range files {
+		if w := t.o().timeWindow(f); !slices.Contains(ws, w) {
+			ws = append(ws, w)
+		}
+	}
+	slices.Sort(ws)
+	slices.Reverse(ws)
+	if !t.windowSeen {
+		for _, w := range ws[:min(2, len(ws))] {
+			t.recentWindows[w] = true
+		}
+		t.highestWindowSeen, t.windowSeen = ws[0], true
+	} else {
+		for _, w := range ws {
+			if w > t.highestWindowSeen {
+				t.recentWindows[w] = true
+			}
+		}
+		t.highestWindowSeen = max(t.highestWindowSeen, ws[0])
+	}
+	t.currentWindow.Store(t.highestWindowSeen)
+	t.currentWindowSeen.Store(true)
+}
+
+// resetWindowsLocked forgets the windows seen, when the window length
+// changes: window numbers of one length mean nothing in another.
+func (t *Table) resetWindowsLocked() {
+	t.highestWindowSeen, t.windowSeen, t.recentWindows = 0, false, nil
+	t.currentWindowSeen.Store(false)
+	t.observeWindowsLocked(t.files)
 }
 
 // runID identifies the run f belongs to: the files one flush or compaction
@@ -594,23 +644,31 @@ func (f *fileMeta) runID() uint64 {
 	return f.num
 }
 
-// sealedPickLocked picks the late runs to compact in a sealed window: runs
-// (the files one flush or compaction wrote) are size-tiered, as STCS
-// buckets them, so a run is only compacted with runs of similar size (0.5
-// to 1.5 times the bucket's average). Late writes reach an old window in
-// runs much smaller than a flush, which UCS would all put in its level 0
-// and merge regardless of size, again and again with the bigger runs made
-// of earlier ones, and with the window's sealed data while the window is
-// small. Here they grow by the threshold's factor at each merge instead,
-// and reach the sealed run only once they are as large. The overlapping
-// runs of one size bucket are compacted once they reach the level-0
-// threshold (the most runs win, ties to the smaller sizes), at most
-// MaxSSTablesToCompact files; the score is runs over the threshold.
+// sealedPickLocked picks the late runs to compact in a sealed window. Late
+// writes reach an old window in runs much smaller than a flush, which UCS
+// would all put in its level 0 and merge regardless of size, again and
+// again with the bigger runs made of earlier ones, and with the window's
+// sealed data while the window is small. Instead runs (the files one flush
+// or compaction wrote) are size-tiered as STCS buckets sstables: by
+// density (size over the share of the token space the run covers, so a
+// shard of a sealed window counts as the whole window), runs within 0.5
+// to 1.5 times a bucket's average together, and every run below a floor
+// (a sixteenth of the flush size, as STCS's min_sstable_size: 16 MiB for
+// 256 MiB flushes) in one bucket, so late runs of scattered small sizes
+// still merge. A higher floor merges the bigger runs made of earlier late
+// runs with every few new ones again. In a bucket, the
+// files of runs that cover a common key (UCS's overlap buckets) are
+// compacted once that key is covered by the level-0 threshold's number of
+// runs (4 with T4): a run spanning several shards of the sealed data does
+// not pull them all in. Late data thus grows by that factor at each merge
+// and meets the sealed data only once it is as dense. The score is that
+// overlap over the threshold.
 func (t *Table) sealedPickLocked(files []*fileMeta) ([]*fileMeta, float64) {
 	type run struct {
-		files []*fileMeta
-		size  uint64
+		files      []*fileMeta
+		size, span float64
 	}
+	own := t.own.Load()
 	byID := map[uint64]*run{}
 	var runs []*run
 	for _, f := range files {
@@ -621,66 +679,50 @@ func (t *Table) sealedPickLocked(files []*fileMeta) ([]*fileMeta, float64) {
 			runs = append(runs, r)
 		}
 		r.files = append(r.files, f)
-		r.size += f.size
+		r.size += float64(f.size)
+		r.span += own.span(f.smallest.UserKey, f.largest.UserKey)
 	}
-	slices.SortStableFunc(runs, func(a, b *run) int { return cmp.Compare(a.size, b.size) })
+	floor := t.flushSizeBytesLocked() / 16
+	density := func(r *run) float64 { return max(r.size/max(r.span, 1e-9), floor) }
+	slices.SortStableFunc(runs, func(a, b *run) int { return cmp.Compare(density(a), density(b)) })
 	type bucket struct {
 		runs []*run
 		avg  float64
 	}
 	var buckets []*bucket
 	for _, r := range runs {
-		sz := float64(r.size)
+		d := density(r)
 		if n := len(buckets); n > 0 {
-			if b := buckets[n-1]; sz >= 0.5*b.avg && sz <= 1.5*b.avg {
-				b.avg = (b.avg*float64(len(b.runs)) + sz) / float64(len(b.runs)+1)
+			if b := buckets[n-1]; d >= 0.5*b.avg && d <= 1.5*b.avg {
+				b.avg = (b.avg*float64(len(b.runs)) + d) / float64(len(b.runs)+1)
 				b.runs = append(b.runs, r)
 				continue
 			}
 		}
-		buckets = append(buckets, &bucket{runs: []*run{r}, avg: sz})
+		buckets = append(buckets, &bucket{runs: []*run{r}, avg: d})
 	}
-	// Within a size bucket, only runs that overlap are compacted together:
-	// the runs of a sharded window's seal (one per shard) are of similar
-	// size but share no key, and merging them would gain nothing.
+	// A run's files do not overlap each other, so the number of files over
+	// a key is the number of runs over it.
 	threshold := t.o().threshold(0)
-	var best []*run
+	var best *ucsBucket
 	for _, b := range buckets {
 		if len(b.runs) < threshold {
 			continue
 		}
 		var fs []*fileMeta
-		runOf := map[*fileMeta]*run{}
 		for _, r := range b.runs {
 			fs = append(fs, r.files...)
-			for _, f := range r.files {
-				runOf[f] = r
-			}
 		}
-		for _, ob := range assignBuckets(2, overlapSets(fs)) {
-			var rs []*run
-			for _, f := range ob.files() {
-				if r := runOf[f]; !slices.Contains(rs, r) {
-					rs = append(rs, r)
-				}
-			}
-			if len(rs) >= threshold && len(rs) > len(best) {
-				best = rs
+		for _, ob := range assignBuckets(threshold, overlapSets(fs)) {
+			if best == nil || ob.maxOverlap > best.maxOverlap {
+				best = &ob
 			}
 		}
 	}
 	if best == nil {
 		return nil, 0
 	}
-	slices.SortStableFunc(best, func(a, b *run) int { return cmp.Compare(a.size, b.size) })
-	var pick []*fileMeta
-	for _, r := range best {
-		if len(pick)+len(r.files) > max(2, t.o().MaxSSTablesToCompact) && len(pick) >= 2 {
-			break
-		}
-		pick = append(pick, r.files...)
-	}
-	return pick, float64(len(best)) / float64(threshold)
+	return overlappingPick(best, max(2, t.o().MaxSSTablesToCompact)), float64(best.maxOverlap) / float64(threshold)
 }
 
 // sealPickLocked picks, among a window's files, the sstables to compact so
@@ -700,15 +742,25 @@ func (t *Table) sealPickLocked(files []*fileMeta) (pick []*fileMeta, score float
 	if chosen == nil {
 		return nil, 0, false
 	}
-	limit := max(2, t.o().MaxSSTablesToCompact)
-	pick = chosen.files()
-	if len(pick) > limit {
-		pick = chosen.pullOldest(limit)
-	}
+	whole := chosen.files()
+	pick = overlappingPick(chosen, max(2, t.o().MaxSSTablesToCompact))
+	// Last only if the whole bucket is compacted: a file of it left out
+	// overlaps the output.
 	rest := slices.DeleteFunc(slices.Clone(files), func(f *fileMeta) bool { return slices.Contains(pick, f) })
 	n, _ := maxOverlap(rest)
-	last = n < 2
+	last = len(pick) == len(whole) && n < 2
 	return pick, float64(chosen.maxOverlap) / 2, last
+}
+
+// overlappingPick returns a bucket's files or, when more than limit cover
+// a key, its oldest files such that no key is covered by more than limit
+// (as UCS bounds max_sstables_to_compact): with limit at least 2, that is
+// files of two runs at least, which overlap.
+func overlappingPick(b *ucsBucket, limit int) []*fileMeta {
+	if b.maxOverlap <= limit {
+		return b.files()
+	}
+	return b.pullOldest(limit)
 }
 
 // shardFromWindow is the oldest window whose flushed (or imported) rows
@@ -722,9 +774,13 @@ func (t *Table) shardFromWindow() int64 {
 }
 
 // windowCompactingLocked reports whether a compaction is using a file of
-// window w (the window cannot be told sealed from the other files alone).
-func (t *Table) windowCompactingLocked(w int64) bool {
-	return slices.ContainsFunc(t.files, func(f *fileMeta) bool { return f.compacting && t.o().timeWindow(f) == w })
+// window w (the window cannot be told sealed from the other files alone);
+// with seals false, a compaction sealing one of its buckets does not count
+// (the buckets of a window share no key, so their outputs do not overlap).
+func (t *Table) windowCompactingLocked(w int64, seals bool) bool {
+	return slices.ContainsFunc(t.files, func(f *fileMeta) bool {
+		return f.compacting && (seals || !f.sealing) && t.o().timeWindow(f) == w
+	})
 }
 
 // pickCompactionLocked chooses the next compaction for the table among the
@@ -1118,7 +1174,7 @@ func (e *Engine) runCompaction(t *Table, p *compactionPick) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, f := range p.inputs {
-		f.compacting = false
+		f.compacting, f.sealing = false, false
 		if !p.unreffed[f] {
 			f.unref()
 		}
@@ -1214,7 +1270,22 @@ func (t *Table) outputShards(inputs []*fileMeta) [][2][]byte {
 		}
 	}
 	own := t.own.Load()
-	bounds := own.boundaries(t.o().numShards(own.combinedDensity(inputs)))
+	density := own.combinedDensity(inputs)
+	if t.o().TimeWindow > 0 {
+		// Output is split by window too, so each window's output is what
+		// the shards divide: a major compaction or cleanup of every window
+		// would otherwise be cut into shards sized for all of them at once.
+		byWindow := map[int64][]*fileMeta{}
+		for _, f := range inputs {
+			w := t.o().timeWindow(f)
+			byWindow[w] = append(byWindow[w], f)
+		}
+		density = 0
+		for _, fs := range byWindow {
+			density = max(density, own.combinedDensity(fs))
+		}
+	}
+	bounds := own.boundaries(t.o().numShards(density))
 	var out [][2][]byte
 	var lower []byte
 	for _, b := range bounds {
@@ -1619,7 +1690,8 @@ func (c *compaction) compactShard(s int) error {
 		firstKey, lastKey []byte
 	}
 	builders := map[int64]*outBuilder{}
-	var buckets []int64 // open buckets, for a deterministic order
+	var windows windowCap // windows this shard writes
+	var buckets []int64   // open buckets, for a deterministic order
 	decode := purge || split != nil
 	start := func(bucket int64) (*outBuilder, error) {
 		e.mu.Lock()
@@ -1815,6 +1887,9 @@ func (c *compaction) compactShard(s int) error {
 		if split != nil {
 			var err error
 			if parts, err = split(value); err != nil {
+				return fail(err)
+			}
+			if parts, err = windows.capParts(parts, e.merger); err != nil {
 				return fail(err)
 			}
 			if len(parts) > 1 {

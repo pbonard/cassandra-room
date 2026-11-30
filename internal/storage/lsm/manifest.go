@@ -62,6 +62,9 @@ type fileMeta struct {
 	// compacting is set while a compaction uses the file. Guarded by
 	// Engine.mu.
 	compacting bool
+	// sealing: the compaction using it seals its time window (a bucket of
+	// a recent window; see timeWindowPickLocked). Guarded by Engine.mu.
+	sealing bool
 	// run identifies the files written by one flush or compaction (a run of
 	// non-overlapping fragments; one per time window in the time-window
 	// mode): the number of its first file, recorded in the manifest. Zero

@@ -408,6 +408,7 @@ func (t *Table) installImported(metas []*fileMeta, discard func()) error {
 	defer e.mu.Unlock()
 	t.files = append(t.files, metas...)
 	sortFilesNewestFirst(t.files)
+	t.observeWindowsLocked(metas)
 	t.publishLocked()
 	e.maybeScheduleCompactionsLocked()
 	return nil
