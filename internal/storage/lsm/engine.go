@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -453,6 +454,10 @@ func (e *Engine) CreateTable(id TableID) (*Table, error) {
 		return nil, err
 	}
 	t.flushedSeq = e.lastSeq
+	// A new table: every window its first flush or import brings is new,
+	// none sealed yet, so all are recent (observeWindowsLocked), unlike a
+	// table reopened with files.
+	t.windowSeen, t.highestWindowSeen = true, math.MinInt64
 	edit := &versionEdit{tables: []*tableEdit{{id: id, created: true, flushedSeq: e.lastSeq}}}
 	if err := manifest.write(edit); err != nil {
 		e.setBackgroundError(fmt.Errorf("lsm: manifest write failed: %w", err))

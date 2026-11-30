@@ -553,8 +553,7 @@ func (t *Table) timeWindowPickLocked(files []*fileMeta) []*fileMeta {
 		last, isSeal := false, false
 		switch {
 		case w < now && t.recentWindows[w]:
-			isSeal = true
-			pick, score, last = t.sealPickLocked(fs)
+			pick, score, isSeal, last = t.sealPickLocked(fs)
 			if pick == nil && !t.windowCompactingLocked(w, true) {
 				delete(t.recentWindows, w) // sealed: one run
 			}
@@ -572,6 +571,8 @@ func (t *Table) timeWindowPickLocked(files []*fileMeta) []*fileMeta {
 		}
 	}
 	if seal {
+		// A whole bucket: its output overlaps none of the window's other
+		// buckets (windowCompactingLocked).
 		for _, f := range best {
 			f.sealing = true
 		}
@@ -630,6 +631,9 @@ func (t *Table) observeWindowsLocked(files []*fileMeta) {
 // resetWindowsLocked forgets the windows seen, when the window length
 // changes: window numbers of one length mean nothing in another.
 func (t *Table) resetWindowsLocked() {
+	for _, f := range t.files {
+		f.sealing = false // of windows of the old length
+	}
 	t.highestWindowSeen, t.windowSeen, t.recentWindows = 0, false, nil
 	t.currentWindowSeen.Store(false)
 	t.observeWindowsLocked(t.files)
@@ -680,10 +684,19 @@ func (t *Table) sealedPickLocked(files []*fileMeta) ([]*fileMeta, float64) {
 		}
 		r.files = append(r.files, f)
 		r.size += float64(f.size)
-		r.span += own.span(f.smallest.UserKey, f.largest.UserKey)
+		r.span += own.rawSpan(f.smallest.UserKey, f.largest.UserKey)
 	}
-	floor := t.flushSizeBytesLocked() / 16
-	density := func(r *run) float64 { return max(r.size/max(r.span, 1e-9), floor) }
+	for _, r := range runs {
+		// The fallback for a span too narrow to measure (one partition)
+		// applies to the run as a whole, not to each of its files: a run of
+		// single-partition shards would otherwise count each as the whole
+		// token space.
+		if r.span = min(r.span, 1); r.span < minTokenCoverage {
+			r.span = 1
+		}
+	}
+	floor := max(1<<20, t.flushSizeBytesLocked()) / 16 // as formLevelsLocked, before any flush
+	density := func(r *run) float64 { return max(r.size/r.span, floor) }
 	slices.SortStableFunc(runs, func(a, b *run) int { return cmp.Compare(density(a), density(b)) })
 	type bucket struct {
 		runs []*run
@@ -728,10 +741,11 @@ func (t *Table) sealedPickLocked(files []*fileMeta) ([]*fileMeta, float64) {
 // sealPickLocked picks, among a window's files, the sstables to compact so
 // that no two overlap: the bucket of overlapping sstables (threshold 2)
 // with the most sstables over a common key, its oldest MaxSSTablesToCompact
-// at most. Its score is that overlap over 2; last reports that no two of
-// the window's other files overlap: once it is compacted, the window is
-// sealed (its buckets share no file, so their outputs do not overlap).
-func (t *Table) sealPickLocked(files []*fileMeta) (pick []*fileMeta, score float64, last bool) {
+// at most. Its score is that overlap over 2; whole reports that the pick is
+// the whole bucket, and last that besides no two of the window's other
+// files overlap: once it is compacted, the window is sealed (its buckets
+// share no key, so their outputs do not overlap).
+func (t *Table) sealPickLocked(files []*fileMeta) (pick []*fileMeta, score float64, whole, last bool) {
 	var chosen *ucsBucket
 	buckets := assignBuckets(2, overlapSets(files))
 	for i := range buckets {
@@ -740,16 +754,16 @@ func (t *Table) sealPickLocked(files []*fileMeta) (pick []*fileMeta, score float
 		}
 	}
 	if chosen == nil {
-		return nil, 0, false
+		return nil, 0, false, false
 	}
-	whole := chosen.files()
 	pick = overlappingPick(chosen, max(2, t.o().MaxSSTablesToCompact))
-	// Last only if the whole bucket is compacted: a file of it left out
-	// overlaps the output.
+	// Whole: the bucket is compacted whole, so its output overlaps no file
+	// of the window's other buckets. Last only then: a file of the bucket
+	// left out overlaps the output.
+	whole = len(pick) == len(chosen.files())
 	rest := slices.DeleteFunc(slices.Clone(files), func(f *fileMeta) bool { return slices.Contains(pick, f) })
 	n, _ := maxOverlap(rest)
-	last = len(pick) == len(whole) && n < 2
-	return pick, float64(chosen.maxOverlap) / 2, last
+	return pick, float64(chosen.maxOverlap) / 2, whole, whole && n < 2
 }
 
 // overlappingPick returns a bucket's files or, when more than limit cover
@@ -775,8 +789,14 @@ func (t *Table) shardFromWindow() int64 {
 
 // windowCompactingLocked reports whether a compaction is using a file of
 // window w (the window cannot be told sealed from the other files alone);
-// with seals false, a compaction sealing one of its buckets does not count
-// (the buckets of a window share no key, so their outputs do not overlap).
+// with seals false, a compaction sealing a whole bucket of the window does
+// not count: its bucket shared no key with the window's others when it was
+// picked, so their outputs do not overlap. A file flushed or imported into
+// the window since may overlap its output, as late data does any sealed
+// window's (and is size-tiered with the window's runs, as that is):
+// waiting for it would make every late flush during a seal cause another
+// whole-window compaction. A part of a bucket (the oldest
+// MaxSSTablesToCompact) is not marked, as the rest of its bucket overlaps.
 func (t *Table) windowCompactingLocked(w int64, seals bool) bool {
 	return slices.ContainsFunc(t.files, func(f *fileMeta) bool {
 		return f.compacting && (seals || !f.sealing) && t.o().timeWindow(f) == w
