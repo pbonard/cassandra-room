@@ -184,6 +184,15 @@ func (o *ownership) span(lo, hi []byte) float64 {
 	return 1
 }
 
+// rawSpan is the share of the (owned) token space [lo, hi] covers, without
+// span's fallback for spans too narrow to measure.
+func (o *ownership) rawSpan(lo, hi []byte) float64 {
+	if o == nil {
+		return (float64(keyToken(hi)-keyToken(lo)) + 1) / 0x1p64
+	}
+	return o.owned(keyToken(lo), keyToken(hi)) / o.total
+}
+
 func (o *ownership) density(f *fileMeta) float64 {
 	return float64(f.size) / o.span(f.smallest.UserKey, f.largest.UserKey)
 }

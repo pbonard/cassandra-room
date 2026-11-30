@@ -423,15 +423,19 @@ Windows differ by age. The current window is the newest one ever seen
   Writes landing in it after that are late data. Each shard's bucket is
   compacted on its own, in parallel. A pick seals the window only if it
   takes its whole bucket (not the oldest `max_sstables_to_compact`), and
-  not while a UCS compaction of the window, started while it was the
-  newest, still runs (its output may overlap); seals of other buckets do
-  not hold it back.
+  not while a compaction of the window that may overlap its output still
+  runs: a UCS one, started while the window was the newest, or a seal of
+  part of a bucket. Seals of other whole buckets do not hold it back (the
+  buckets shared no key). A late file landing meanwhile may overlap their
+  outputs, as late data does any sealed window's, and is size-tiered with
+  its runs like that.
 - **Which windows are recent:** the windows are recorded when the engine
   opens, and on every flush, import and pick. A window newer than the
   newest seen is recent, and so is every window between them (a flush or
   import can bring several at once, and a skipped window would never be
-  sealed). Recent windows are not kept across restarts: on opening, the
-  newest two are recent (the one before the newest may not have been
+  sealed). A new table's windows are all recent (none was sealed). Recent
+  windows are not kept across restarts: on opening, the newest two are
+  recent (the one before the newest may not have been
   sealed yet); older ones are taken as sealed, as resealing all of them
   would rewrite every window with its late runs. Changing the window
   length (ALTER TABLE) starts over: window numbers of one length mean
@@ -443,10 +447,12 @@ Windows differ by age. The current window is the newest one ever seen
   made of earlier runs, again and again, and with the sealed data itself
   while the window is small. Instead, a sealed window's runs are bucketed
   as STCS does, by density (size over the share of the token space the
-  run covers, so a shard of the sealed data counts as the whole window):
+  run covers, so a shard of the sealed data counts as the whole window;
+  the fallback for a file too narrow to measure, one partition, applies to
+  the run, not to each of its files):
   0.5 to 1.5 times the bucket's average, and every run below a floor (a
-  sixteenth of the flush size, like STCS's `min_sstable_size`: 16 MiB for
-  256 MiB flushes) in one bucket, so late runs of scattered small sizes
+  sixteenth of the flush size, at least 1 MiB as for UCS's levels, like
+  STCS's `min_sstable_size`: 16 MiB for 256 MiB flushes) in one bucket, so late runs of scattered small sizes
   still merge. In a bucket, the sstables over a common key are compacted
   once that key is covered by the level-0 threshold's number of runs (4
   with T4). Late data thus grows fourfold at each merge and reaches the
@@ -493,7 +499,7 @@ the same workload:
 |---|---|---|---|---|
 | ScyllaDB rules (before) | 3.01 | 20.43 | 125 | — |
 | Default (UCS T4 in each window) | 2.86 | 20.44 | 175 | 30 |
-| Sharded (shard targets scaled down) | 3.21 | 20.52 | 636 | 136 |
+| Sharded (shard targets scaled down) | 3.23 | 20.52 | 636 | 128 |
 | + aggressive expiry | 2.86 | 20.44 | 175 | 30 |
 
 With twice the writes per hour: 2.93 against 3.11. With the benchmark's

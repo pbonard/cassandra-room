@@ -206,3 +206,117 @@ func TestOutputShardsPerWindow(t *testing.T) {
 	tbl.o().ensureDefaults()
 	require.Greater(t, len(tbl.outputShards(many)), n1, "without windows: sharded for all")
 }
+
+// TestSealingTruncatedOrBridged: a seal compaction of part of a bucket (the
+// oldest MaxSSTablesToCompact) holds the window back, as its output
+// overlaps the rest of the bucket; one of a whole bucket that a late file
+// now bridges to the rest of the window does not.
+func TestSealingTruncatedOrBridged(t *testing.T) {
+	tbl, f := twTable(TableOptions{MaxSSTablesToCompact: 4})
+	tbl.files = []*fileMeta{f(5, 1, 0, 63, 0)}
+	tbl.observeWindowsLocked(tbl.files)
+	for range 6 {
+		tbl.files = append(tbl.files, f(5, 1, 0, 63, 0))
+	}
+	tbl.files = append(tbl.files, f(6, 1, 0, 63, 0))
+	p := tbl.pickCompactionLocked()
+	require.Len(t, p, 4)
+	for _, x := range p {
+		require.False(t, x.sealing, "part of its bucket")
+		x.compacting = true
+	}
+	require.Len(t, tbl.pickCompactionLocked(), 3)
+	require.True(t, tbl.recentWindows[5], "the first compaction's output overlaps")
+
+	tbl, f = twTable(TableOptions{})
+	tbl.files = []*fileMeta{f(5, 1, 0, 31, 0)}
+	tbl.observeWindowsLocked(tbl.files)
+	tbl.files = append(tbl.files, f(5, 1, 0, 31, 0), f(5, 1, 32, 63, 0), f(5, 1, 32, 63, 0), f(6, 1, 0, 63, 0))
+	p = tbl.pickCompactionLocked()
+	require.Len(t, p, 2)
+	for _, x := range p {
+		require.True(t, x.sealing)
+		x.compacting = true
+	}
+	// A late file spanning both buckets lands before the second is picked:
+	// it is late data, like any landing after the seal, and the window is
+	// sealed (holding it back made every late flush during a seal cause
+	// another whole-window compaction).
+	tbl.files = append(tbl.files, f(5, 1, 0, 63, 0))
+	require.Len(t, tbl.pickCompactionLocked(), 3)
+	require.False(t, tbl.recentWindows[5])
+}
+
+// TestRunSpanSingleKeyFiles: a run of single-partition files covers the
+// sum of their spans, not each the whole token space (the fallback for a
+// span too narrow to measure applies to the run).
+func TestRunSpanSingleKeyFiles(t *testing.T) {
+	var own *ownership
+	k := tokenKey(1 << 40)
+	require.Less(t, own.rawSpan(k, k), minTokenCoverage)
+	require.Equal(t, 1.0, own.span(k, k))
+	// Three runs, each a 4 MiB file over a quarter of the token space and
+	// three single-partition files elsewhere: as dense as 16 MiB over the
+	// whole space. Counting each single-partition file as the whole space
+	// made them as sparse as the fourth run, 4 MiB over the whole space,
+	// and the four were compacted together.
+	tbl, f := twTable(TableOptions{FlushSizeOverride: 1 << 20})
+	tbl.files = []*fileMeta{f(9, 1, 0, 63, 0)}
+	tbl.observeWindowsLocked(tbl.files)
+	for r := uint64(1); r <= 3; r++ {
+		tbl.files = append(tbl.files, f(5, 4<<20, 0, 15, r))
+		for i := 0; i < 3; i++ {
+			x := f(5, 1<<10, 0, 0, r)
+			x.smallest = makeKey(string(tokenKey(uint64(40+i) << 58)))
+			x.largest = x.smallest
+			tbl.files = append(tbl.files, x)
+		}
+	}
+	tbl.files = append(tbl.files, f(5, 4<<20, 0, 63, 4))
+	require.Nil(t, tbl.pickCompactionLocked(), "three dense runs, the sparse one apart")
+}
+
+// TestSealedFloorBeforeFlush: before the table's first flush (no flush
+// size observed), small late runs still share the floor's bucket.
+func TestSealedFloorBeforeFlush(t *testing.T) {
+	tbl, f := twTable(TableOptions{})
+	tbl.files = []*fileMeta{f(9, 1, 0, 63, 0)}
+	tbl.observeWindowsLocked(tbl.files)
+	tbl.files = append(tbl.files, f(5, 1<<10, 0, 63, 0), f(5, 3<<10, 0, 63, 0), f(5, 10<<10, 0, 63, 0), f(5, 30<<10, 0, 63, 0))
+	require.Len(t, tbl.pickCompactionLocked(), 4)
+}
+
+// TestNewTableWindowsRecent: a new table's first flush bringing several
+// windows makes them all recent (none was sealed), unlike a reopened one.
+func TestNewTableWindowsRecent(t *testing.T) {
+	fs := vfs.NewMem()
+	open := func() (*Engine, *Table) {
+		e, err := Open("db", &Options{FS: fs, DisableCompactions: true,
+			TableOptions: func(TableID) TableOptions { return TableOptions{TimeWindow: time.Hour} }})
+		require.NoError(t, err)
+		tbl, err := e.CreateTable(1)
+		if err != nil {
+			tbl = e.mu.tables[1]
+		}
+		return e, tbl
+	}
+	e, tbl := open()
+	h := time.Hour.Microseconds()
+	for w := int64(1); w <= 5; w++ {
+		putCell(t, e, fmt.Sprintf("k%d", w), liveCell(w*h, "v"))
+	}
+	require.NoError(t, tbl.Flush())
+	e.mu.Lock()
+	for w := int64(1); w <= 5; w++ {
+		require.True(t, tbl.recentWindows[w], "window %d", w)
+	}
+	e.mu.Unlock()
+	require.NoError(t, e.Close())
+	e, tbl = open()
+	defer e.Close()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	require.True(t, tbl.recentWindows[5])
+	require.True(t, tbl.recentWindows[4])
+	require.False(t, tbl.recentWindows[3], "reopened: older windows taken as sealed")
+}
