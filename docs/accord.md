@@ -7,6 +7,36 @@ Cassandra (`service/accord`). EPaxos was used only for background. The
 Java code is a reference: the Go code reuses its concepts and message
 names, not its class structure.
 
+## Command lifecycle and storage
+
+Every Accord command moves through these statuses on a replica:
+
+`NotDefined` → `PreAccepted` → `Accepted` → `Committed` → `Stable` → `PreApplied` → `Applied` *(or `Invalidated` if cancelled)*
+
+**Every** state change is kept in memory (`n.s.cmds`) **and** synced to
+disk in the Accord journal (`BatchJournal`, group-committed into a single
+`fsync`) *before* the replica replies, and replayed into memory on restart.
+Only `Applied` writes rows into the user's DB table:
+
+| Status | In memory (`n.s.cmds`)? | On disk (Accord journal)? | Written to user DB table? |
+| --- | --- | --- | --- |
+| `PreAccepted` / `Accepted` | Yes | Yes | No |
+| `Committed` / `Stable` | Yes | Yes | No |
+| `PreApplied` | Yes (has `Writes`) | Yes (has `Writes`) | No (waiting on earlier deps) |
+| `Applied` | Yes (until truncated/forgotten) | Yes (until truncated/forgotten) | **Yes** |
+
+Why early phases must be synced to disk before replying:
+- **`PreAccepted`:** if a replica voted `FastVote = true` only in memory,
+  crashed, and restarted with `NotDefined`, a recovery would see
+  `FastVote = false` and could wrongly invalidate a fast-path transaction.
+- **`Accepted` / `Promised`:** just like Paxos, forgetting an accepted
+  proposal or promised ballot across a crash would break consensus.
+
+Once an `Applied` command becomes `Durable` everywhere, it is later
+truncated (after `RetainApplied`, default 1 min) to just its ID, status,
+and timestamp, and eventually forgotten (removed from memory and journal)
+once below the durability sync-point bound.
+
 ## Protocol
 
 - **Timestamps** (`primitives.go`): epoch, hybrid logical clock, node,
@@ -187,10 +217,14 @@ names, not its class structure.
   `Applied && !Durable` runs `ensureDurable` from its progress log (when
   it falls due in the progress log's timer queue, home shard first). Like
   accord's CheckStatus then Propagate (Apply `Minimal`, then `Maximal`),
-  it first sends every replica a minimal `Apply` carrying only the id: a
-  replica that already has the outcome answers once it has applied it,
-  and one that missed it answers `insufficient` and only then gets the
-  full `Apply` (everything it needs to apply from scratch). Once every
+  it first sends every replica a minimal `Apply` carrying only the id:
+  replicas that already have the execution result (`PreApplied` or
+  `Applied`) reply `ok` once applied, while replicas that don't have it
+  yet reply `insufficient` and only then receive the full `Apply`
+  (everything they need to apply from scratch). (`PreApplied` means the
+  replica has journaled the `Writes` + `Result` and is just waiting for
+  earlier dependencies with `ExecuteAt < T.ExecuteAt` to apply locally
+  before writing to the DB and transitioning to `Applied`.) Once every
   replica has replied `ok`, it sends `InformDurable` (best-effort) to all
   replicas (including itself); otherwise it retries when next due. A
   replica known to be down delays only this last step: the replicas that
@@ -204,44 +238,109 @@ names, not its class structure.
     longer as a backup. Once a home-shard replica finishes and sends `InformDurable`,
     the non-home replicas stop without doing duplicate work.
 - **Recovery** (`Recover`, `BeginRecovery`): any replica's progress log
-  recovers a transaction that has stalled: after `RecoverAfter` (default
-  2 s), or `RecoverAfter / 10` (200 ms, at least `ProgressInterval`) once
-  its coordinator is known to be down (`Config.Alive`).
-  When a replica recovers an unknown dependency `D`, it only contacts the
-  keys where `D` was recorded as a dependency — never unrelated shards.
-  Shards that `D` does not touch have no fast-path votes for `D`, and
-  counting those missing votes would wrongly invalidate a fast-path
-  transaction. If a reply reveals `D`'s full key list, recovery restarts
-  using `D`'s actual keys. The recovery coordinator takes a ballot and
-  gathers a quorum of every shard, then acts on what it finds:
+  triggers recovery in two cases — either a transaction itself has stalled
+  without progress, or a later transaction `T` is stuck waiting on an
+  earlier dependency `D` (`T.blockedOn = D`, so `T` triggers `D`'s
+  recovery to unblock itself). In both cases it waits `RecoverAfter`
+  (default 2 s), or `RecoverAfter / 10` (200 ms, at least
+  `ProgressInterval`) once the stalled transaction's coordinator is known
+  to be down (`Config.Alive`).
+  When `T` triggers recovery of an unknown dependency `D` (whose `Txn` and
+  full key list the replica doesn't have yet), it starts recovery using
+  only the key(s) where `D` appeared in `T.Deps` (`depKeys(T.Deps, D)`).
+  Once a reply reveals `D`'s full key list, recovery restarts across all
+  of `D`'s actual keys.
 
-  | What the quorum reports | What recovery does |
-  | --- | --- |
-  | Invalidated | Commits the invalidation. |
-  | Applied | Applies again everywhere. |
-  | Stable or Committed | Re-stabilises and executes. |
-  | Accepted (highest ballot) | Re-proposes that timestamp, with dependencies from the latest phase merged with what replicas witnessed (`LatestDeps`). |
-  | Nothing accepted | Checks whether the fast path was possible (see below). |
+  Example (how a replica discovers `D`'s full key list during recovery):
+  1. `D (100)` touches `{keyA, keyC}` and sends `PreAccept` to `keyA`'s
+     replicas `{n1, n2, n3}`, but the packet to `n1` is dropped while `n2`
+     and `n3` receive it.
+  2. `T (200)` touches `{keyA, keyB}`. Because `n2` and `n3` witnessed
+     `D (100)` on `keyA`, they return `D (100)` in `T.Deps[keyA]` (`Deps`
+     carries only `map[Key][]TxnID`, not `D`'s full `Txn` or key list).
+  3. `T (200)` sends `Commit(T, Deps = {keyA: [D (100)]})` to `n1`. Now
+     `n1` has never heard of `D` directly — it only knows `D (100)` is a
+     dependency on `keyA` — so `T` sits **blocked waiting on `D`**
+     (`T.blockedOn = D`).
+  4. Once `T` stays blocked on `D` past `RecoverAfter` (e.g. `D`'s
+     coordinator stalled or crashed), `n1`'s progress log **triggers `D`'s
+     recovery to unblock `T`**, starting with `[keyA]` from `T.Deps`. When
+     `n2` replies with `D`'s full `Txn` (`Keys = [keyA, keyC]`), `n1`
+     restarts `D`'s recovery across `[keyA, keyC]`.
 
-  The fast path cannot have been taken, and recovery invalidates the
-  transaction, in either of these cases:
+  The recovery coordinator takes a ballot and gathers a quorum of every
+  shard. Replicas in the quorum often report different statuses (e.g. one
+  is `Applied` while another is still `PreAccepted`); recovery acts on the
+  **highest (most-progressed) status reported by any replica**, in
+  top-to-bottom priority order (`phase()` — seeing even one replica at a
+  final status like `Invalidated`, `Applied`, `Stable`, or `Committed` is
+  authoritative and catches lagging replicas up; `Invalidated` and
+  `Committed`/`Stable`/`Applied` are mutually exclusive by consensus, so a
+  quorum never sees both at once):
 
-  - too many replicas in the quorum did not vote for the fast path; or
-  - a transaction `O` that executes after `T` either already decided
-    without `T` in its dependencies, or has `O.TxnID > T.TxnID` and
-    proposed (`Accepted`) without `T` (`supersedingRejects`).
+  | Level | status in quorum | What recovery does |
+  | --- | --- | --- |
+  | **Decided (outcome known)** | Applied / PreApplied / Invalidated | Applies again everywhere (skips re-reading/re-executing), or commits the invalidation. |
+  | **Decided (not yet executed)** | Stable or Committed | Re-stabilises and executes. |
+  | **Accepted** | Accepted / AcceptedInvalidate (highest ballot) | Re-proposes that timestamp (or invalidation), with dependencies from the latest phase merged with what replicas witnessed (`LatestDeps`). |
+  | **Undecided** | Nothing accepted (`PreAccepted` / `NotDefined`) | Checks whether the fast path was possible (see below). |
 
-  If an earlier transaction (`O.TxnID < T.TxnID`) is only `Accepted` and
-  may execute after `T`, recovery waits for `O` to decide first
-  (`simpleWait`). Otherwise recovery proposes the TxnID.
-- **Waiting for another coordinator** (`awaitOutcome`): a coordinator
-  preempted by a recovery, or whose attempt went stale, asks the replicas
-  for the outcome. Once one has it (PreApplied or Applied), it applies it
-  at a slow quorum of every shard before answering the client, as the
-  coordinator's own persist does. A QUORUM read outside Accord right after
-  the answer then sees its writes; this matters on tables whose
-  conditional statements, or writes, run on Accord while their reads do
-  not.
+  In the **Undecided** branch (no replica in the quorum reported
+  `Accepted`, so the slow/medium path never committed), recovery never
+  invents a new slow-path timestamp — it either invalidates `T`, waits, or
+  preserves `T` at `T.TxnID`. During `Recover(T)`, each replica scans its
+  conflicting commands on `T`'s keys and returns `Rejects` and `Wait`
+  right inside `recoverReply` (no extra round trip):
+
+  1. **Invalidate `T`** (if the fast path was impossible, `T` definitely
+     never committed — invalidating it is fast, unblocks waiting
+     transactions, and works even when recovery doesn't have statement, `T.Txn`):
+     - replicas' votes didn't reach the fast path quorum; or
+     - **`supersedingRejects` (`rep.Rejects = true`):** indirect proof
+       from another transaction `O` (even if `{n1, n2}` both voted fast
+       for `T (100)` and `n3` wasn't asked) that `T` could never have
+       collected 3/3 fast votes:
+       - *`O` already decided at `ExecuteAt = 200` (`> 100`) without `T`
+         in `O.Deps`:* `O` got a 2-of-3 quorum that had not seen `T (100)`
+         yet; any replica that saw `O (200)` before `T (100)` refused
+         `FastVote` for `T` (`100 < 200`).
+       - *`O` is only `Accepted`, with `O.TxnID = 200 > T.TxnID (100)`,
+         without `T` in `O.Deps`:* before `Accept`, `O` ran `PreAccept` on
+         a 2-of-3 quorum that had not seen `T (100)` yet — so those
+         replicas already saw `O (200)` before `T (100)` and refused
+         `FastVote` for `T` even before `O` finishes deciding.
+  2. **Wait and retry (`simpleWait`, `rep.Wait`):** if an earlier
+     transaction (`O.TxnID = 50 < T.TxnID (100)`) is only `Accepted` at
+     `ExecuteAt = 200` without `T`, seeing `O (50)` before `T (100)` did
+     *not* block `T`'s fast vote (`100 > 50`). Recovery can't prove `T`
+     missed the fast path yet, so it waits for `O` to decide first, then
+     restarts recovery (with no deadlock, since deciding `O` does not wait
+     for `T`):
+     - *`O` commits at `200` without `T` in `O.Deps`:* hits Case 1 of
+       `supersedingRejects` → invalidates `T`.
+     - *`O` commits at `200` with `T` in `O.Deps`:* `O` already knows to
+       wait for `T` → proposes `T` at `100` (`T` runs first, `O` second).
+     - *`O` is `Invalidated` (or commits at `50 < 100`):* `O` does not
+       execute after `T` → proposes `T` at `100`.
+  3. **Propose `T` at `T.TxnID`:** otherwise the fast path may have
+     succeeded (e.g. `{n1, n2}` both voted fast and the crashed
+     coordinator may have already collected `n3`'s fast vote and committed
+     `T` at `T.TxnID`). Recovery cannot invalidate `T` or move it to a
+     later timestamp — it keeps `ExecuteAt = T.TxnID` and runs `Accept` →
+     `Commit` → `Execute` → `Apply` so every replica executes `T` at
+     `T.TxnID`.
+- **Waiting for another coordinator** (`awaitOutcome`): a still-alive
+  original coordinator that was preempted by a recovery (e.g. while
+  slow/paused) or whose attempt went stale polls replicas (`CheckStatus`)
+  for the outcome so it can return the result to its waiting client. Once
+  even one replica (say `n1`) reports `PreApplied` or `Applied`, the
+  transaction definitely succeeded, **but** `n1` might still be the only
+  replica that applied it — so `awaitOutcome` calls `persist` and waits
+  until a majority (`slowQuorum`, e.g. 2 of 3) has applied the writes
+  before answering the client. Without that, on tables where writes/LWTs
+  use Accord but reads bypass Accord (`transactional_mode = off` or
+  `mixed_reads`), a plain `QUORUM` read right after `"OK"` could hit
+  `{n2, n3}` (still holding the old value) and violate read-your-writes.
 - **Invalidation** (`Invalidate`): permanently cancels a transaction so it
   will never execute or write anything (unblocking later transactions
   waiting on it as a dependency). Recovery gets `AcceptInvalidate` at a
