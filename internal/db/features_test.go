@@ -193,3 +193,33 @@ func TestMapElementRestriction(t *testing.T) {
 	require.ElementsMatch(t, []string{"1", "2"}, s.rows("SELECT k FROM ks.m WHERE attrs['size'] = ? ALLOW FILTERING", "L"))
 	s.fails("CREATE INDEX ON ks.m (attrs)", "not supported")
 }
+
+// TestUnsupportedByDesign: features cassandra-room does not support, by
+// design, are refused with an error naming the feature.
+func TestUnsupportedByDesign(t *testing.T) {
+	s := openTest(t, nil)
+	s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+	s.ok("CREATE TABLE ks.t (k int PRIMARY KEY, v text)")
+	for q, want := range map[string]string{
+		"CREATE INDEX ON ks.t (v)":                                                                              "CREATE INDEX: secondary indexes (including SAI) are not supported",
+		"CREATE INDEX IF NOT EXISTS i ON ks.t (v)":                                                              "secondary indexes",
+		"CREATE CUSTOM INDEX ON ks.t (v) USING 'StorageAttachedIndex'":                                          "secondary indexes",
+		"DROP INDEX ks.i":                                                                                       "DROP INDEX: secondary indexes",
+		"SELECT k FROM ks.t ORDER BY v ANN OF [1.0, 2.0] LIMIT 1":                                               "ORDER BY ... ANN OF: vector searches are not supported",
+		"CREATE TABLE ks.vec (k int PRIMARY KEY, e vector<float, 3>)":                                           "vector types are not supported",
+		"CREATE FUNCTION ks.f (a int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return a;'":            "user-defined functions",
+		"CREATE OR REPLACE FUNCTION ks.f (a int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return a;'": "user-defined functions",
+		"DROP FUNCTION ks.f":                                                                                    "DROP FUNCTION: user-defined functions",
+		"CREATE AGGREGATE ks.a (int) SFUNC f STYPE int":                                                         "user-defined aggregates",
+		"CREATE OR REPLACE AGGREGATE ks.a (int) SFUNC f STYPE int":                                              "user-defined aggregates",
+		"DROP AGGREGATE ks.a":                                                                                   "user-defined aggregates",
+		"CREATE MATERIALIZED VIEW ks.mv AS SELECT * FROM ks.t WHERE v IS NOT NULL AND k IS NOT NULL PRIMARY KEY (v, k)": "materialized views",
+		"ALTER MATERIALIZED VIEW ks.mv WITH comment = 'x'":                                                              "materialized views",
+		"DROP MATERIALIZED VIEW ks.mv":                                                                                  "materialized views",
+		"CREATE TRIGGER tr ON ks.t USING 'x'":                                                                           "CREATE TRIGGER: triggers are not supported",
+		"DROP TRIGGER tr ON ks.t":                                                                                       "triggers",
+		"SELECT k FROM ks.t WHERE v LIKE 'a%' ALLOW FILTERING":                                                          "LIKE restrictions are not supported",
+	} {
+		s.fails(q, want)
+	}
+}

@@ -221,11 +221,32 @@ once it is older than `gc_grace_seconds` and no older data of the
 partition (or of the range) remains outside the compaction, in other
 sstables or the memtables.
 
+## Not supported, by design
+
+These Cassandra features are not part of cassandra-room and will not be
+added. Their statements are refused with an `Invalid` error naming the
+feature (`CREATE INDEX: secondary indexes (including SAI) are not
+supported`), so a client knows it is not a syntax problem:
+
+| Feature | Statements refused |
+|---|---|
+| Secondary indexes, including SAI | `CREATE [CUSTOM] INDEX`, `DROP INDEX` |
+| Vector search | `ORDER BY ... ANN OF` |
+| Vector types | `vector<type, n>` columns |
+| `LIKE` (an SAI query) | `WHERE ... LIKE` |
+| User-defined functions | `CREATE [OR REPLACE] FUNCTION`, `DROP FUNCTION` |
+| User-defined aggregates | `CREATE [OR REPLACE] AGGREGATE`, `DROP AGGREGATE` (built-in aggregates are supported) |
+| Materialized views | `CREATE`, `ALTER`, `DROP MATERIALIZED VIEW` |
+| Triggers | `CREATE TRIGGER`, `DROP TRIGGER` |
+
+Queries on non-key columns use `ALLOW FILTERING` instead of an index.
+The schema tables for these objects (`system_schema.indexes`, `functions`,
+`aggregates`, `views`, `triggers`) exist and stay empty, so drivers and
+cqlsh that read them work.
+
 ## Not supported yet
 
-- secondary indexes (`CREATE INDEX`, SAI), vectors and vector search
-- user-defined functions and aggregates, materialized views,
-  triggers, LIKE, data masking
+- data masking (`MASKED WITH`)
 
 ## Tests
 

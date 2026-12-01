@@ -240,6 +240,11 @@ func (p *parser) statement() (Statement, error) {
 	if (t.text == "create" || t.text == "alter" || t.text == "drop") && (p.isWordAt(1, "role") || p.isWordAt(1, "user")) {
 		return p.role()
 	}
+	if t.text == "create" || t.text == "alter" || t.text == "drop" {
+		if stmt, feature := p.unsupportedFeature(); feature != "" {
+			return nil, &UnsupportedError{Statement: strings.ToUpper(t.text) + " " + stmt, Feature: feature}
+		}
+	}
 	switch t.text {
 	case "create", "alter", "drop", "grant", "revoke", "list", "comment", "security":
 		return nil, &UnsupportedError{Statement: strings.ToUpper(t.text)}
@@ -248,11 +253,39 @@ func (p *parser) statement() (Statement, error) {
 }
 
 // UnsupportedError is a valid statement kind this server does not
-// implement (roles, indexes, types, functions, views, ...).
-type UnsupportedError struct{ Statement string }
+// implement. Feature, if set, names a Cassandra feature cassandra-room
+// does not support by design (see unsupportedFeature).
+type UnsupportedError struct{ Statement, Feature string }
 
 func (e *UnsupportedError) Error() string {
+	if e.Feature != "" {
+		return fmt.Sprintf("%s: %s are not supported", e.Statement, e.Feature)
+	}
 	return fmt.Sprintf("%s statements of this kind are not supported", e.Statement)
+}
+
+// unsupportedFeature recognizes, after CREATE, ALTER or DROP, the schema
+// objects of features cassandra-room does not support by design: secondary
+// indexes (and SAI), user-defined functions and aggregates, materialized
+// views and triggers. It returns the statement's object and the feature.
+func (p *parser) unsupportedFeature() (stmt, feature string) {
+	i := 1
+	if p.isWordAt(1, "or") && p.isWordAt(2, "replace") {
+		i = 3
+	}
+	switch {
+	case p.isWordAt(i, "index"), p.isWordAt(i, "custom") && p.isWordAt(i+1, "index"):
+		return "INDEX", "secondary indexes (including SAI)"
+	case p.isWordAt(i, "function"):
+		return "FUNCTION", "user-defined functions"
+	case p.isWordAt(i, "aggregate"):
+		return "AGGREGATE", "user-defined aggregates"
+	case p.isWordAt(i, "materialized") && p.isWordAt(i+1, "view"):
+		return "MATERIALIZED VIEW", "materialized views"
+	case p.isWordAt(i, "trigger"):
+		return "TRIGGER", "triggers"
+	}
+	return "", ""
 }
 
 func (p *parser) ifExists() (bool, error) {
@@ -372,6 +405,9 @@ func (p *parser) ordering() (Ordering, error) {
 		return Ordering{}, err
 	}
 	o := Ordering{Column: c}
+	if p.isWord("ann") && p.isWordAt(1, "of") {
+		return Ordering{}, &UnsupportedError{Statement: "ORDER BY ... ANN OF", Feature: "vector searches"}
+	}
 	if p.word("desc") {
 		o.Desc = true
 	} else {
