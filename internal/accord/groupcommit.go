@@ -1,16 +1,22 @@
 package accord
 
 import (
-	"encoding/json"
 	"sync"
 	"time"
 )
 
-// Record is one journal record: a command's encoded state, or (no Data) the
-// command forgotten.
+// Record is one journal record: a command's encoded state in a command
+// store, or (no Data) the command forgotten there.
 type Record struct {
-	ID   TxnID
-	Data []byte
+	ID    TxnID
+	Store int
+	Data  []byte
+}
+
+// recKey identifies a command's records: its id, in its command store.
+type recKey struct {
+	store int
+	id    TxnID
 }
 
 // BatchJournal is a Journal that can make several records durable at once
@@ -28,16 +34,16 @@ type batchAdapter struct{ Journal }
 func (a batchAdapter) AppendBatch(recs []Record) error {
 	for _, r := range recs {
 		if r.Data == nil {
-			if err := a.Delete(r.ID); err != nil {
+			if err := a.Delete(r.Store, r.ID); err != nil {
 				return err
 			}
 			continue
 		}
-		var c Command
-		if err := json.Unmarshal(r.Data, &c); err != nil {
+		c, err := decodeCommand(r.Data)
+		if err != nil {
 			return err
 		}
-		if err := a.Append(&c); err != nil {
+		if err := a.Append(c); err != nil {
 			return err
 		}
 	}

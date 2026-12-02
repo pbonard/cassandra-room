@@ -2,7 +2,6 @@ package accord
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"slices"
 	"sort"
@@ -72,11 +71,17 @@ type Command struct {
 	// dependencies; LocalDeps those this replica computed at PreAccept.
 	Deps      Deps `json:",omitempty"`
 	LocalDeps Deps `json:",omitempty"`
+	// Scope are the keys Deps cover (PartialDeps: a replica is sent the
+	// dependencies of the keys it replicates only); nil covers every key.
+	Scope []Key `json:",omitempty"`
 	// FastVote: this replica pre-accepted the transaction at its TxnID in
 	// the original coordinator's round.
-	FastVote bool   `json:",omitempty"`
-	Writes   Writes `json:",omitempty"`
-	Result   []byte `json:",omitempty"`
+	FastVote bool `json:",omitempty"`
+	// Execute: this replica computes the writes itself once it can
+	// execute (replica-side execution, at UniqueHLC).
+	Execute bool   `json:",omitempty"`
+	Writes  Writes `json:",omitempty"`
+	Result  []byte `json:",omitempty"`
 	// Durable: applied at every replica.
 	Durable bool `json:",omitempty"`
 	// Redundant: a sync point applied at every replica of its ranges, so
@@ -90,6 +95,11 @@ type Command struct {
 	// SyncedEpoch: not a command, but the oldest epoch any node still has
 	// transactions of (the node's synced epoch), kept across restarts.
 	SyncedEpoch int64 `json:",omitempty"`
+	// Store is the command store the record is of (CommandStores).
+	Store int `json:",omitempty"`
+	// Stores: not a command, but the number of command stores the node
+	// has, kept across restarts (records name their store).
+	Stores int `json:",omitempty"`
 }
 
 // command is a Command with its runtime state.
@@ -102,6 +112,8 @@ type command struct {
 	// ready: every dependency that executes earlier has applied.
 	ready     bool
 	executing bool
+	// computing: the replica is computing its writes (Execute).
+	computing bool
 	// reading counts reads of the command in progress: its writes wait.
 	reading int
 	// skipped are dependencies from before this node joined that it does
@@ -140,10 +152,13 @@ func (c *command) writeAt() Timestamp {
 // store is a node's command store (accord.local.CommandStore): every
 // handler runs under its lock.
 type store struct {
-	n    *Node
-	mu   sync.Mutex
-	cmds map[TxnID]*command
-	keys map[string]*cfk
+	n *Node
+	// idx is the store's index among count (commandStores): it holds the
+	// keys of that index.
+	idx, count int
+	mu         sync.Mutex
+	cmds       map[TxnID]*command
+	keys       map[string]*cfk
 	// sorted indexes the keys in token order, for range reads.
 	sorted []*cfk
 	// barriers are the sync points witnessed per range: a new transaction
@@ -184,7 +199,7 @@ func newStore(n *Node) *store {
 func (s *store) get(id TxnID) *command {
 	c := s.cmds[id]
 	if c == nil {
-		c = &command{Command: Command{ID: id}, changed: make(chan struct{})}
+		c = &command{Command: Command{ID: id, Store: s.idx}, changed: make(chan struct{})}
 		s.cmds[id] = c
 		s.scheduleLocked(c, s.n.cfg.Now().Add(s.n.cfg.ProgressInterval))
 	}
@@ -197,11 +212,7 @@ func (s *store) saveLocked(c *command) error {
 	c.recoveries = 0
 	s.scheduleLocked(c, c.lastChange.Add(s.n.cfg.ProgressInterval))
 	if s.gc != nil {
-		b, err := json.Marshal(&c.Command)
-		if err != nil {
-			return err
-		}
-		s.lastSeq = s.gc.enqueue(Record{ID: c.ID, Data: b})
+		s.lastSeq = s.gc.enqueue(Record{ID: c.ID, Store: s.idx, Data: encodeCommand(&c.Command)})
 	} else if err := s.n.cfg.Journal.Append(&c.Command); err != nil {
 		s.n.metrics.journalErrors.Add(1)
 		return err
@@ -240,7 +251,7 @@ func (s *store) registerLocked(c *command, keys []Key) {
 	if len(c.Keys) == 0 {
 		return
 	}
-	owned := s.n.owned(c.Keys, c.ID.Epoch)
+	owned := s.mine(s.n.owned(c.Keys, c.ID.Epoch))
 	if owned == nil {
 		owned = []Key{}
 	}
@@ -388,7 +399,31 @@ func (s *store) preAcceptLocked2(r *preAcceptReq) (*preAcceptReply, error) {
 	if c.Status >= Accepted {
 		deps = c.Deps
 	}
-	return &preAcceptReply{Outcome: ok, ExecuteAt: c.ExecuteAt, Deps: deps, FastVote: c.FastVote}, nil
+	ready := c.Status == PreAccepted && c.FastVote && s.readyLocked(c, deps)
+	return &preAcceptReply{Outcome: ok, ExecuteAt: c.ExecuteAt, Deps: deps, FastVote: c.FastVote, Ready: ready}, nil
+}
+
+// readyLocked reports whether a single-key blind write could execute here
+// now, at its TxnID (READY_TO_EXECUTE): every dependency applied (or never
+// executing), so their write HLCs are final, and every write applied on
+// the key below the TxnID's HLC.
+func (s *store) readyLocked(c *command, deps Deps) bool {
+	txn := c.Txn
+	if txn == nil || !txn.Blind || txn.Kind != Write || len(txn.Keys) != 1 {
+		return false
+	}
+	if f := s.keys[keyString(txn.Keys[0])]; f != nil && f.maxAppliedHLC >= c.ID.HLC {
+		return false
+	}
+	for _, ids := range deps {
+		for _, id := range ids {
+			d := s.cmds[id]
+			if d == nil || d.Status != Applied && d.Status != Invalidated && d.Status != Truncated {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (s *store) preAcceptLocked(c *command, txn *Txn, recovering bool) error {
@@ -424,6 +459,12 @@ func (s *store) accept(r *acceptReq) (*acceptReply, error) {
 // this replica knows before the proposed timestamp.
 func (s *store) acceptLocked2(r *acceptReq) (*acceptReply, error) {
 	c := s.get(r.ID)
+	if r.Recompute && c.Status.decided() {
+		// Decided here: only the dependencies it executes after are asked
+		// for (nothing changes).
+		s.registerLocked(c, r.Keys)
+		return &acceptReply{Outcome: ok, Deps: s.depsLocked(c, c.ExecuteAt)}, nil
+	}
 	if r.Ballot.Less(c.Promised) {
 		return &acceptReply{Outcome: rejectedBallot, Promised: c.Promised}, nil
 	}
@@ -444,7 +485,8 @@ func (s *store) acceptLocked2(r *acceptReq) (*acceptReply, error) {
 		c.Txn = r.Txn
 	}
 	s.registerLocked(c, r.Keys)
-	c.Status, c.ExecuteAt, c.Deps = Accepted, r.ExecuteAt, r.Deps
+	c.Status, c.ExecuteAt = Accepted, r.ExecuteAt
+	c.Deps, c.Scope = s.partialDeps(r.Deps, r.Scope, c.Txn, r.Keys)
 	s.witnessLocked(c, r.ExecuteAt)
 	if r.NoDeps {
 		return &acceptReply{Outcome: ok}, s.saveLocked(c)
@@ -474,9 +516,12 @@ func (s *store) commit(ctx context.Context, r *commitReq) (*commitReply, error) 
 	if c.Status == Invalidated {
 		return &commitReply{Outcome: redundant}, s.unlock()
 	}
-	if err := s.commitLocked(c, r.ExecuteAt, r.Deps, r.Txn, r.Keys, r.Ballot, r.Stable); err != nil {
+	if err := s.commitLocked(c, r.ExecuteAt, r.Deps, r.Scope, r.Txn, r.Keys, r.Ballot, r.Stable); err != nil {
 		s.mu.Unlock()
 		return nil, err
+	}
+	if r.UniqueHLC > 0 || r.Execute {
+		return s.commitExecuteLocked(ctx, c, r)
 	}
 	if !r.Read {
 		return &commitReply{Outcome: ok}, s.unlock()
@@ -494,7 +539,7 @@ func (s *store) commit(ctx context.Context, r *commitReq) (*commitReply, error) 
 		}
 		var wait <-chan struct{}
 		if c.Status == Stable && s.knowsEpochsLocked(c) {
-			readKeys, skipped = s.n.readOwned(c.Keys, c.ExecuteAt.Epoch), nil
+			readKeys, skipped = s.mine(s.n.readOwned(c.Keys, c.ExecuteAt.Epoch)), nil
 			id, blocked := s.blockerLocked(c, readKeys, &skipped)
 			if !blocked {
 				break
@@ -567,6 +612,92 @@ func (s *store) commit(ctx context.Context, r *commitReq) (*commitReply, error) 
 	return &commitReply{Outcome: ok, Reads: reads, MinHLC: minHLC}, nil
 }
 
+// commitExecuteLocked handles a commit of a replica-executed transaction:
+// it accepts the write HLC at the commit's ballot (unless a recovery
+// promised a higher one here: Paxos, as decideHLC), and with Execute the
+// replica computes and applies the writes itself once it can execute, and
+// answers once they are applied. It unlocks the store.
+func (s *store) commitExecuteLocked(ctx context.Context, c *command, r *commitReq) (*commitReply, error) {
+	refused := false
+	if r.UniqueHLC > 0 && c.Status < PreApplied {
+		switch {
+		case r.Ballot.Less(c.Promised) || c.UniqueHLC > 0 && r.Ballot.Less(c.HLCBallot):
+			refused = true
+		case c.UniqueHLC != r.UniqueHLC || c.HLCBallot != r.Ballot:
+			c.UniqueHLC, c.HLCBallot = r.UniqueHLC, r.Ballot
+			if err := s.saveLocked(c); err != nil {
+				s.mu.Unlock()
+				return nil, err
+			}
+		}
+	}
+	if r.Execute && !c.Execute && c.Status < PreApplied && c.Status.decided() {
+		c.Execute = true
+		if err := s.saveLocked(c); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		s.maybeExecuteLocked(c)
+	}
+	if !r.Execute {
+		if refused {
+			return &commitReply{Outcome: rejectedBallot}, s.unlock()
+		}
+		return &commitReply{Outcome: ok}, s.unlock()
+	}
+	for c.Status != Applied && c.Status != Truncated {
+		ch := c.changed
+		if err := s.unlock(); err != nil {
+			return nil, err
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return &commitReply{Outcome: notReady}, nil
+		}
+		s.mu.Lock()
+	}
+	return &commitReply{Outcome: ok}, s.unlock()
+}
+
+// executeHere computes a replica-executed transaction's writes on this
+// replica (Commands.replicaExecute), then applies them as an Apply would.
+// A replica that cannot compute them as every other does leaves the
+// command stable: its progress log fetches the outcome from the others.
+func (s *store) executeHere(id TxnID, txn *Txn, at Timestamp) {
+	var writes Writes
+	var result []byte
+	done := false
+	if re, isRE := s.n.cfg.Agent.(ReplicaExecutor); isRE {
+		var err error
+		writes, result, done, err = re.ExecuteAtReplica(txn, at)
+		done = done && err == nil
+	}
+	s.mu.Lock()
+	c := s.cmds[id]
+	if c == nil {
+		s.mu.Unlock()
+		return
+	}
+	c.computing = false
+	if !done || c.Status != Stable {
+		s.mu.Unlock()
+		return
+	}
+	if writes == nil {
+		writes = Writes{}
+	}
+	c.Status, c.Writes, c.Result = PreApplied, writes, result
+	s.n.metrics.executedHere.Add(1)
+	s.witnessLocked(c, c.writeAt())
+	if err := s.saveLocked(c); err != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.maybeExecuteLocked(c)
+	_ = s.unlock()
+}
+
 // decideHLC accepts, at a ballot, the HLC a transaction's writes carry
 // (a Paxos accept of that one value: the command's ballots order its
 // executors). The HLC depends on what the executor's read replica applied
@@ -607,7 +738,7 @@ func (s *store) decideHLC(r *decideHLCReq) (*decideHLCReply, error) {
 	return rep, s.unlock()
 }
 
-func (s *store) commitLocked(c *command, executeAt Timestamp, deps Deps, txn *Txn, keys []Key, ballot Ballot, stable bool) error {
+func (s *store) commitLocked(c *command, executeAt Timestamp, deps Deps, scope []Key, txn *Txn, keys []Key, ballot Ballot, stable bool) error {
 	if c.Status == Truncated || c.Status == Applied || c.Status == PreApplied {
 		return nil
 	}
@@ -627,7 +758,8 @@ func (s *store) commitLocked(c *command, executeAt Timestamp, deps Deps, txn *Tx
 	default:
 		return nil
 	}
-	c.Status, c.ExecuteAt, c.Deps = max(want, c.Status), executeAt, deps
+	c.Status, c.ExecuteAt = max(want, c.Status), executeAt
+	c.Deps, c.Scope = s.partialDeps(deps, scope, c.Txn, keys)
 	c.Accepted = maxTimestamp(c.Accepted, ballot)
 	s.witnessLocked(c, executeAt)
 	if err := s.saveLocked(c); err != nil {
@@ -674,7 +806,8 @@ func (s *store) apply(ctx context.Context, r *applyReq) (*applyReply, error) {
 			c.Txn = r.Txn
 		}
 		s.registerLocked(c, r.Txn.Keys)
-		c.Status, c.ExecuteAt, c.UniqueHLC, c.Deps, c.Writes, c.Result = PreApplied, r.ExecuteAt, r.UniqueHLC, r.Deps, r.Writes, r.Result
+		c.Status, c.ExecuteAt, c.UniqueHLC, c.Writes, c.Result = PreApplied, r.ExecuteAt, r.UniqueHLC, r.Writes, r.Result
+		c.Deps, c.Scope = s.partialDeps(r.Deps, r.Scope, r.Txn, nil)
 		if r.Txn.Kind == SyncPoint {
 			s.syncOwnedLocked(c)
 		}
@@ -744,6 +877,15 @@ func (s *store) maybeExecuteLocked(c *command) {
 		c.ready, c.blockedOn = true, nil
 		close(c.changed)
 		c.changed = make(chan struct{})
+	}
+	if c.Status == Stable && c.Execute && !c.computing && c.Txn != nil {
+		// Replica-side execution: the writes are computed here.
+		c.computing = true
+		id, txn, at := c.ID, c.Txn, c.writeAt()
+		if !s.n.background(func(context.Context) { s.executeHere(id, txn, at) }) {
+			c.computing = false
+		}
+		return
 	}
 	if c.Status != PreApplied || c.reading > 0 {
 		return
@@ -869,7 +1011,7 @@ func (s *store) beginRecoveryLocked2(r *recoverReq) (*recoverReply, error) {
 	} else if err := s.saveLocked(c); err != nil {
 		return nil, err
 	}
-	rep := &recoverReply{Outcome: ok, Status: c.Status, Accepted: c.Accepted, ExecuteAt: c.ExecuteAt, UniqueHLC: c.UniqueHLC, HLCBallot: c.HLCBallot, Deps: c.Deps,
+	rep := &recoverReply{Outcome: ok, Status: c.Status, Accepted: c.Accepted, ExecuteAt: c.ExecuteAt, UniqueHLC: c.UniqueHLC, HLCBallot: c.HLCBallot, Deps: c.Deps, Scope: c.Scope,
 		LocalDeps: c.LocalDeps, FastVote: c.FastVote, Txn: c.Txn, Writes: c.Writes, Result: c.Result, Rejects: refused}
 	if c.Status >= Accepted {
 		return rep, nil
@@ -880,6 +1022,11 @@ func (s *store) beginRecoveryLocked2(r *recoverReq) (*recoverReply, error) {
 		for _, id := range s.keyLocked(k).ids {
 			o := s.cmds[id]
 			if id == c.ID || o == nil || !id.conflicts(c.ID) || !c.ID.Timestamp.Less(o.ExecuteAt) {
+				continue
+			}
+			if !covers(o.Scope, k) {
+				// Its dependencies on k were not sent here (this replica
+				// gained k after o was planned): nothing to tell from them.
 				continue
 			}
 			switch {
@@ -924,7 +1071,7 @@ func (s *store) checkStatus(id TxnID, keys []Key) *checkStatusReply {
 		}
 	}
 	return &checkStatusReply{Status: c.Status, Promised: c.Promised, Accepted: c.Accepted, ExecuteAt: c.ExecuteAt,
-		UniqueHLC: c.UniqueHLC, Deps: c.Deps, Txn: c.Txn, Keys: c.Keys, Writes: c.Writes, Result: c.Result}
+		UniqueHLC: c.UniqueHLC, Deps: c.Deps, Scope: c.Scope, Txn: c.Txn, Keys: c.Keys, Writes: c.Writes, Result: c.Result}
 }
 
 func (s *store) informDurable(id TxnID) error {
@@ -959,7 +1106,6 @@ func (s *store) truncateLocked() {
 		s.forgetLocked()
 		s.compactMajorityLocked()
 	}
-	s.compactJournalLocked()
 }
 
 func (s *store) truncateOneLocked(c *command) {
@@ -973,34 +1119,8 @@ func (s *store) truncateOneLocked(c *command) {
 	_ = s.saveLocked(c)
 }
 
-// compactJournalLocked rewrites the journal once it holds many more
-// records than commands.
-func (s *store) compactJournalLocked() {
-	if s.appends > 4*len(s.cmds)+1024 {
-		var all []*Command
-		for _, c := range s.cmds {
-			all = append(all, &c.Command)
-		}
-		for _, rec := range []*Command{s.bootstrapRec, s.syncedRec} {
-			if rec != nil {
-				all = append(all, rec)
-			}
-		}
-		if s.gc != nil && !s.gc.isDurable(s.lastSeq) {
-			return // compacted at a later tick, once the queue is written
-		}
-		if s.n.cfg.Journal.Compact(all) == nil {
-			s.appends = len(all)
-		}
-	}
-}
-
-// replay rebuilds the store from the journal.
-func (s *store) replay() error {
-	cs, err := s.n.cfg.Journal.Load()
-	if err != nil {
-		return err
-	}
+// replay rebuilds the store from its journal records.
+func (s *store) replay(cs []*Command) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.n.cfg.Now()
@@ -1033,7 +1153,6 @@ func (s *store) replay() error {
 		}
 	}
 	s.appends = len(cs)
-	return nil
 }
 
 // rescanLocked indexes commands whose keys could not be placed before (no
@@ -1075,7 +1194,7 @@ func (s *store) fastCommitLocked2(id TxnID, txn *Txn, deps Deps) bool {
 	if c.Status.decided() {
 		return c.ExecuteAt == id.Timestamp
 	}
-	return s.commitLocked(c, id.Timestamp, deps, txn, txn.Keys, Ballot{}, false) == nil
+	return s.commitLocked(c, id.Timestamp, deps, nil, txn, txn.Keys, Ballot{}, false) == nil
 }
 
 // ephemeralDeps returns the writes on keys a read must wait for
@@ -1086,7 +1205,7 @@ func (s *store) ephemeralDeps(keys []Key, ranges []Range) *ephemeralReply {
 	defer func() { _ = s.unlock() }() // answer only with durable state
 	d := Deps{}
 	var fs []*cfk
-	for _, k := range s.n.owned(keys, 0) {
+	for _, k := range s.mine(s.n.owned(keys, 0)) {
 		if f := s.keys[keyString(k)]; f != nil {
 			fs = append(fs, f)
 		}
@@ -1113,13 +1232,15 @@ func (s *store) ephemeralDeps(keys []Key, ranges []Range) *ephemeralReply {
 	return &ephemeralReply{Outcome: ok, Deps: d, Epoch: s.n.epoch()}
 }
 
-// ephemeralRead reads keys once every dependency on them has applied here
-// (ReadEphemeralTxnData); dependencies unknown here are fetched.
-func (s *store) ephemeralRead(ctx context.Context, r *ephemeralReq) (*ephemeralReply, error) {
-	owned := s.n.owned(r.Keys, 0)
+// ephemeralWait waits until every dependency of an ephemeral read on this
+// store's keys has applied here (ReadEphemeralTxnData); dependencies
+// unknown here are fetched. It returns nil once they have, or the reply
+// to send instead.
+func (s *store) ephemeralWait(ctx context.Context, r *ephemeralReq) *ephemeralReply {
+	owned := s.mine(s.n.owned(r.Keys, 0))
 	for ks := range r.Deps {
 		if k, ok := parseKeyString(ks); ok && slices.ContainsFunc(r.Ranges, func(rg Range) bool { return rg.contains(k) }) {
-			owned = append(owned, k)
+			owned = append(owned, s.mine([]Key{k})...)
 		}
 	}
 	start := s.n.cfg.Now()
@@ -1146,7 +1267,7 @@ func (s *store) ephemeralRead(ctx context.Context, r *ephemeralReq) (*ephemeralR
 					// From before this node joined: another replica reads.
 					s.missingLocked([]TxnID{id}, []Key{k}, nil)
 					s.mu.Unlock()
-					return &ephemeralReply{Outcome: notReady}, nil
+					return &ephemeralReply{Outcome: notReady}
 				}
 				wait = c
 				break
@@ -1179,22 +1300,27 @@ func (s *store) ephemeralRead(ctx context.Context, r *ephemeralReq) (*ephemeralR
 		case <-ch:
 		case <-time.After(50 * time.Millisecond):
 		case <-ctx.Done():
-			return &ephemeralReply{Outcome: notReady}, nil
+			return &ephemeralReply{Outcome: notReady}
 		}
 		s.mu.Lock()
 	}
-	// Every dependency is applied here: the read needs no lock.
 	s.mu.Unlock()
+	return nil
+}
+
+// ephemeralReads reads an ephemeral read's keys and ranges, once every
+// store has applied their dependencies: the read needs no lock.
+func (n *Node) ephemeralReads(r *ephemeralReq) (*ephemeralReply, error) {
 	reads := map[string][]byte{}
-	for _, k := range s.n.owned(r.Keys, 0) {
-		b, err := s.n.cfg.Data.Read(k, Timestamp{}, r.Txn)
+	for _, k := range n.owned(r.Keys, 0) {
+		b, err := n.cfg.Data.Read(k, Timestamp{}, r.Txn)
 		if err != nil {
 			return nil, err
 		}
 		reads[keyString(k)] = b
 	}
 	if len(r.Ranges) > 0 {
-		rr, ok := s.n.cfg.Data.(RangeReader)
+		rr, ok := n.cfg.Data.(RangeReader)
 		if !ok {
 			return nil, errors.New("accord: the data store cannot read ranges")
 		}
@@ -1362,7 +1488,7 @@ func (s *store) belowBarrierLocked(id TxnID, keys []Key) bool {
 	if len(s.barriers) == 0 {
 		return false
 	}
-	for _, k := range s.n.owned(keys, id.Epoch) {
+	for _, k := range s.mine(s.n.owned(keys, id.Epoch)) {
 		if id.Timestamp.Less(boundFor(s.barriers, k)) {
 			return true
 		}
@@ -1382,7 +1508,7 @@ func (s *store) forgottenLocked(id TxnID, keys []Key) bool {
 }
 
 func (s *store) belowRedundantLocked(id TxnID, keys []Key) bool {
-	owned := s.n.owned(keys, id.Epoch)
+	owned := s.mine(s.n.owned(keys, id.Epoch))
 	if len(s.redundant) == 0 || len(owned) == 0 {
 		return false
 	}
@@ -1397,10 +1523,10 @@ func (s *store) belowRedundantLocked(id TxnID, keys []Key) bool {
 // forgetRecordLocked removes a command's journal record.
 func (s *store) forgetRecordLocked(id TxnID) error {
 	if s.gc != nil {
-		s.lastSeq = s.gc.enqueue(Record{ID: id})
+		s.lastSeq = s.gc.enqueue(Record{ID: id, Store: s.idx})
 		return nil
 	}
-	return s.n.cfg.Journal.Delete(id)
+	return s.n.cfg.Journal.Delete(s.idx, id)
 }
 
 // unlock releases the store lock, then waits until every journal record

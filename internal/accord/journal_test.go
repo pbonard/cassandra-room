@@ -1,0 +1,358 @@
+package accord
+
+import (
+	"encoding/json"
+	"fmt"
+	"math/rand/v2"
+	"reflect"
+	"testing"
+
+	"github.com/cockroachdb/pebble/vfs"
+)
+
+func randTS(r *rand.Rand) Timestamp {
+	nodes := []NodeID{"", "n1", "n2", "10.0.0.3:7000"}
+	return Timestamp{Epoch: r.Int64N(5), HLC: r.Int64N(1 << 50), Node: nodes[r.IntN(len(nodes))]}
+}
+
+func randID(r *rand.Rand) TxnID {
+	return TxnID{Timestamp: randTS(r), Kind: Kind(r.IntN(3)), Privileged: r.IntN(2) == 0}
+}
+
+func randBytes(r *rand.Rand) []byte {
+	switch r.IntN(3) {
+	case 0:
+		return nil
+	case 1:
+		return []byte{}
+	}
+	b := make([]byte, r.IntN(20))
+	for i := range b {
+		b[i] = byte(r.IntN(256))
+	}
+	return b
+}
+
+func randDeps(r *rand.Rand) Deps {
+	if r.IntN(3) == 0 {
+		return nil
+	}
+	d := Deps{}
+	for range r.IntN(4) {
+		k := Key{Token: r.Int64() - r.Int64(), ID: string(randBytes(r))}
+		for range 1 + r.IntN(5) {
+			d.add(k, randID(r))
+		}
+	}
+	return d
+}
+
+func randCommand(r *rand.Rand) *Command {
+	c := &Command{ID: randID(r), Status: Status(r.IntN(10)), Promised: randTS(r), Accepted: randTS(r), ExecuteAt: randTS(r),
+		UniqueHLC: r.Int64N(100), HLCBallot: randTS(r), Deps: randDeps(r), LocalDeps: randDeps(r), FastVote: r.IntN(2) == 0,
+		Result: randBytes(r), Execute: r.IntN(2) == 0, Durable: r.IntN(2) == 0, Redundant: r.IntN(2) == 0, Bootstrap: r.IntN(2) == 0, SyncedEpoch: r.Int64N(3)}
+	if r.IntN(2) == 0 {
+		c.Txn = &Txn{Kind: Kind(r.IntN(3)), Read: randBytes(r), Update: randBytes(r), Blind: r.IntN(2) == 0}
+		for range r.IntN(3) {
+			c.Txn.Keys = append(c.Txn.Keys, Key{Token: r.Int64(), ID: "t" + fmt.Sprint(r.IntN(9))})
+			c.Txn.Ranges = append(c.Txn.Ranges, Range{Prefix: "p", Lo: -r.Int64N(9), Hi: r.Int64N(9)})
+		}
+	}
+	for range r.IntN(3) {
+		c.Keys = append(c.Keys, Key{Token: r.Int64(), ID: "k"})
+	}
+	if r.IntN(2) == 0 {
+		c.Writes = Writes{}
+		for range r.IntN(3) {
+			c.Writes[fmt.Sprint(r.IntN(50))] = randBytes(r)
+		}
+	}
+	switch r.IntN(3) {
+	case 0:
+		c.Scope = []Key{}
+	case 1:
+		c.Scope = []Key{{Token: 3, ID: "s"}}
+	}
+	for range r.IntN(3) {
+		c.Bounds = append(c.Bounds, bound{R: Range{Prefix: "x", Lo: 1, Hi: 2}, TS: randTS(r), MaxHLC: r.Int64N(9)})
+	}
+	return c
+}
+
+// normalized drops what the codec does not tell apart: a zero-length
+// list or map present or absent.
+func normalized(c *Command) *Command {
+	n := *c
+	if len(n.Keys) == 0 {
+		n.Keys = nil
+	}
+	if len(n.Bounds) == 0 {
+		n.Bounds = nil
+	}
+	if n.Txn != nil {
+		t := *n.Txn
+		if len(t.Keys) == 0 {
+			t.Keys = nil
+		}
+		if len(t.Ranges) == 0 {
+			t.Ranges = nil
+		}
+		n.Txn = &t
+	}
+	return &n
+}
+
+func TestCodecRoundTrip(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	for i := range 5000 {
+		c := randCommand(r)
+		b := encodeCommand(c)
+		got, err := decodeCommand(b)
+		if err != nil {
+			t.Fatalf("%d: %v", i, err)
+		}
+		if want := normalized(c); !reflect.DeepEqual(normalized(got), want) {
+			t.Fatalf("%d: round trip\n got %+v\nwant %+v", i, got, want)
+		}
+		// Truncated and corrupted records are refused or decode to
+		// something, never panic.
+		for cut := 0; cut < len(b); cut += 1 + len(b)/7 {
+			_, _ = decodeCommand(b[:cut])
+		}
+		bad := append([]byte(nil), b...)
+		bad[r.IntN(len(bad))] ^= byte(1 + r.IntN(255))
+		_, _ = decodeCommand(bad)
+	}
+}
+
+func TestCodecReadsJSON(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 4))
+	for range 200 {
+		c := randCommand(r)
+		j, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := decodeCommand(j)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want Command
+		_ = json.Unmarshal(j, &want)
+		if !reflect.DeepEqual(got, &want) {
+			t.Fatalf("json\n got %+v\nwant %+v", got, &want)
+		}
+	}
+}
+
+func TestCodecSmallerThanJSON(t *testing.T) {
+	d := Deps{}
+	for k := range 4 {
+		for i := range 20 {
+			d.add(Key{Token: int64(k), ID: "table/pk"}, TxnID{Timestamp: Timestamp{Epoch: 3, HLC: 1_700_000_000_000_000 + int64(i*37), Node: "10.0.0.1:7000"}})
+		}
+	}
+	c := &Command{ID: TxnID{Timestamp: Timestamp{Epoch: 3, HLC: 1_700_000_000_001_000, Node: "10.0.0.2:7000"}}, Status: Stable, Deps: d,
+		ExecuteAt: Timestamp{Epoch: 3, HLC: 1_700_000_000_001_000, Node: "10.0.0.2:7000"}}
+	j, _ := json.Marshal(c)
+	b := encodeCommand(c)
+	if len(b)*4 > len(j) {
+		t.Fatalf("binary %d bytes, json %d", len(b), len(j))
+	}
+}
+
+// model is what a journal must hold: the latest record of each command.
+type model map[TxnID]*Command
+
+func checkJournal(t *testing.T, j Journal, want model) {
+	t.Helper()
+	got, err := j.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("loaded %d commands, want %d", len(got), len(want))
+	}
+	for _, c := range got {
+		if w := want[c.ID]; w == nil || !reflect.DeepEqual(normalized(c), normalized(w)) {
+			t.Fatalf("command %v:\n got %+v\nwant %+v", c.ID, c, w)
+		}
+	}
+}
+
+func TestSegmentJournal(t *testing.T) {
+	fs := vfs.NewMem()
+	j, err := OpenSegmentJournal(fs, "j", 4<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rand.New(rand.NewPCG(5, 6))
+	want := model{}
+	var ids []TxnID
+	for i := range 3000 {
+		var recs []Record
+		for range 1 + r.IntN(4) {
+			if len(ids) > 0 && r.IntN(4) == 0 {
+				id := ids[r.IntN(len(ids))]
+				recs = append(recs, Record{ID: id})
+				delete(want, id)
+				continue
+			}
+			c := randCommand(r)
+			if len(ids) > 0 && r.IntN(2) == 0 {
+				c.ID = ids[r.IntN(len(ids))]
+			} else {
+				ids = append(ids, c.ID)
+			}
+			want[c.ID] = c
+			recs = append(recs, Record{ID: c.ID, Data: encodeCommand(c)})
+		}
+		if err := j.AppendBatch(recs); err != nil {
+			t.Fatal(err)
+		}
+		if i%500 == 0 {
+			checkJournal(t, j, want)
+		}
+	}
+	checkJournal(t, j, want)
+	if err := j.CompactNow(); err != nil {
+		t.Fatal(err)
+	}
+	if n := j.Segments(); n != 2 {
+		t.Fatalf("%d segments after compacting, want 2 (compacted and active)", n)
+	}
+	checkJournal(t, j, want)
+	j.Close()
+	if j, err = OpenSegmentJournal(fs, "j", 4<<10); err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	checkJournal(t, j, want)
+}
+
+// TestSegmentJournalCrash takes crash images of the filesystem (unsynced
+// writes lost at random) while background compactions run: each must
+// reopen with every acknowledged record, deletions included.
+func TestSegmentJournalCrash(t *testing.T) {
+	fs := vfs.NewCrashableMem()
+	j, err := OpenSegmentJournal(fs, "j", 2<<10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	r := rand.New(rand.NewPCG(7, 8))
+	want := model{}
+	var ids []TxnID
+	for i := range 2000 {
+		c := randCommand(r)
+		rec := Record{ID: c.ID, Data: encodeCommand(c)}
+		switch {
+		case len(ids) > 0 && r.IntN(3) == 0:
+			rec = Record{ID: ids[r.IntN(len(ids))]}
+			delete(want, rec.ID)
+		case len(ids) > 0 && r.IntN(2) == 0:
+			c.ID = ids[r.IntN(len(ids))]
+			rec = Record{ID: c.ID, Data: encodeCommand(c)}
+			want[c.ID] = c
+		default:
+			ids = append(ids, c.ID)
+			want[c.ID] = c
+		}
+		if err := j.AppendBatch([]Record{rec}); err != nil {
+			t.Fatal(err)
+		}
+		if i%40 == 0 {
+			crashed := fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 50, RNG: rand.New(rand.NewPCG(uint64(i), 9))})
+			cj, err := OpenSegmentJournal(crashed, "j", 2<<10)
+			if err != nil {
+				t.Fatalf("reopen after crash %d: %v", i, err)
+			}
+			checkJournal(t, cj, want)
+			cj.Close()
+		}
+	}
+	// Compactions kept superseded records at most about as large as the
+	// live ones (over 300 segments of 2 KiB were sealed).
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for j.compact {
+		j.compactC.Wait()
+	}
+	var size, live int64
+	for _, s := range j.segs {
+		size, live = size+s.size, live+s.live
+	}
+	if size > 2*live+2*j.segmentSize {
+		t.Fatalf("%d bytes in %d segments for %d live: compaction did not keep up", size, len(j.segs), live)
+	}
+}
+
+func TestSegmentJournalTornTail(t *testing.T) {
+	fs := vfs.NewMem()
+	j, err := OpenSegmentJournal(fs, "j", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rand.New(rand.NewPCG(9, 10))
+	want := model{}
+	for range 10 {
+		c := randCommand(r)
+		want[c.ID] = c
+		if err := j.Append(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	name := j.path(j.active.name)
+	j.Close()
+	// A record half written by a crash.
+	f, err := fs.OpenReadWrite(name, vfs.WriteCategoryUnspecified)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, _ := f.Stat()
+	torn := appendRecord(nil, 0, randID(r), encodeCommand(randCommand(r)))
+	if _, err := f.WriteAt(torn[:len(torn)-3], st.Size()); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if j, err = OpenSegmentJournal(fs, "j", 0); err != nil {
+		t.Fatal(err)
+	}
+	checkJournal(t, j, want)
+	c := randCommand(r)
+	want[c.ID] = c
+	if err := j.Append(c); err != nil {
+		t.Fatal(err)
+	}
+	j.Close()
+	// The torn segment was cut: it is no longer the last one, and opening
+	// again does not see it as corrupt.
+	if j, err = OpenSegmentJournal(fs, "j", 0); err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	checkJournal(t, j, want)
+}
+
+func TestSegmentJournalCorrupt(t *testing.T) {
+	fs := vfs.NewMem()
+	j, err := OpenSegmentJournal(fs, "j", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rand.New(rand.NewPCG(11, 12))
+	for range 5 {
+		_ = j.Append(randCommand(r))
+	}
+	name := j.path(j.active.name)
+	j.Close()
+	j, _ = OpenSegmentJournal(fs, "j", 0) // the segment is no longer the last
+	_ = j.Append(randCommand(r))
+	j.Close()
+	f, _ := fs.OpenReadWrite(name, vfs.WriteCategoryUnspecified)
+	_, _ = f.WriteAt([]byte{0xff}, 20)
+	f.Close()
+	if _, err := OpenSegmentJournal(fs, "j", 0); err == nil {
+		t.Fatal("a corrupt sealed segment was accepted")
+	}
+}

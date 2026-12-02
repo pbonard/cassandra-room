@@ -159,6 +159,12 @@ func (listAgent) Execute(txn *Txn, executeAt Timestamp, reads map[string][]byte)
 	return w, b, err
 }
 
+// ExecuteAtReplica executes a blind append on a replica.
+func (a listAgent) ExecuteAtReplica(txn *Txn, at Timestamp) (Writes, []byte, bool, error) {
+	w, res, err := a.Execute(txn, at, nil)
+	return w, res, err == nil, err
+}
+
 type simCluster struct {
 	t       *testing.T
 	net     *simNet
@@ -170,10 +176,24 @@ type simCluster struct {
 	cfgBase Config
 	// crashes are the times each node was crashed (under net.mu).
 	crashes map[NodeID][]time.Time
+	// agents, if set, replace a node's listAgent.
+	agents map[NodeID]Agent
+	// cmdStores is the number of command stores of each node.
+	cmdStores int
 }
 
 func newSimCluster(t *testing.T, nodes, rf, keys int) *simCluster {
-	c := &simCluster{t: t, net: &simNet{nodes: map[NodeID]*Node{}, down: map[NodeID]bool{}, cut: map[[2]NodeID]bool{}, maxWait: time.Millisecond,
+	return newSimClusterWith(t, nodes, rf, keys, nil, simCommandStores)
+}
+
+// simCommandStores is the number of command stores of a simulated node:
+// several, so that transactions span stores.
+const simCommandStores = 4
+
+// newSimClusterWith creates a cluster whose nodes use agents where given,
+// and stores command stores each.
+func newSimClusterWith(t *testing.T, nodes, rf, keys int, agents map[NodeID]Agent, stores int) *simCluster {
+	c := &simCluster{agents: agents, cmdStores: stores, t: t, net: &simNet{nodes: map[NodeID]*Node{}, down: map[NodeID]bool{}, cut: map[[2]NodeID]bool{}, maxWait: time.Millisecond,
 		rng: rand.New(rand.NewPCG(simSeed, 1))},
 		stores: map[NodeID]*listStore{}, jours: map[NodeID]*MemJournal{}, rf: rf, crashes: map[NodeID][]time.Time{}}
 	for i := 0; i < nodes; i++ {
@@ -212,9 +232,13 @@ func (c *simCluster) start(i int) {
 	if running {
 		return
 	}
-	n, err := NewNode(Config{ID: id, Transport: &simTransport{net: c.net, from: id}, Data: c.stores[id], Agent: listAgent{},
+	var agent Agent = listAgent{}
+	if a := c.agents[id]; a != nil {
+		agent = a
+	}
+	n, err := NewNode(Config{ID: id, Transport: &simTransport{net: c.net, from: id}, Data: c.stores[id], Agent: agent,
 		Journal: c.jours[id], ProgressInterval: 20 * time.Millisecond, RecoverAfter: 500 * time.Millisecond,
-		RequestTimeout: time.Second, RetainApplied: time.Hour, Alive: c.net.up})
+		RequestTimeout: time.Second, RetainApplied: time.Hour, Alive: c.net.up, CommandStores: c.cmdStores})
 	require.NoError(c.t, err)
 	n.SetTopology(&Topology{Epoch: 1, Replicas: c.replicas, Nodes: c.ids})
 	n.Start()
@@ -288,7 +312,17 @@ func (c *simCluster) run(clients, ops int, chaos func(step int)) []*opRecord {
 				}
 				slices.SortFunc(keys, Key.Compare)
 				kind := Write
+				// A third of the transactions are blind single-key appends,
+				// which their replicas execute (replica-side execution).
+				blind := r.IntN(3) == 0
+				if blind {
+					keys = keys[:1]
+					u.Appends[keyString(keys[0])] = v
+				}
 				for i, k := range keys {
+					if blind {
+						break
+					}
 					if i == 0 || r.IntN(2) == 0 {
 						u.Reads = append(u.Reads, k)
 					}
@@ -311,7 +345,7 @@ func (c *simCluster) run(clients, ops int, chaos func(step int)) []*opRecord {
 				coord := live[r.IntN(len(live))]
 				rec := &opRecord{start: time.Now(), coord: coord.ID(), appends: u.Appends, keys: len(keys)}
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				out, err := coord.Coordinate(ctx, &Txn{Kind: kind, Keys: keys, Update: b})
+				out, err := coord.Coordinate(ctx, &Txn{Kind: kind, Keys: keys, Update: b, Blind: blind})
 				cancel()
 				rec.end, rec.err = time.Now(), err
 				if err == nil {
@@ -354,8 +388,8 @@ func (c *simCluster) settle() {
 	stuck := func(log bool) bool {
 		found := false
 		for id, n := range c.net.nodes {
-			n.s.mu.Lock()
-			for _, cmd := range n.s.cmds {
+			n.s.lockAll()
+			n.s.each(func(s *store, cmd *command) {
 				pending := cmd.Status != Applied && cmd.Status != Invalidated && cmd.Status != Truncated && (cmd.Status != NotDefined || len(cmd.Keys) > 0)
 				// Applied here, but not yet known applied at every replica
 				// (one may not have heard of it).
@@ -363,19 +397,19 @@ func (c *simCluster) settle() {
 				if pending || undurable {
 					found = true
 					if !log {
-						break
+						return
 					}
 					var blocked any
 					if cmd.blockedOn != nil {
 						blocked = *cmd.blockedOn
-						if d := n.s.cmds[*cmd.blockedOn]; d != nil {
+						if d := s.cmds[*cmd.blockedOn]; d != nil {
 							blocked = fmt.Sprintf("%v (%s exec=%v)", *cmd.blockedOn, d.Status, d.ExecuteAt)
 						}
 					}
-					c.t.Logf("%s: %v %s exec=%v promised=%v ready=%v blockedOn=%v keys=%v", id, cmd.ID, cmd.Status, cmd.ExecuteAt, cmd.Promised, cmd.ready, blocked, cmd.Keys)
+					c.t.Logf("%s/%d: %v %s exec=%v promised=%v ready=%v blockedOn=%v keys=%v", id, s.idx, cmd.ID, cmd.Status, cmd.ExecuteAt, cmd.Promised, cmd.ready, blocked, cmd.Keys)
 				}
-			}
-			n.s.mu.Unlock()
+			})
+			n.s.unlockAll()
 		}
 		return found
 	}
@@ -384,26 +418,26 @@ func (c *simCluster) settle() {
 		if time.Now().After(deadline) {
 			roots := map[TxnID]bool{}
 			for _, n := range c.net.nodes {
-				n.s.mu.Lock()
-				for _, cmd := range n.s.cmds {
+				n.s.lockAll()
+				n.s.each(func(s *store, cmd *command) {
 					if cmd.blockedOn != nil {
-						if d := n.s.cmds[*cmd.blockedOn]; d != nil && d.blockedOn == nil {
+						if d := s.cmds[*cmd.blockedOn]; d != nil && d.blockedOn == nil {
 							roots[*cmd.blockedOn] = true
 						}
 					}
-				}
-				n.s.mu.Unlock()
+				})
+				n.s.unlockAll()
 			}
 			for id := range roots {
 				for _, nid := range c.ids {
 					n := c.net.nodes[nid]
-					n.s.mu.Lock()
-					if d := n.s.cmds[id]; d != nil {
-						c.t.Logf("ROOT %v at %s: %s exec=%v accepted=%v promised=%v deps=%d keys=%v owned=%v durable=%v fast=%v txn=%v", id, nid, d.Status, d.ExecuteAt, d.Accepted, d.Promised, len(d.Deps), d.Keys, d.owned, d.Durable, d.FastVote, d.Txn != nil)
-					} else {
-						c.t.Logf("ROOT %v at %s: none", id, nid)
-					}
-					n.s.mu.Unlock()
+					n.s.lockAll()
+					n.s.each(func(s *store, d *command) {
+						if d.ID == id {
+							c.t.Logf("ROOT %v at %s/%d: %s exec=%v accepted=%v promised=%v deps=%d keys=%v owned=%v durable=%v fast=%v txn=%v", id, nid, s.idx, d.Status, d.ExecuteAt, d.Accepted, d.Promised, len(d.Deps), d.Keys, d.owned, d.Durable, d.FastVote, d.Txn != nil)
+						}
+					})
+					n.s.unlockAll()
 				}
 			}
 			stuck(true)
@@ -578,6 +612,16 @@ func testSimNoFaults(t *testing.T) {
 	// Without faults only an overloaded machine (the race detector, every
 	// package's tests at once) makes requests time out.
 	require.Less(t, failed, len(records)/10)
+	// Blind appends were executed by their replicas.
+	var coordinated, executed int64
+	for _, id := range c.ids {
+		st := c.node(slices.Index(c.ids, id)).Stats()
+		coordinated += st.ReplicaExecuted
+		executed += st.ExecutedHere
+	}
+	t.Logf("replica-executed: %d coordinated, %d executions", coordinated, executed)
+	require.Positive(t, coordinated)
+	require.GreaterOrEqual(t, executed, 2*coordinated)
 }
 
 func TestSimDrops(t *testing.T) { simTest(t, testSimDrops) }
@@ -634,8 +678,8 @@ func (c *simCluster) explain(ks string, e entry, at Timestamp) {
 		if n == nil {
 			continue
 		}
-		n.s.mu.Lock()
-		for _, cmd := range n.s.cmds {
+		n.s.lockAll()
+		n.s.each(func(_ *store, cmd *command) {
 			if cmd.ExecuteAt == e.At || cmd.ExecuteAt == at {
 				role := "writer"
 				if cmd.ExecuteAt == at {
@@ -647,7 +691,7 @@ func (c *simCluster) explain(ks string, e entry, at Timestamp) {
 				}
 				c.t.Logf("%s %s: %s id=%v exec=%v owned=%v writes=%v inStore=%v replicas=%v ndeps=%d", id, role, cmd.Status, cmd.ID, cmd.ExecuteAt, cmd.owned, cmd.Writes, has, c.replicas(cmd.Keys[0]), len(cmd.Deps[ks]))
 			}
-		}
-		n.s.mu.Unlock()
+		})
+		n.s.unlockAll()
 	}
 }

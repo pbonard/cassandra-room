@@ -40,37 +40,43 @@ func TestProgressQueueOnlyDue(t *testing.T) {
 		synctest.Wait()
 		start := time.Now()
 		for i := range c.ids {
-			s := c.node(i).s
-			s.mu.Lock()
-			for id, cmd := range s.cmds {
-				if id.Kind == Write {
-					require.Equal(t, Applied, cmd.Status, "%s on %s", id, c.ids[i])
-					require.True(t, cmd.Durable, "%s on %s", id, c.ids[i])
-					ids = append(ids, id)
+			seen := map[TxnID]bool{}
+			for _, s := range c.node(i).s.all {
+				s.mu.Lock()
+				for id, cmd := range s.cmds {
+					if id.Kind == Write {
+						require.Equal(t, Applied, cmd.Status, "%s on %s", id, c.ids[i])
+						require.True(t, cmd.Durable, "%s on %s", id, c.ids[i])
+						if !seen[id] {
+							seen[id] = true
+							ids = append(ids, id)
+						}
+					}
 				}
-			}
-			for _, e := range liveEntries(s) {
-				cmd := s.cmds[e.id]
-				if cmd.ID.Kind == Write {
-					// Next looked at for truncation, RetainApplied (an hour
-					// here) after it applied.
-					require.False(t, e.at.Before(cmd.appliedAt.Add(time.Hour)), "%s due at %s", e.id, e.at)
+				for _, e := range liveEntries(s) {
+					cmd := s.cmds[e.id]
+					if cmd.ID.Kind == Write {
+						// Next looked at for truncation, RetainApplied (an
+						// hour here) after it applied.
+						require.False(t, e.at.Before(cmd.appliedAt.Add(time.Hour)), "%s due at %s", e.id, e.at)
+					}
 				}
+				s.mu.Unlock()
 			}
-			s.mu.Unlock()
 		}
 		require.Len(t, ids, 3*txns)
 		time.Sleep(time.Hour - time.Since(start) + time.Second)
 		synctest.Wait()
 		for i := range c.ids {
-			s := c.node(i).s
-			s.mu.Lock()
-			for id, cmd := range s.cmds {
-				if id.Kind == Write {
-					require.Equal(t, Truncated, cmd.Status, "%s on %s", id, c.ids[i])
+			for _, s := range c.node(i).s.all {
+				s.mu.Lock()
+				for id, cmd := range s.cmds {
+					if id.Kind == Write {
+						require.Equal(t, Truncated, cmd.Status, "%s on %s", id, c.ids[i])
+					}
 				}
+				s.mu.Unlock()
 			}
-			s.mu.Unlock()
 		}
 	})
 }
@@ -115,9 +121,7 @@ func TestEnsureDurableSendsOutcomeOnlyWhereMissing(t *testing.T) {
 			s, _ := c.status(i, id)
 			require.Equal(t, Applied, s, c.ids[i])
 			n := c.node(i)
-			n.s.mu.Lock()
-			durable := n.s.cmds[id].Durable
-			n.s.mu.Unlock()
+			durable := n.durableEverywhere(id)
 			require.True(t, durable, "%s knows it durable", c.ids[i])
 		}
 		c.net.mu.Lock()

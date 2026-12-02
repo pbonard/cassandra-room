@@ -110,6 +110,37 @@ func (ts *Topologies) applyNodes() []NodeID {
 	return slices.Compact(out)
 }
 
+// scopeOf returns the keys of a transaction a node replicates (or is a
+// pending replica of) in some epoch of ts: the dependencies it is sent
+// (PartialDeps). nil when it replicates all of them.
+func (ts *Topologies) scopeOf(node NodeID, keys []Key) []Key {
+	var out []Key
+	for _, s := range ts.Shards {
+		if !slices.Contains(s.Nodes, node) && !slices.Contains(s.Pending, node) {
+			continue
+		}
+		for _, k := range s.Keys {
+			if !slices.ContainsFunc(out, func(o Key) bool { return o == k }) {
+				out = append(out, k)
+			}
+		}
+	}
+	all := true
+	for _, k := range keys {
+		if !slices.ContainsFunc(out, func(o Key) bool { return o == k }) {
+			all = false
+		}
+	}
+	if all {
+		return nil
+	}
+	slices.SortFunc(out, Key.Compare)
+	if out == nil {
+		out = []Key{}
+	}
+	return out
+}
+
 // latest returns the shards of the newest epoch.
 func (ts *Topologies) latest() []*Shard {
 	var e int64

@@ -13,12 +13,12 @@ Every Accord command moves through these statuses on a replica:
 
 `NotDefined` → `PreAccepted` → `Accepted` → `Committed` → `Stable` → `PreApplied` → `Applied` *(or `Invalidated` if cancelled)*
 
-**Every** state change is kept in memory (`n.s.cmds`) **and** synced to
+**Every** state change is kept in memory (the command stores' `cmds`) **and** synced to
 disk in the Accord journal (`BatchJournal`, group-committed into a single
 `fsync`) *before* the replica replies, and replayed into memory on restart.
 Only `Applied` writes rows into the user's DB table:
 
-| Status | In memory (`n.s.cmds`)? | On disk (Accord journal)? | Written to user DB table? |
+| Status | In memory (command stores)? | On disk (Accord journal)? | Written to user DB table? |
 | --- | --- | --- | --- |
 | `PreAccepted` / `Accepted` | Yes | Yes | No |
 | `Committed` / `Stable` | Yes | Yes | No |
@@ -285,6 +285,14 @@ once below the durability sync-point bound.
   | **Accepted** | Accepted / AcceptedInvalidate (highest ballot) | Re-proposes that timestamp (or invalidation), with dependencies from the latest phase merged with what replicas witnessed (`LatestDeps`). |
   | **Undecided** | Nothing accepted (`PreAccepted` / `NotDefined`) | Checks whether the fast path was possible (see below). |
 
+  A replica that answers `Truncated` (the transaction is below its
+  redundancy bound) is left out. If another reply has the transaction
+  decided, recovery completes it as above. If not, the bound proves it can
+  never commit: the universal sync point applied at that replica without
+  it, and its barrier refuses it. Recovery then invalidates it. (Taking
+  `Truncated` for "applied everywhere" left such a transaction pre-accepted
+  on its other shards, and every later transaction there waited on it.)
+
   In the **Undecided** branch (no replica in the quorum reported
   `Accepted`, so the slow/medium path never committed), recovery never
   invents a new slow-path timestamp — it either invalidates `T`, waits, or
@@ -329,6 +337,38 @@ once below the durability sync-point bound.
      later timestamp — it keeps `ExecuteAt = T.TxnID` and runs `Accept` →
      `Commit` → `Execute` → `Apply` so every replica executes `T` at
      `T.TxnID`.
+- **Replica-side execution** (`ReplicaExecution.BLIND_WRITE`,
+  `Commands.replicaExecute`): a single-key blind write (`Txn.Blind`: it
+  reads nothing, so its writes follow from its definition and timestamp)
+  is executed by each of its replicas, not by its coordinator.
+  - **When:** on the fast path, if every fast vote was `Ready`
+    (`READY_TO_EXECUTE`): the voter had already applied every dependency it
+    returned, and every write applied on the key has an HLC below the
+    TxnID's. Every earlier write is then a dependency with a final HLC
+    below the TxnID's, so the TxnID's HLC is the write HLC wherever it
+    executes (`HAS_UNIQUE_HLC`): nobody reads, and no round decides it.
+  - **How:** the coordinator commits the decision to a quorum of every shard
+    with that HLC accepted at ballot 0, then sends every replica (pending
+    ones too) `Stable` with `Execute`. Each one computes the writes itself
+    (`ReplicaExecutor.ExecuteAtReplica`) once its dependencies have applied,
+    applies them, and answers. The coordinator answers the client once a
+    quorum of every shard has applied them, then marks the transaction
+    durable as `Persist` does. That is two rounds after the decision
+    instead of three (`StableThenRead`, `DecideUniqueHlc`, `Apply`), and
+    no writes travel.
+  - **The HLC is decided:** the commit quorum accepts it as `DecideUniqueHlc`
+    would, so a recovery adopts it. A replica that already promised a
+    recovery's ballot refuses it (Paxos), and the coordinator yields to the
+    recovery, which then decides the HLC.
+  - **A replica that cannot compute the writes** as every other node does
+    (in the database, one without the schema the transaction was made with)
+    stays `Stable`; its progress log fetches the outcome another replica
+    computed. Every other case (a vote not `Ready`, a slow path, a read)
+    goes the usual way.
+  - **In the database:** plain writes (`mode` write) are blind:
+    `INSERT`/`UPDATE`/`DELETE` without conditions on `full` and
+    `mixed_reads` tables. `system_views.accord_stats` counts
+    `replica_executed` (coordinated) and `executed_here` (as a replica).
 - **Waiting for recovery coordinator** (`awaitOutcome`): a still-alive
   original coordinator that was preempted by a recovery (e.g. while
   slow/paused) or whose attempt went stale polls replicas (`CheckStatus`)
@@ -591,15 +631,100 @@ once below the durability sync-point bound.
     and an unknown dependency on them held up the read of the others until
     the request timed out.) The coordinator keeps a reply's reads only for
     the keys its replica reads for.
+- **Partial dependencies** (`PartialDeps`, `LatestDeps`): a replica is
+  sent, and journals, only the dependencies of the keys it replicates or is
+  a pending replica of in some epoch the transaction spans (up to the
+  coordinator's newest), with those keys (`Scope`). Accept, Commit, Stable
+  and Apply are cut per recipient; for a transaction over many shards,
+  messages and records shrink with the number of shards.
+  - **Merging:** whoever adopts dependencies from replicas (recovery, a
+    replica fetching an outcome, `awaitOutcome`, `ensureDurable`) merges the
+    decided ones of several replies and checks that they cover every key it
+    needs. A fetching replica adopts an outcome only once the replies cover
+    its own keys.
+  - **Keys no reply covers** (a decision committed at some shards only, its
+    coordinator stopped): an Accept round at the decided timestamp, to a
+    quorum of those keys' shards, recomputes them
+    (`LatestDeps.withCommitted`'s `proposeOnly`). A replica with the
+    decision answers the dependencies it knows before it; one without
+    accepts the timestamp first, so that no conflicting transaction can
+    later commit below it unseen.
+
+    Example (`T` over `k0` on `{n0, n1, n2}` and `k3` on `{n3, n4, n0}`;
+    the coordinator committed `T` at `n1` only, with `k0`'s dependencies,
+    then stopped): a recovery hears `{n0, n1}` for `k0` and `{n3, n4}` for
+    `k3`. `n1` holds the decision but not the dependencies on `k3`, so
+    the recovery asks `k3`'s replicas to accept `T`'s timestamp and report
+    what they know before it; `T` then executes on `k3` after those, not
+    with no dependency there.
+  - **Superseding rejects:** a recovery reads another transaction's
+    dependencies on a key only if its scope covers the key.
+  - Sync points keep whole dependencies: they are over ranges.
 - **Shards** group a transaction's keys by the pair `(read replicas,
   pending replicas)`—not by read replicas alone. Otherwise, a node that is
   only a pending replica for key A would mistakenly appear to own key B
   just because A and B share the same read replicas.
+- **Command stores** (`CommandStores`, `stores.go`): a node splits its keys
+  over several command stores (`Config.CommandStores`, default the number
+  of CPUs, at most 8), by a hash of the token. Each has its own lock,
+  commands, conflict index, bounds and progress queue, so requests on
+  keys of different stores run in parallel instead of queueing on one lock.
+  - **A transaction** has a command in each store holding some of the keys
+    it touches here, with the dependencies of those keys only: each store
+    keeps its part of the node's partial dependencies (`Scope`). A
+    dependency on a key is a command of the key's store, so a command only
+    ever waits on commands of its own store.
+  - **Requests** are handled by each store concerned in turn, holding one
+    store lock at a time (no lock order to get wrong), and the replies
+    merged: refusals win; PreAccept takes the latest proposal and a fast
+    vote only if every store voted fast; reads and dependencies are unions.
+    A recovery or status reply reports the most advanced store's state,
+    with the dependencies of the stores at that state and the keys they
+    cover. The coordinator completes the others' as it does for replicas
+    (`decidedDeps`). A store below its redundancy bound is reported
+    (`Redundant`), as a replica answering `Truncated` is.
+  - **Sync points** are over ranges: proposed to and applied in every
+    store; each waits on the dependencies of its own keys.
+  - **Waiting stores:** a store whose commands wait on a transaction gets
+    every message about it, whatever keys the message names. An
+    invalidation fetched from replicas that hold it under another store's
+    keys (those a recovery started from) otherwise reached that store only,
+    and the fetch, having found the outcome, never recovered it: the
+    waiting commands waited forever.
+  - **Keys gained:** when a topology change gives the node keys of a
+    transaction held in another store (a range moving to it), the key's
+    store gets a copy of its state, without dependencies for the new keys.
+    A single store grew the command's keys; without the copy, commands on
+    those keys waited for it forever (in a decommission, the bootstrap
+    sync point then waited on them).
+  - **Journal:** a record names its store. The number of stores is
+    journaled and kept across restarts, whatever the configuration says. A
+    journal from before the split (records, no count) keeps one store.
 - **Journal** (`Journal`, `AccordJournal`): every state change is made
   durable before the replica answers, and replayed at startup.
+  - **Format** (`codec.go`): a command is a binary record: a version byte,
+    a table of the node ids it mentions (timestamps and dependencies refer
+    to them by index), then its fields as varints, absent ones left out
+    (a dependency's HLC is the difference from the previous one on its key).
+    A command with dependencies takes a quarter of its JSON or less. Older
+    JSON records still decode.
+  - **Segments** (`SegmentJournal`, Cassandra's `journal` package): records
+    are appended to the active segment file, framed with their length and a
+    CRC32C; a full segment (32 MiB) is sealed and a new one started. An
+    index in memory points each command at its latest record. A torn record
+    at the end of the last segment (a crash mid-write) is cut off at
+    startup; anywhere else it is corruption, and the node does not start.
+  - **Compaction:** once the sealed segments hold as many superseded bytes
+    as live ones, a background compaction copies their live records into
+    one segment, named after the largest it replaces with the next
+    generation (so it replays after them), then removes them oldest first,
+    each removal synced. Deleted commands leave nothing in the output: after
+    a crash at any point, what is left replays to the same state, as a
+    command's deletion is never removed before its earlier records.
   - **Group commit** (`BatchJournal`): handlers encode their records under
-    the store lock and queue them; one writer makes each batch durable with
-    one sync, and a handler waits for its records after releasing the lock.
+    their command store's lock and queue them; one writer, shared by the
+    stores, makes each batch durable with one sync, and a handler waits for
+    its records after releasing the lock.
     Replicas also read transaction data outside the lock (a command's own
     writes wait for its reads in progress).
   - **Errors:** a failed batch is retried until it is written, and nothing
@@ -722,8 +847,10 @@ once below the durability sync-point bound.
   or before the node restarted) does the replica read nothing; the
   transaction then writes nothing and fails with "the schema of a table
   changed during the transaction; retry it".
-- **Storage:** the journal is an engine table (one row per command); each
-  group-committed batch is one synced write. Messages use `VerbAccord` on their own stage.
+- **Storage:** the journal's segments are in `accord_journal/` in the data
+  directory; each group-committed batch is one synced write. A journal an
+  older version kept in an engine table (one JSON row per command) is moved
+  into the segments at startup, then the table is dropped. Messages use `VerbAccord` on their own stage.
 
 ## Tests
 
@@ -793,6 +920,31 @@ once below the durability sync-point bound.
     write HLC floored at the execution timestamp and waiting for the
     execution epoch;
   - majority durability with a replica down, and its catching up.
+- `internal/accord/journal_test.go`: the codec against random commands
+  (and older JSON records), and the segmented journal: reopening, torn
+  tails, corrupt sealed segments, and crash images of the filesystem
+  (unsynced writes lost at random) taken while compactions run, each
+  reopening with every acknowledged record and no deleted one.
+  `TestAccordJournalMigration` (`internal/db`): an engine-table journal
+  moved into segments.
+- `internal/accord/partial_test.go`: each replica keeps the dependencies
+  of its keys only, and a recovery finding a decision committed at one
+  shard recomputes the other shard's dependencies.
+- `internal/accord/replicaexec_test.go`: blind writes executed by each
+  replica, a replica that cannot compute the writes fetching them, and the
+  write HLC refused after a recovery's promise. The simulations run a third
+  of their transactions as blind single-key appends (the no-fault one checks
+  that replicas executed some), and their checks (every replica holds the
+  same list, each acknowledged append once at its timestamp) catch replicas
+  writing at different HLCs. `TestClusterAccordReplicaExecution`
+  (`internal/db`): plain writes to a `full` table.
+- `internal/accord/stores_test.go`: a transaction over two stores holds
+  each store's dependencies there, merged back in its status; the number
+  of stores kept across restarts; a transaction copied to the store of a
+  key the node gains; a fetched invalidation waking another store's
+  commands. The simulations run 4 stores per node.
+- `TestRecoverTruncatedUndecided`: an undecided transaction below one
+  shard's redundancy bound is invalidated.
 - `internal/accord/review_test.go`: recovery across epochs, a `Truncated`
   outcome, and ephemeral reads retried at a newer epoch.
 - `TestTransactionSchemaPinned` (`internal/db`): a table changed under a
@@ -815,9 +967,10 @@ once below the durability sync-point bound.
 - **Range reads:** they are ephemeral, so they form a per-partition
   snapshot, not one across the range. Sync points are the only range
   transactions; as in Cassandra, `BEGIN TRANSACTION` rejects range reads.
-- **Unported upstream work:** per-shard command stores, a segmented binary
-  journal (records are JSON rows, group-committed), partial dependencies, `PrivilegedCoordinatorWithDeps`,
-  replica-side execution, and Paxos migration (unnecessary here: Paxos was
+- **Unported upstream work:** `PrivilegedCoordinatorWithDeps`,
+  replica-side execution of transactions that read (`ReplicaExecution.ALL`:
+  it needs a data store that detects reads racing their own writes), and
+  Paxos migration (unnecessary here: Paxos was
   removed).
 - **Transaction results:** the result of a transaction is not paged (a
   transaction executes once, as in Cassandra).

@@ -39,6 +39,15 @@ type Agent interface {
 	Execute(txn *Txn, executeAt Timestamp, reads map[string][]byte) (Writes, []byte, error)
 }
 
+// ReplicaExecutor is implemented by Agents that can execute blind writes
+// on replicas (ReplicaExecution): ok is false when this node cannot compute
+// the outcome every other node computes (for example, it lacks the schema
+// the transaction was made with). Such a replica fetches the outcome from
+// the others instead.
+type ReplicaExecutor interface {
+	ExecuteAtReplica(txn *Txn, executeAt Timestamp) (writes Writes, result []byte, ok bool, err error)
+}
+
 // Config configures a node.
 type Config struct {
 	ID        NodeID
@@ -68,6 +77,13 @@ type Config struct {
 	// NoPrivilegedCoordinator disables the privileged coordinator fast
 	// path (a coordinator replica counting its own vote).
 	NoPrivilegedCoordinator bool
+	// NoReplicaExecution disables replica-side execution of single-key
+	// blind writes (when the Agent is a ReplicaExecutor).
+	NoReplicaExecution bool
+	// CommandStores is the number of command stores a new node splits its
+	// keys over (each with its own lock); default the number of CPUs, at
+	// most 8. A node keeps the number its journal was made with.
+	CommandStores int
 	// DurabilityRanges, if set, returns the ranges this node runs
 	// durability rounds over, every DurabilityInterval (default 30s): a
 	// sync point applied at every replica, which then makes everything
@@ -114,7 +130,7 @@ var (
 type Node struct {
 	cfg   Config
 	clock *Clock
-	s     *store
+	s     *commandStores
 
 	topoMu sync.RWMutex
 	topos  map[int64]*Topology
@@ -178,15 +194,42 @@ func NewNode(cfg Config) (*Node, error) {
 	n := &Node{cfg: cfg, clock: NewClock(cfg.Now), topos: map[int64]*Topology{}, stop: make(chan struct{}),
 		persisting: make(chan struct{}, maxPersisting)}
 	n.ctx, n.cancel = context.WithCancel(context.Background())
-	n.s = newStore(n)
-	if err := n.s.replay(); err != nil {
+	recs, err := cfg.Journal.Load()
+	if err != nil {
 		return nil, err
+	}
+	// The number of stores is kept across restarts: records name their
+	// store, and keys are placed by it. A journal from before the stores
+	// were split holds one.
+	count, known := cfg.CommandStores, false
+	if count <= 0 {
+		count = defaultStores()
+	}
+	for _, c := range recs {
+		if c.ID == storesRecordID && c.Stores > 0 {
+			count, known = c.Stores, true
+		}
+	}
+	if !known && len(recs) > 0 {
+		count = 1
+	}
+	n.s = newCommandStores(n, count)
+	if err := n.s.replay(recs); err != nil {
+		return nil, err
+	}
+	if !known {
+		if err := cfg.Journal.Append(&Command{ID: storesRecordID, Stores: count}); err != nil {
+			return nil, err
+		}
 	}
 	bj, ok := cfg.Journal.(BatchJournal)
 	if !ok {
 		bj = batchAdapter{cfg.Journal}
 	}
-	n.s.gc = newGroupCommit(bj, func() { n.metrics.journalErrors.Add(1) })
+	gc := newGroupCommit(bj, func() { n.metrics.journalErrors.Add(1) })
+	for _, s := range n.s.all {
+		s.gc = gc
+	}
 	return n, nil
 }
 
@@ -213,9 +256,7 @@ func (n *Node) SetTopology(t *Topology) {
 		}
 	}
 	n.topoMu.Unlock()
-	n.s.mu.Lock()
-	n.s.rescanLocked()
-	n.s.mu.Unlock()
+	n.s.rescan()
 }
 
 // epoch returns the newest topology epoch known.
@@ -354,9 +395,7 @@ func (n *Node) Stop() {
 	n.cancel()
 	close(n.stop)
 	n.wg.Wait()
-	if n.s.gc != nil {
-		n.s.gc.close()
-	}
+	n.s.close()
 }
 
 // ---- messages ----
@@ -416,6 +455,10 @@ type preAcceptReply struct {
 	ExecuteAt Timestamp
 	Deps      Deps
 	FastVote  bool
+	// Ready: a fast vote for a blind write with every one of Deps applied
+	// here (READY_TO_EXECUTE): their write HLCs are final, and below the
+	// TxnID's.
+	Ready bool `json:",omitempty"`
 }
 
 type acceptReq struct {
@@ -429,6 +472,14 @@ type acceptReq struct {
 	// NoDeps: the medium path, whose dependencies are those proposed; the
 	// replicas need not compute any.
 	NoDeps bool `json:",omitempty"`
+	// Scope: the keys Deps cover (nil: all).
+	Scope []Key `json:",omitempty"`
+	// Recompute: the execution timestamp is already decided, and the
+	// coordinator lacks the decided dependencies of some keys (a recovery
+	// that found them committed at some shards only): a replica that has
+	// the decision answers the dependencies it computes before it, and one
+	// that does not accepts it (LatestDeps.withCommitted's proposeOnly).
+	Recompute bool `json:",omitempty"`
 }
 
 type acceptReply struct {
@@ -445,10 +496,18 @@ type commitReq struct {
 	Txn       *Txn
 	Keys      []Key
 	Stable    bool
+	// Scope: the keys Deps cover (nil: all).
+	Scope []Key `json:",omitempty"`
 	// Read asks for the replica's reads once it can execute
 	// (StableThenRead).
 	Read       bool
 	Invalidate bool
+	// UniqueHLC, if set, is the HLC the writes carry, accepted at Ballot
+	// with the commit (a replica-executed transaction's).
+	UniqueHLC int64 `json:",omitempty"`
+	// Execute: the replica computes the writes itself once it can execute,
+	// applies them, and answers once applied (replica-side execution).
+	Execute bool `json:",omitempty"`
 }
 
 type commitReply struct {
@@ -473,6 +532,8 @@ type applyReq struct {
 	Txn       *Txn
 	Writes    Writes
 	Result    []byte
+	// Scope: the keys Deps cover (nil: all).
+	Scope []Key `json:",omitempty"`
 	// Minimal: only the id (Apply.Kind.Minimal): a replica that has the
 	// outcome answers once it applied it; one that does not answers
 	// insufficient, and is sent the full Apply.
@@ -517,11 +578,16 @@ type recoverReply struct {
 	// HLCBallot is the ballot UniqueHLC was accepted with.
 	HLCBallot Ballot `json:",omitempty"`
 	Deps      Deps
+	// Scope: the keys Deps cover (nil: all).
+	Scope     []Key `json:",omitempty"`
 	LocalDeps Deps
 	FastVote  bool
 	// Rejects: a transaction that executes later did not witness this one,
 	// so it cannot have taken the fast path (supersedingRejects).
 	Rejects bool
+	// Redundant: below this replica's redundancy bound on some of its keys
+	// (a command store answered Truncated).
+	Redundant bool `json:",omitempty"`
 	// Wait: transactions that may execute later and have not decided their
 	// dependencies yet; recovery must wait for them (simpleWait).
 	Wait   []TxnID
@@ -560,10 +626,12 @@ type checkStatusReply struct {
 	ExecuteAt Timestamp
 	UniqueHLC int64 `json:",omitempty"`
 	Deps      Deps
-	Txn       *Txn
-	Keys      []Key
-	Writes    Writes
-	Result    []byte
+	// Scope: the keys Deps cover (nil: all).
+	Scope  []Key `json:",omitempty"`
+	Txn    *Txn
+	Keys   []Key
+	Writes Writes
+	Result []byte
 	// Redundant are the replica's redundancy bounds over the keys, with
 	// Status Truncated: the transaction is below one.
 	Redundant []bound `json:",omitempty"`
@@ -779,23 +847,23 @@ func jitter(d time.Duration) time.Duration {
 // Pending returns the commands not yet applied or invalidated here (for
 // diagnostics).
 func (n *Node) Pending() []string {
-	n.s.mu.Lock()
-	defer n.s.mu.Unlock()
+	n.s.lockAll()
+	defer n.s.unlockAll()
 	var out []string
-	for _, c := range n.s.cmds {
+	n.s.each(func(s *store, c *command) {
 		switch c.Status {
 		case Applied, Invalidated, Truncated:
-			continue
+			return
 		}
 		var blocked string
 		if c.blockedOn != nil {
 			blocked = c.blockedOn.String()
-			if d := n.s.cmds[*c.blockedOn]; d != nil {
+			if d := s.cmds[*c.blockedOn]; d != nil {
 				blocked += "/" + d.Status.String()
 			}
 		}
-		out = append(out, c.ID.String()+" "+c.Status.String()+" blocked="+blocked)
-	}
+		out = append(out, fmt.Sprintf("%s %s store=%d blocked=%s", c.ID, c.Status, s.idx, blocked))
+	})
 	return out
 }
 
@@ -805,6 +873,9 @@ type metrics struct {
 	ephemeralReads, rangeReads, syncPoints, durableRounds     atomic.Int64
 	majorityRounds, persistShed                               atomic.Int64
 	preempted, stale, timeouts, epochSyncs, journalErrors     atomic.Int64
+	// replicaExecuted counts the transactions this node coordinated whose
+	// replicas executed them; executedHere those this replica executed.
+	replicaExecuted, executedHere atomic.Int64
 	// lateOwned counts transactions applied here without a key this node
 	// owned at the epoch they executed at (an invariant: always 0).
 	lateOwned atomic.Int64
@@ -816,7 +887,11 @@ type Stats struct {
 	EphemeralReads, RangeReads, SyncPoints, DurabilityRounds  int64
 	MajorityRounds, PersistShed                               int64
 	Preempted, Stale, Timeouts, EpochSyncs, JournalErrors     int64
-	Commands, Keys, Barriers, Redundant                       int
+	// ReplicaExecuted counts the transactions this node coordinated that
+	// its replicas executed (blind writes); ExecutedHere those this node
+	// executed as a replica.
+	ReplicaExecuted, ExecutedHere       int64
+	Commands, Keys, Barriers, Redundant int
 	// Bootstrapped is the number of ranges with a bootstrap point.
 	Bootstrapped int
 	// LateOwned counts transactions applied without a key this node owned
@@ -833,11 +908,22 @@ func (n *Node) Stats() Stats {
 		Recoveries: m.recoveries.Load(), Invalidations: m.invalidations.Load(), EphemeralReads: m.ephemeralReads.Load(),
 		RangeReads: m.rangeReads.Load(), SyncPoints: m.syncPoints.Load(), DurabilityRounds: m.durableRounds.Load(), MajorityRounds: m.majorityRounds.Load(), PersistShed: m.persistShed.Load(),
 		Preempted: m.preempted.Load(), Stale: m.stale.Load(), Timeouts: m.timeouts.Load(), EpochSyncs: m.epochSyncs.Load(), JournalErrors: m.journalErrors.Load(), LateOwned: m.lateOwned.Load(),
+		ReplicaExecuted: m.replicaExecuted.Load(), ExecutedHere: m.executedHere.Load(),
 		Epoch: n.epoch(), SyncedEpoch: n.synced.Load()}
-	n.s.mu.Lock()
-	st.Commands, st.Keys, st.Barriers, st.Redundant = len(n.s.cmds), len(n.s.keys), len(n.s.barriers), len(n.s.redundant)
-	st.Bootstrapped = len(n.s.bootstrapped)
-	n.s.mu.Unlock()
+	// Commands are counted once; bounds are kept by every store (the
+	// largest count).
+	n.s.lockAll()
+	ids := map[TxnID]bool{}
+	for _, s := range n.s.all {
+		for id := range s.cmds {
+			ids[id] = true
+		}
+		st.Keys += len(s.keys)
+		st.Barriers, st.Redundant = max(st.Barriers, len(s.barriers)), max(st.Redundant, len(s.redundant))
+		st.Bootstrapped = max(st.Bootstrapped, len(s.bootstrapped))
+	}
+	n.s.unlockAll()
+	st.Commands = len(ids)
 	return st
 }
 
@@ -855,16 +941,31 @@ type CommandInfo struct {
 // Commands lists the commands a node holds that are not applied,
 // invalidated or truncated (DebugBlockedTxns).
 func (n *Node) Commands() []CommandInfo {
-	n.s.mu.Lock()
-	defer n.s.mu.Unlock()
-	var out []CommandInfo
-	for _, c := range n.s.cmds {
+	n.s.lockAll()
+	defer n.s.unlockAll()
+	// One entry per transaction: its least advanced store's state, with
+	// the dependencies of every store.
+	byID := map[TxnID]*CommandInfo{}
+	n.s.each(func(_ *store, c *command) {
 		switch c.Status {
 		case Applied, Invalidated, Truncated:
-			continue
+			return
 		}
-		ci := CommandInfo{ID: c.ID, Status: c.Status, ExecuteAt: c.ExecuteAt, Keys: len(c.Keys), Deps: len(c.Deps.all()), BlockedOn: c.blockedOn, Kind: c.ID.Kind}
-		out = append(out, ci)
+		ci := byID[c.ID]
+		if ci == nil {
+			ci = &CommandInfo{ID: c.ID, Status: c.Status, ExecuteAt: c.ExecuteAt, Keys: len(c.Keys), BlockedOn: c.blockedOn, Kind: c.ID.Kind}
+			byID[c.ID] = ci
+		} else if c.Status < ci.Status {
+			ci.Status, ci.ExecuteAt = c.Status, c.ExecuteAt
+		}
+		if ci.BlockedOn == nil {
+			ci.BlockedOn = c.blockedOn
+		}
+		ci.Deps += len(c.Deps.all())
+	})
+	var out []CommandInfo
+	for _, ci := range byID {
+		out = append(out, *ci)
 	}
 	slices.SortFunc(out, func(a, b CommandInfo) int { return a.ID.Compare(b.ID) })
 	return out

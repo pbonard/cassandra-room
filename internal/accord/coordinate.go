@@ -2,7 +2,6 @@ package accord
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -179,6 +178,9 @@ func (n *Node) coordinate(ctx context.Context, id TxnID, txn *Txn) ([]byte, erro
 			return nil, errPreempted
 		}
 		n.metrics.fastPath.Add(1)
+		if n.replicaExecutable(txn, oks) {
+			return n.executeAtReplicas(ctx, id, txn, deps)
+		}
 		return n.execute(ctx, Ballot{}, id, txn, id.Timestamp, deps)
 	}
 	if medium.done() && !id.Privileged {
@@ -198,6 +200,86 @@ func (n *Node) coordinate(ctx context.Context, id TxnID, txn *Txn) ([]byte, erro
 	}
 	n.metrics.slowPath.Add(1)
 	return n.propose(ctx, Ballot{}, id, txn, executeAt, deps, false)
+}
+
+// replicaExecutable reports whether a transaction decided on the fast path
+// executes on its replicas (ReplicaExecution.BLIND_WRITE): a single-key
+// blind write, every fast vote of which was Ready. Every dependency then
+// applied at some voter, below the TxnID's HLC, so no write before it has a
+// higher HLC, and the TxnID's is its write HLC wherever it executes: no
+// replica reads, and no round decides the HLC.
+func (n *Node) replicaExecutable(txn *Txn, oks map[NodeID]*preAcceptReply) bool {
+	if n.cfg.NoReplicaExecution || !txn.Blind || txn.Kind != Write || len(txn.Keys) != 1 {
+		return false
+	}
+	if _, isRE := n.cfg.Agent.(ReplicaExecutor); !isRE {
+		return false
+	}
+	for _, r := range oks {
+		if r.FastVote && !r.Ready {
+			return false
+		}
+	}
+	return true
+}
+
+// executeAtReplicas executes a transaction on its replicas (Commands'
+// replicaExecute, with ExecuteFlags READY_TO_EXECUTE and HAS_UNIQUE_HLC):
+// the decision and its write HLC, the TxnID's, are committed to a quorum of
+// every shard (a recovery adopts that HLC, as one DecideUniqueHlc decided),
+// then every replica is sent Stable with Execute: it computes the writes
+// itself once its dependencies applied, applies them, and answers. The
+// coordinator answers the client once a quorum of every shard applied them.
+// That saves the read, DecideUniqueHlc and Apply rounds.
+func (n *Node) executeAtReplicas(ctx context.Context, id TxnID, txn *Txn, deps Deps) ([]byte, error) {
+	executeAt := id.Timestamp
+	_, result, done, err := n.cfg.Agent.(ReplicaExecutor).ExecuteAtReplica(txn, executeAt)
+	if err != nil || !done {
+		// This node cannot compute it as the replicas would: the usual way.
+		return n.execute(ctx, Ballot{}, id, txn, executeAt, deps)
+	}
+	ts := n.phaseTopologies(txn.Keys, id.Epoch, executeAt.Epoch)
+	partial := n.partialFor(txn.Keys, id, executeAt, deps)
+	commit := func(to NodeID, execute bool) *commitReq {
+		d, scope := partial(to)
+		return &commitReq{ID: id, ExecuteAt: executeAt, Deps: d, Scope: scope, Txn: txn, Keys: txn.Keys,
+			Stable: execute, UniqueHLC: executeAt.HLC, Execute: execute}
+	}
+	nodes := ts.nodes()
+	ch := broadcast[commitReply](ctx, n, nodes, mCommit, func(to NodeID) any { return commit(to, false) })
+	tr := newTracker(ts, (*Shard).slowQuorum)
+	for i := 0; i < len(nodes) && !tr.done(); i++ {
+		var r response[commitReply]
+		select {
+		case r = <-ch:
+		case <-ctx.Done():
+			return nil, ErrTimeout
+		}
+		switch {
+		case r.err != nil:
+			tr.failure(r.from)
+		case r.reply.Outcome == rejectedBallot:
+			// A recovery promised a higher ballot there before the HLC was
+			// accepted: the recovery decides the HLC.
+			return nil, errPreempted
+		case r.reply.Outcome != ok:
+			tr.failure(r.from)
+		default:
+			tr.success(r.from)
+		}
+		if tr.impossible() {
+			return nil, ErrTimeout
+		}
+	}
+	if !tr.done() {
+		return nil, ErrTimeout
+	}
+	ats, err := n.applyTopologies(ctx, txn.Keys, id, executeAt)
+	if err != nil {
+		return nil, err
+	}
+	n.metrics.replicaExecuted.Add(1)
+	return result, n.persistWith(ctx, ats, id, mCommit, func(to NodeID) any { return commit(to, true) })
 }
 
 // fastQuorumOf returns the fast quorum size of each shard for a
@@ -220,8 +302,11 @@ func (n *Node) propose(ctx context.Context, ballot Ballot, id TxnID, txn *Txn, e
 		return nil, err
 	}
 	ts := n.phaseTopologies(txn.Keys, id.Epoch, executeAt.Epoch)
-	req := &acceptReq{ID: id, Ballot: ballot, ExecuteAt: executeAt, Deps: deps, Txn: txn, Keys: txn.Keys, NoDeps: medium}
-	ch := broadcast[acceptReply](ctx, n, ts.nodes(), mAccept, func(NodeID) any { return req })
+	partial := n.partialFor(txn.Keys, id, executeAt, deps)
+	ch := broadcast[acceptReply](ctx, n, ts.nodes(), mAccept, func(to NodeID) any {
+		d, scope := partial(to)
+		return &acceptReq{ID: id, Ballot: ballot, ExecuteAt: executeAt, Deps: d, Scope: scope, Txn: txn, Keys: txn.Keys, NoDeps: medium}
+	})
 	tr := newTracker(ts, (*Shard).slowQuorum)
 	merged := deps.with(nil)
 	for pending := len(ts.nodes()); pending > 0 && !tr.done(); pending-- {
@@ -309,7 +394,30 @@ func (n *Node) ensureDurable(ctx context.Context, req *applyReq) {
 			all = false
 		}
 	}
-	ch = broadcast[applyReply](ctx, n, behind, mApply, func(NodeID) any { return req })
+	if len(behind) > 0 && req.Scope != nil {
+		// This replica holds the dependencies of its own keys only: those
+		// behind need theirs (PartialDeps).
+		parts := []depsPart{{req.ExecuteAt, req.Deps, req.Scope}}
+		for _, to := range ask {
+			var rep checkStatusReply
+			if err := n.send(ctx, to, mCheckStatus, &checkStatusReq{ID: req.ID, Keys: req.Txn.Keys}, &rep); err == nil && rep.Status.decided() && rep.Status != Truncated {
+				parts = append(parts, depsPart{rep.ExecuteAt, rep.Deps, rep.Scope})
+			}
+		}
+		deps, err := n.decidedDeps(ctx, Ballot{}, req.ID, req.Txn, req.ExecuteAt, parts)
+		if err != nil {
+			return
+		}
+		full := *req
+		full.Deps, full.Scope = deps, nil
+		req = &full
+	}
+	partial := n.partialFor(req.Txn.Keys, req.ID, req.ExecuteAt, req.Deps)
+	ch = broadcast[applyReply](ctx, n, behind, mApply, func(to NodeID) any {
+		r := *req
+		r.Deps, r.Scope = partial(to)
+		return &r
+	})
 	for range behind {
 		if r := <-ch; r.err != nil || r.reply.Outcome != ok {
 			all = false
@@ -357,8 +465,11 @@ func (n *Node) executeWith(ctx context.Context, ballot Ballot, id TxnID, txn *Tx
 		return nil, err
 	}
 	ts := n.phaseTopologies(txn.Keys, id.Epoch, executeAt.Epoch)
-	commit := func(stable bool) *commitReq {
-		return &commitReq{ID: id, Ballot: ballot, ExecuteAt: executeAt, Deps: deps, Txn: txn, Keys: txn.Keys, Stable: stable}
+	partial := n.partialFor(txn.Keys, id, executeAt, deps)
+	// Each replica is sent the dependencies of its keys only.
+	commit := func(to NodeID, stable bool) *commitReq {
+		d, scope := partial(to)
+		return &commitReq{ID: id, Ballot: ballot, ExecuteAt: executeAt, Deps: d, Scope: scope, Txn: txn, Keys: txn.Keys, Stable: stable}
 	}
 	// Committed at a quorum of every shard, so any recovery finds the
 	// decision (and its dependencies) before a replica executes it. The
@@ -366,9 +477,8 @@ func (n *Node) executeWith(ctx context.Context, ballot Ballot, id TxnID, txn *Tx
 	// executes, writing, once the HLC below is decided at a quorum, which
 	// is after this), and the decision is already final.
 	committed := make(chan error, 1)
-	go func() { committed <- n.quorum(ctx, ts, mCommit, commit(false)) }()
+	go func() { committed <- n.quorum(ctx, ts, mCommit, func(to NodeID) any { return commit(to, false) }) }()
 	// Stable everywhere; read from one replica per shard.
-	stable := commit(true)
 	reads := map[string][]byte{}
 	readers := map[NodeID]bool{}
 	uniqueHLC := executeAt.HLC
@@ -401,10 +511,10 @@ func (n *Node) executeWith(ctx context.Context, ballot Ballot, id TxnID, txn *Tx
 				return nil, ErrTimeout
 			}
 			for _, to := range order {
-				req := *stable
+				req := commit(to, true)
 				req.Read = true
 				var rep commitReply
-				if err := n.send(ctx, to, mCommit, &req, &rep); err != nil || rep.Outcome != ok {
+				if err := n.send(ctx, to, mCommit, req, &rep); err != nil || rep.Outcome != ok {
 					if ctx.Err() != nil {
 						return nil, ErrTimeout
 					}
@@ -430,7 +540,7 @@ func (n *Node) executeWith(ctx context.Context, ballot Ballot, id TxnID, txn *Tx
 	}
 	for _, to := range ts.nodes() {
 		if !readers[to] {
-			n.background(func(ctx context.Context) { _ = n.send(ctx, to, mCommit, stable, nil) })
+			n.background(func(ctx context.Context) { _ = n.send(ctx, to, mCommit, commit(to, true), nil) })
 		}
 	}
 	var writes Writes
@@ -518,10 +628,24 @@ func (n *Node) applyTopologies(ctx context.Context, keys []Key, id TxnID, execut
 // of every shard has applied it; the rest continues in the background, and
 // once every replica has applied it they are told it is durable.
 func (n *Node) persist(ctx context.Context, ts *Topologies, id TxnID, txn *Txn, executeAt Timestamp, uniqueHLC int64, deps Deps, writes Writes, result []byte) error {
-	req := &applyReq{ID: id, ExecuteAt: executeAt, UniqueHLC: uniqueHLC, Deps: deps, Txn: txn, Writes: writes, Result: result}
+	partial := n.partialFor(txn.Keys, id, executeAt, deps)
+	reqFor := func(to NodeID) any {
+		d, scope := partial(to)
+		return &applyReq{ID: id, ExecuteAt: executeAt, UniqueHLC: uniqueHLC, Deps: d, Scope: scope, Txn: txn, Writes: writes, Result: result}
+	}
+	return n.persistWith(ctx, ts, id, mApply, reqFor)
+}
+
+// persistWith sends every replica a request that it answers once it
+// applied the transaction (an Apply, or a replica-executed Stable),
+// returning once a quorum of every shard has; the rest continues in the
+// background, and once every replica has applied it they are told it is
+// durable.
+func (n *Node) persistWith(ctx context.Context, ts *Topologies, id TxnID, t msgType, reqFor func(NodeID) any) error {
 	nodes := ts.applyNodes()
-	// Not ctx: the replies are awaited after this returns (below).
-	ch := broadcast[applyReply](n.ctx, n, nodes, mApply, func(NodeID) any { return req })
+	// Not ctx: the replies are awaited after this returns (below). Replies
+	// of either kind decode as applyReply (only Outcome is read).
+	ch := broadcast[applyReply](n.ctx, n, nodes, t, reqFor)
 	tr := newTracker(ts, (*Shard).slowQuorum)
 	got := 0
 	for ; got < len(nodes) && !tr.done(); got++ {
@@ -576,7 +700,7 @@ func (n *Node) persist(ctx context.Context, ts *Topologies, id TxnID, txn *Txn, 
 			for _, to := range nodes {
 				if !applied[to] {
 					var rep applyReply
-					if err := n.send(ctx, to, mApply, req, &rep); err == nil && rep.Outcome == ok {
+					if err := n.send(ctx, to, t, reqFor(to), &rep); err == nil && rep.Outcome == ok {
 						applied[to] = true
 					}
 				}
@@ -594,11 +718,22 @@ func (n *Node) persist(ctx context.Context, ts *Topologies, id TxnID, txn *Txn, 
 	return nil
 }
 
+// partialFor returns, for a node, the dependencies of the keys it
+// replicates or is a pending replica of in some epoch the transaction
+// spans, up to the newest this node knows (PartialDeps), and those keys.
+func (n *Node) partialFor(keys []Key, id TxnID, executeAt Timestamp, deps Deps) func(NodeID) (Deps, []Key) {
+	ts := n.phaseTopologies(keys, id.Epoch, max(executeAt.Epoch, n.epoch()))
+	return func(to NodeID) (Deps, []Key) {
+		scope := ts.scopeOf(to, keys)
+		return deps.slice(scope), scope
+	}
+}
+
 // quorum sends a request to every replica and waits for a quorum of every
 // shard to accept it.
-func (n *Node) quorum(ctx context.Context, ts *Topologies, t msgType, req any) error {
+func (n *Node) quorum(ctx context.Context, ts *Topologies, t msgType, req func(NodeID) any) error {
 	nodes := ts.nodes()
-	ch := broadcast[commitReply](ctx, n, nodes, t, func(NodeID) any { return req })
+	ch := broadcast[commitReply](ctx, n, nodes, t, req)
 	tr := newTracker(ts, (*Shard).slowQuorum)
 	for i := 0; i < len(nodes) && !tr.done(); i++ {
 		var r response[commitReply]
@@ -628,32 +763,25 @@ func (n *Node) awaitOutcome(ctx context.Context, id TxnID, keys []Key) ([]byte, 
 	for {
 		ts := n.topologies(keys, id.Epoch, n.epoch())
 		truncated, answered := 0, 0
+		var found *checkStatusReply
+		var parts []depsPart
 		for _, to := range ts.nodes() {
 			var rep checkStatusReply
 			if err := n.send(ctx, to, mCheckStatus, &checkStatusReq{ID: id, Keys: keys}, &rep); err != nil {
 				continue
 			}
 			answered++
+			if rep.Status.decided() && rep.Status != Truncated {
+				parts = append(parts, depsPart{rep.ExecuteAt, rep.Deps, rep.Scope})
+			}
 			switch rep.Status {
 			case Applied, PreApplied:
 				if rep.Txn == nil {
 					continue
 				}
-				// The outcome is decided, but this replica may be the only
-				// one to have it: apply it at a slow quorum of each shard
-				// first, as persist does for the coordinator's own
-				// transactions, so that a QUORUM read outside Accord
-				// right after the answer sees it (on tables whose
-				// conditional statements or writes run on Accord and
-				// reads do not).
-				ats, err := n.applyTopologies(ctx, keys, id, rep.ExecuteAt)
-				if err == nil {
-					err = n.persist(ctx, ats, id, rep.Txn, rep.ExecuteAt, rep.UniqueHLC, rep.Deps, rep.Writes, rep.Result)
+				if found == nil {
+					found = &rep
 				}
-				if err != nil {
-					return nil, err
-				}
-				return rep.Result, nil
 			case Invalidated:
 				return nil, ErrInvalidated
 			case Truncated:
@@ -661,6 +789,33 @@ func (n *Node) awaitOutcome(ctx context.Context, id TxnID, keys []Key) ([]byte, 
 				// bound. Another replica may still hold the result.
 				truncated++
 			}
+			if found != nil {
+				// Asking on only until the replies hold the dependencies of
+				// every key.
+				if _, missing := knownDeps(found.Txn.Keys, parts, found.ExecuteAt); len(missing) == 0 {
+					break
+				}
+			}
+		}
+		if found != nil {
+			// The outcome is decided, but this replica may be the only one
+			// to have it: apply it at a slow quorum of each shard first, as
+			// persist does for the coordinator's own transactions, so that a
+			// QUORUM read outside Accord right after the answer sees it (on
+			// tables whose conditional statements or writes run on Accord
+			// and reads do not).
+			deps, err := n.decidedDeps(ctx, Ballot{}, id, found.Txn, found.ExecuteAt, parts)
+			if err != nil {
+				return nil, err
+			}
+			ats, err := n.applyTopologies(ctx, keys, id, found.ExecuteAt)
+			if err == nil {
+				err = n.persist(ctx, ats, id, found.Txn, found.ExecuteAt, found.UniqueHLC, deps, found.Writes, found.Result)
+			}
+			if err != nil {
+				return nil, err
+			}
+			return found.Result, nil
 		}
 		if answered > 0 && truncated == answered {
 			return nil, ErrTimeout // gone from every replica that answers
@@ -726,23 +881,44 @@ func (n *Node) recover(ctx context.Context, id TxnID, txn *Txn, keys []Key) erro
 	}
 	// The most advanced state found (by phase, then ballot).
 	var best *recoverReply
+	truncated := false
 	for _, r := range oks {
 		if r.Status == Truncated {
-			return nil // applied at every replica
+			// Below that replica's redundancy bound: applied at every
+			// replica, or never to commit.
+			truncated = true
+			continue
 		}
+		// Below the bound in some of its command stores only.
+		truncated = truncated || r.Redundant
 		if best == nil || phase(r) > phase(best) || phase(r) == phase(best) && best.Accepted.Less(r.Accepted) {
 			best = r
 		}
+	}
+	if best == nil {
+		return nil // below the bound everywhere it was asked
+	}
+	if truncated && !best.Status.decided() && best.Status != Invalidated {
+		// Undecided, and below a replica's redundancy bound: a universal
+		// sync point applied there without it, so it was never witnessed
+		// there before the sync point's barrier, which refuses it. It can
+		// never commit (forgetOneLocked's reasoning): invalidated, not left
+		// pre-accepted elsewhere, where later transactions wait on it.
+		return n.invalidate(ctx, ballot, ts, id, keys)
 	}
 	switch {
 	case best.Status == Invalidated:
 		return n.commitInvalidate(ts, id, keys)
 	case best.Status == Applied || best.Status == PreApplied:
+		deps, err := n.decidedDeps(ctx, ballot, id, txn, best.ExecuteAt, recoverParts(oks))
+		if err != nil {
+			return err
+		}
 		ats, err := n.applyTopologies(ctx, keys, id, best.ExecuteAt)
 		if err != nil {
 			return err
 		}
-		return n.persist(ctx, ats, id, txn, best.ExecuteAt, best.UniqueHLC, best.Deps, best.Writes, best.Result)
+		return n.persist(ctx, ats, id, txn, best.ExecuteAt, best.UniqueHLC, deps, best.Writes, best.Result)
 	case best.Status == Stable || best.Status == Committed:
 		// The write HLC accepted at the highest ballot, if any: one an
 		// earlier executor may have had decided (Paxos: a quorum that
@@ -754,13 +930,23 @@ func (n *Node) recover(ctx context.Context, id TxnID, txn *Txn, keys []Key) erro
 				prior, at = r.UniqueHLC, r.HLCBallot
 			}
 		}
-		_, err := n.executeWith(ctx, ballot, id, txn, best.ExecuteAt, best.Deps, prior)
+		// The decided dependencies; those of keys where no replica of
+		// the quorum has them are computed again (LatestDeps.withCommitted).
+		deps, err := n.decidedDeps(ctx, ballot, id, txn, best.ExecuteAt, recoverParts(oks))
+		if err != nil {
+			return err
+		}
+		_, err = n.executeWith(ctx, ballot, id, txn, best.ExecuteAt, deps, prior)
 		return err
 	case best.Status == Accepted:
-		// The latest proposal's dependencies, with what the replicas
-		// witnessed (LatestDeps).
-		deps := best.Deps.with(nil)
+		// The proposals' dependencies (each replica holds those of its
+		// keys), with what the replicas witnessed (LatestDeps); the Accept
+		// round adds what replicas know before the timestamp.
+		deps := Deps{}
 		for _, r := range oks {
+			if r.Status == Accepted {
+				deps = deps.with(r.Deps)
+			}
 			deps = deps.with(r.LocalDeps)
 		}
 		_, err := n.propose(ctx, ballot, id, txn, best.ExecuteAt, deps, false)
@@ -823,6 +1009,101 @@ func (n *Node) recover(ctx context.Context, id TxnID, txn *Txn, keys []Key) erro
 	}
 	_, err := n.propose(ctx, ballot, id, txn, id.Timestamp, deps, false)
 	return err
+}
+
+// depsPart is the decided dependencies one replica holds, and the keys
+// they cover (PartialDeps).
+type depsPart struct {
+	executeAt Timestamp
+	deps      Deps
+	scope     []Key
+}
+
+// recoverParts are the decided dependencies recovery replies hold.
+func recoverParts(oks map[NodeID]*recoverReply) []depsPart {
+	var out []depsPart
+	for _, r := range oks {
+		if r.Status.decided() && r.Status != Truncated {
+			out = append(out, depsPart{r.ExecuteAt, r.Deps, r.Scope})
+		}
+	}
+	return out
+}
+
+// knownDeps merges the decided dependencies replicas hold
+// (LatestDeps.mergeCommit) and returns those of keys with the keys no
+// replica's covers.
+func knownDeps(keys []Key, parts []depsPart, executeAt Timestamp) (Deps, []Key) {
+	merged := Deps{}
+	var missing []Key
+	for _, p := range parts {
+		if p.executeAt == executeAt {
+			merged = merged.with(p.deps)
+		}
+	}
+	for _, k := range keys {
+		if !slices.ContainsFunc(parts, func(p depsPart) bool { return p.executeAt == executeAt && covers(p.scope, k) }) {
+			missing = append(missing, k)
+		}
+	}
+	return merged, missing
+}
+
+// decidedDeps returns a decided transaction's dependencies on every key:
+// those replicas hold, and, for keys none of them covers, those a quorum of
+// their shards computes before the execution timestamp in an Accept round
+// of it at ballot (a fresh one if zero), which replicas without the
+// decision accept (LatestDeps.withCommitted's proposeOnly). A replica is
+// sent the dependencies of its own keys only, so one reply rarely holds
+// them all.
+func (n *Node) decidedDeps(ctx context.Context, ballot Ballot, id TxnID, txn *Txn, executeAt Timestamp, parts []depsPart) (Deps, error) {
+	if txn == nil {
+		return nil, errors.New("accord: executing a transaction without its definition")
+	}
+	deps, missing := knownDeps(txn.Keys, parts, executeAt)
+	if len(missing) == 0 {
+		return deps, nil
+	}
+	if ballot.IsZero() {
+		ballot = Ballot{Epoch: n.epoch(), HLC: n.clock.Next(0), Node: n.cfg.ID}
+	}
+	if err := n.awaitEpoch(ctx, executeAt.Epoch); err != nil {
+		return nil, err
+	}
+	ts := n.phaseTopologies(missing, id.Epoch, executeAt.Epoch)
+	partial := n.partialFor(txn.Keys, id, executeAt, deps)
+	nodes := ts.nodes()
+	ch := broadcast[acceptReply](ctx, n, nodes, mAccept, func(to NodeID) any {
+		d, scope := partial(to)
+		return &acceptReq{ID: id, Ballot: ballot, ExecuteAt: executeAt, Deps: d, Scope: scope, Txn: txn, Keys: txn.Keys, Recompute: true}
+	})
+	tr := newTracker(ts, (*Shard).slowQuorum)
+	for i := 0; i < len(nodes) && !tr.done(); i++ {
+		var r response[acceptReply]
+		select {
+		case r = <-ch:
+		case <-ctx.Done():
+			return nil, ErrTimeout
+		}
+		switch {
+		case r.err != nil:
+			tr.failure(r.from)
+		case r.reply.Outcome == rejectedBallot:
+			return nil, errPreempted
+		case r.reply.Outcome != ok:
+			tr.failure(r.from)
+		default:
+			tr.success(r.from)
+			deps = deps.with(r.reply.Deps.slice(missing))
+		}
+		if tr.impossible() {
+			return nil, ErrTimeout
+		}
+	}
+	if !tr.done() {
+		return nil, ErrTimeout
+	}
+	return deps, nil
 }
 
 // phase orders recovery replies: decided states first, then accepted.
@@ -941,10 +1222,7 @@ func (n *Node) progressLog() {
 		case <-t.C:
 		}
 		now := n.cfg.Now()
-		n.s.mu.Lock()
-		todo, undurable := n.s.progressLocked(now)
-		n.s.truncateLocked()
-		n.s.mu.Unlock()
+		todo, undurable := n.s.progress(now)
 		for _, req := range undurable {
 			if _, busy := n.recovering.LoadOrStore(req.ID, true); busy {
 				continue
@@ -1009,6 +1287,22 @@ func (n *Node) progressLog() {
 func (n *Node) fetch(ctx context.Context, id TxnID, keys []Key) bool {
 	ts := n.topologies(keys, id.Epoch, n.epoch())
 	var truncated []bound
+	// The decision, and the dependencies of this replica's keys, which
+	// other replicas hold for their own keys only (PartialDeps): it is
+	// adopted once replies cover every key of this replica.
+	var applied, stable *checkStatusReply
+	var parts []depsPart
+	adoptable := func(r *checkStatusReply) (Deps, []Key, bool) {
+		if r.Txn.Kind == SyncPoint {
+			return r.Deps, nil, true // over ranges, sent whole
+		}
+		mine := n.owned(r.Txn.Keys, id.Epoch)
+		deps, missing := knownDeps(mine, parts, r.ExecuteAt)
+		if mine == nil {
+			mine = []Key{}
+		}
+		return deps.slice(mine), mine, len(missing) == 0
+	}
 	for _, to := range ts.nodes() {
 		if to == n.cfg.ID {
 			continue
@@ -1016,6 +1310,9 @@ func (n *Node) fetch(ctx context.Context, id TxnID, keys []Key) bool {
 		var rep checkStatusReply
 		if err := n.send(ctx, to, mCheckStatus, &checkStatusReq{ID: id, Keys: keys}, &rep); err != nil {
 			continue
+		}
+		if rep.Status.decided() && rep.Status != Truncated {
+			parts = append(parts, depsPart{rep.ExecuteAt, rep.Deps, rep.Scope})
 		}
 		switch {
 		case rep.Status == Truncated && len(rep.Redundant) > 0:
@@ -1026,18 +1323,37 @@ func (n *Node) fetch(ctx context.Context, id TxnID, keys []Key) bool {
 			_, err := n.s.commit(ctx, &commitReq{ID: id, Keys: rep.Keys, Invalidate: true})
 			return err == nil
 		case (rep.Status == Applied || rep.Status == PreApplied) && rep.Txn != nil:
+			if applied == nil {
+				applied = &rep
+			}
+		case rep.Status == Stable && rep.Txn != nil:
+			if stable == nil {
+				stable = &rep
+			}
+		}
+		if applied != nil {
+			if _, _, ok := adoptable(applied); ok {
+				break
+			}
+		}
+	}
+	if applied != nil {
+		if deps, scope, ok := adoptable(applied); ok {
+			rep := applied
 			n.background(func(ctx context.Context) {
 				actx, cancel := context.WithTimeout(ctx, n.recoveryTimeout())
 				defer cancel()
-				_, _ = n.s.apply(actx, &applyReq{ID: id, ExecuteAt: rep.ExecuteAt, UniqueHLC: rep.UniqueHLC, Deps: rep.Deps, Txn: rep.Txn, Writes: rep.Writes, Result: rep.Result})
+				_, _ = n.s.apply(actx, &applyReq{ID: id, ExecuteAt: rep.ExecuteAt, UniqueHLC: rep.UniqueHLC, Deps: deps, Scope: scope, Txn: rep.Txn, Writes: rep.Writes, Result: rep.Result})
 			})
 			return true
-		case rep.Status == Stable && rep.Txn != nil:
+		}
+	}
+	if stable != nil {
+		if deps, scope, ok := adoptable(stable); ok {
 			// Decided and stable elsewhere: stable here too; the writes
 			// still need a coordinator (the recovery that follows, unless
 			// one is under way).
-			_, err := n.s.commit(ctx, &commitReq{ID: id, Ballot: rep.Accepted, ExecuteAt: rep.ExecuteAt, Deps: rep.Deps, Txn: rep.Txn, Keys: rep.Keys, Stable: true})
-			_ = err
+			_, _ = n.s.commit(ctx, &commitReq{ID: id, Ballot: stable.Accepted, ExecuteAt: stable.ExecuteAt, Deps: deps, Scope: scope, Txn: stable.Txn, Keys: stable.Keys, Stable: true})
 		}
 	}
 	// Nobody has it any more, and it is below a universal sync point,
@@ -1318,12 +1634,7 @@ func (s *store) saveSynced() error {
 		s.mu.Unlock()
 		return err
 	}
-	b, err := json.Marshal(rec)
-	if err != nil {
-		s.mu.Unlock()
-		return err
-	}
-	s.lastSeq = s.gc.enqueue(Record{ID: rec.ID, Data: b})
+	s.lastSeq = s.gc.enqueue(Record{ID: rec.ID, Data: encodeCommand(rec)})
 	return s.unlock()
 }
 

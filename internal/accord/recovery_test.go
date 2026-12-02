@@ -24,14 +24,8 @@ func (c *simCluster) node(i int) *Node {
 }
 
 func (c *simCluster) status(i int, id TxnID) (Status, Timestamp) {
-	n := c.node(i)
-	n.s.mu.Lock()
-	defer n.s.mu.Unlock()
-	cmd := n.s.cmds[id]
-	if cmd == nil {
-		return NotDefined, Timestamp{}
-	}
-	return cmd.Status, cmd.ExecuteAt
+	st, at, _ := c.node(i).cmdStatus(id)
+	return st, at
 }
 
 // TestRecoverFastPathCommit: the coordinator took the fast path and
@@ -170,9 +164,7 @@ func TestUndurableRepersisted(t *testing.T) {
 		}
 		for i := range c.ids {
 			n := c.node(i)
-			n.s.mu.Lock()
-			durable := n.s.cmds[id].Durable
-			n.s.mu.Unlock()
+			durable := n.durableEverywhere(id)
 			require.True(t, durable, "%s knows it durable", c.ids[i])
 		}
 	})
@@ -225,4 +217,41 @@ func TestDepKeys(t *testing.T) {
 	require.Empty(t, depKeys(d, TxnID{}))
 	require.True(t, sameKeys([]Key{k3, k0}, []Key{k0, k3}))
 	require.False(t, sameKeys([]Key{k3}, []Key{k0, k3}))
+}
+
+// TestRecoverTruncatedUndecided: a transaction pre-accepted on one shard
+// only, below the other shard's redundancy bound (a universal sync point
+// applied there without it, so its barrier refused it), can never commit.
+// A recovery hearing "truncated" from that shard invalidates it instead of
+// taking it for applied everywhere and leaving it pre-accepted on the
+// first shard, where later transactions would wait on it forever.
+func TestRecoverTruncatedUndecided(t *testing.T) {
+	c := newSimCluster(t, 5, 3, 4)
+	k0, k3 := c.keys[0], c.keys[3] // n0 n1 n2, and n3 n4 n0
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	txn := transferTxn(t, k0, k3)
+	n1 := c.node(1)
+	id := n1.newTxnID(Write)
+	for _, to := range []NodeID{"n1", "n2"} {
+		var r preAcceptReply
+		require.NoError(t, n1.send(ctx, to, mPreAccept, &preAcceptReq{ID: id, Txn: txn}, &r))
+		require.Equal(t, ok, r.Outcome)
+	}
+	// k3's replicas other than n0 learn a redundancy bound above it.
+	sp := c.node(3).newTxnID(SyncPoint)
+	require.True(t, id.Timestamp.Less(sp.Timestamp))
+	for _, to := range []NodeID{"n3", "n4"} {
+		require.NoError(t, n1.send(ctx, to, mRedundant, &syncReq{ID: sp, Txn: &Txn{Kind: SyncPoint, Ranges: []Range{{Prefix: "k3", Lo: 3, Hi: 3}}}}, nil))
+	}
+	c.crash(0) // k3's quorum is {n3, n4}: both answer truncated
+	require.NoError(t, n1.recover(ctx, id, txn, txn.Keys))
+	require.Eventually(t, func() bool {
+		for _, i := range []int{1, 2} {
+			if s, _ := c.status(i, id); s != Invalidated {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, 10*time.Millisecond)
 }

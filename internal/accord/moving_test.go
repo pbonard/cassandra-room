@@ -144,17 +144,17 @@ func TestBootstrappedWakes(t *testing.T) {
 	k := c.keys[0]
 	n := c.node(2)
 	unknown := TxnID{Timestamp: Timestamp{Epoch: 1, HLC: n.clock.Next(0), Node: "n0"}, Kind: Write}
-	n.s.mu.Lock()
+	n.st(k).mu.Lock()
 	id := TxnID{Timestamp: Timestamp{Epoch: 1, HLC: n.clock.Next(0), Node: "n1"}, Kind: Write}
-	cmd := n.s.get(id)
+	cmd := n.st(k).get(id)
 	cmd.Txn = appendTxn(t, k, 7)
-	n.s.registerLocked(cmd, cmd.Txn.Keys)
+	n.st(k).registerLocked(cmd, cmd.Txn.Keys)
 	cmd.Status, cmd.ExecuteAt = PreApplied, id.Timestamp
 	cmd.Deps = Deps{keyString(k): {unknown}}
 	cmd.Writes = Writes{keyString(k): []byte("7")}
-	n.s.maybeExecuteLocked(cmd)
+	n.st(k).maybeExecuteLocked(cmd)
 	require.False(t, cmd.ready)
-	n.s.mu.Unlock()
+	n.st(k).mu.Unlock()
 
 	point := Timestamp{Epoch: 1, HLC: n.clock.Next(0), Node: "n0"}
 	require.NoError(t, n.s.setBootstrapped(BootstrapPoints{{R: Range{Lo: k.Token, Hi: k.Token}, TS: point}}))
@@ -173,22 +173,22 @@ func TestLateOwned(t *testing.T) {
 		epoch int64
 		late  bool
 	}{{1, false}, {2, true}} {
-		c := newSimCluster(t, 3, 2, 2)
+		c := newSimClusterWith(t, 3, 2, 2, nil, 1) // both keys in one store
 		k0, k1 := c.keys[0], c.keys[1]
 		n := c.node(0)
-		n.s.mu.Lock()
+		n.s.all[0].mu.Lock()
 		at := Timestamp{Epoch: tc.epoch, HLC: n.clock.Next(0), Node: "n1"}
 		id := TxnID{Timestamp: at, Kind: Write}
-		cmd := n.s.get(id)
+		cmd := n.s.all[0].get(id)
 		cmd.Txn = transferTxn(t, k0, k1)
 		cmd.Keys = cmd.Txn.Keys
 		cmd.owned = []Key{k0} // as when it applied, before epoch 2
 		cmd.Status, cmd.ExecuteAt = Applied, at
-		n.s.mu.Unlock()
+		n.s.all[0].mu.Unlock()
 		n.SetTopology(leaveTopology(c))
-		n.s.mu.Lock()
+		n.s.all[0].mu.Lock()
 		require.Equal(t, []Key{k0, k1}, cmd.owned)
-		n.s.mu.Unlock()
+		n.s.all[0].mu.Unlock()
 		if tc.late {
 			require.Equal(t, int64(1), n.Stats().LateOwned, "executed at epoch 2, when it owned k1")
 		} else {
@@ -212,12 +212,12 @@ func TestExecuteAtHLCDominates(t *testing.T) {
 	n.SetTopology(&Topology{Epoch: 2, Replicas: c.replicas, Nodes: c.ids})
 	h := n.clock.Next(0)
 	witness := func(ts Timestamp) {
-		n.s.mu.Lock()
-		defer n.s.mu.Unlock()
-		cmd := n.s.get(TxnID{Timestamp: ts, Kind: Write})
+		n.st(k).mu.Lock()
+		defer n.st(k).mu.Unlock()
+		cmd := n.st(k).get(TxnID{Timestamp: ts, Kind: Write})
 		cmd.Txn = appendTxn(t, k, 1)
-		n.s.registerLocked(cmd, cmd.Txn.Keys)
-		n.s.witnessLocked(cmd, ts)
+		n.st(k).registerLocked(cmd, cmd.Txn.Keys)
+		n.st(k).witnessLocked(cmd, ts)
 	}
 	early := Timestamp{Epoch: 1, HLC: h + 1_000_000, Node: "n1"}
 	witness(early)
@@ -332,9 +332,9 @@ func TestProposeKeepsDeps(t *testing.T) {
 	// Wait until n0 committed id: if propose preserved dep, execution on n0
 	// blocks on dep (which n0 has not seen yet).
 	require.Eventually(t, func() bool {
-		c.node(0).s.mu.Lock()
-		defer c.node(0).s.mu.Unlock()
-		cmd := c.node(0).s.cmds[id]
+		c.node(0).st(k).mu.Lock()
+		defer c.node(0).st(k).mu.Unlock()
+		cmd := c.node(0).st(k).cmds[id]
 		return cmd != nil && cmd.Status >= Committed && cmd.Deps.contains(keyString(k), dep)
 	}, 2*time.Second, 10*time.Millisecond, "committed Deps kept input dependency")
 
@@ -420,7 +420,9 @@ func TestRecoveryAdoptsDecidedHLC(t *testing.T) {
 	defer cancel()
 	ts := n1.phaseTopologies(txn.Keys, id.Epoch, id.Epoch)
 	// n1 coordinated it up to the decided HLC, then stopped.
-	require.NoError(t, n1.quorum(ctx, ts, mCommit, &commitReq{ID: id, ExecuteAt: id.Timestamp, Deps: Deps{}, Txn: txn, Keys: txn.Keys}))
+	require.NoError(t, n1.quorum(ctx, ts, mCommit, func(NodeID) any {
+		return &commitReq{ID: id, ExecuteAt: id.Timestamp, Deps: Deps{}, Txn: txn, Keys: txn.Keys}
+	}))
 	decided, err := n1.decideHLC(ctx, ts, Ballot{}, id, id.Timestamp, txn.Keys, id.HLC)
 	require.NoError(t, err)
 	require.Equal(t, id.HLC, decided)
@@ -449,7 +451,9 @@ func TestDecideHLCPreempted(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	ts := n1.phaseTopologies(txn.Keys, id.Epoch, id.Epoch)
-	require.NoError(t, n1.quorum(ctx, ts, mCommit, &commitReq{ID: id, ExecuteAt: id.Timestamp, Deps: Deps{}, Txn: txn, Keys: txn.Keys}))
+	require.NoError(t, n1.quorum(ctx, ts, mCommit, func(NodeID) any {
+		return &commitReq{ID: id, ExecuteAt: id.Timestamp, Deps: Deps{}, Txn: txn, Keys: txn.Keys}
+	}))
 	b := Ballot{Epoch: 1, HLC: n0.clock.Next(0), Node: "n0"}
 	for i := 0; i < 3; i++ {
 		_, err := c.node(i).s.beginRecovery(&recoverReq{ID: id, Ballot: b, Txn: txn, Keys: txn.Keys})
@@ -581,7 +585,7 @@ func TestDecideHLCAppliedFloor(t *testing.T) {
 	id := TxnID{Timestamp: Timestamp{Epoch: 1, HLC: n1.clock.Next(0), Node: "n1"}, Kind: Write}
 	txn := appendTxn(t, k, 1)
 	for i := 0; i < 3; i++ {
-		s := c.node(i).s
+		s := c.node(i).st(k)
 		s.mu.Lock()
 		cmd := s.get(id)
 		cmd.Txn, cmd.Status, cmd.ExecuteAt, cmd.UniqueHLC = txn, PreApplied, id.Timestamp, 0

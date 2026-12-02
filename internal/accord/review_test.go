@@ -63,16 +63,17 @@ func TestTruncatedOutcome(t *testing.T) {
 
 	// A replica holding an undecided record below the bound.
 	n2 := c.node(2)
-	n2.s.mu.Lock()
-	cmd := n2.s.get(old)
+	s2 := n2.st(k)
+	s2.mu.Lock()
+	cmd := s2.get(old)
 	cmd.Txn = appendTxn(t, k, 2)
-	n2.s.registerLocked(cmd, cmd.Txn.Keys)
+	s2.registerLocked(cmd, cmd.Txn.Keys)
 	cmd.Status, cmd.ExecuteAt = PreAccepted, old.Timestamp
-	n2.s.forgetLocked()
+	s2.forgetLocked()
 	status := cmd.Status
-	n2.s.forgetLocked()
-	_, present := n2.s.cmds[old]
-	n2.s.mu.Unlock()
+	s2.forgetLocked()
+	_, present := s2.cmds[old]
+	s2.mu.Unlock()
 	require.Equal(t, Invalidated, status)
 	require.False(t, present, "forgotten once invalidated")
 }
@@ -153,13 +154,14 @@ func TestAdoptedBoundSurvivesRestart(t *testing.T) {
 	below := n0.newTxnID(Write)
 	at := n0.newTxnID(SyncPoint).Timestamp
 	require.True(t, n0.s.adoptRedundant(below, []bound{{R: full, TS: at}}))
-	require.Equal(t, at, boundFor(n0.s.redundant, c.keys[0]))
+	require.Equal(t, at, boundFor(n0.st(c.keys[0]).redundant, c.keys[0]))
 	c.crash(0)
 	c.start(0)
 	n0 = c.node(0)
-	n0.s.mu.Lock()
-	defer n0.s.mu.Unlock()
-	require.Equal(t, at, boundFor(n0.s.redundant, c.keys[0]))
+	s0 := n0.st(c.keys[0])
+	s0.mu.Lock()
+	defer s0.mu.Unlock()
+	require.Equal(t, at, boundFor(s0.redundant, c.keys[0]))
 }
 
 // TestAwaitOutcomeApplies: a coordinator that finds the outcome of
