@@ -826,3 +826,62 @@ func TestAggressiveExpiration(t *testing.T) {
 		require.NoError(t, e.Close())
 	}
 }
+
+// TestCompactionDropsExpiredValues checks that compaction drops the values
+// of cells that expired within gc grace, that file summaries record when a
+// file next has a value to drop, across reopening, and that reads do not
+// change.
+func TestCompactionDropsExpiredValues(t *testing.T) {
+	var clock atomic.Int64
+	clock.Store(1_000_000)
+	fs := vfs.NewMem()
+	e, tbl := purgeEngine(t, fs, &clock, TableOptions{GCGraceSeconds: 100})
+	expiresAt := clock.Load() + 10
+	big := string(make([]byte, 4<<10))
+	putCell(t, e, "ttl", row.Cell{Column: 1, Timestamp: 10, LocalDeletionTime: expiresAt, TTL: 10, Value: []byte(big)})
+	putCell(t, e, "live", liveCell(10, "v"))
+	require.NoError(t, tbl.Flush())
+	files := tableFileList(e, tbl)
+	require.Len(t, files, 1)
+	require.Equal(t, expiresAt, files[0].stats.minValueExpiry)
+	raw := func() row.Cell {
+		v, err := tbl.Get([]byte("ttl"))
+		require.NoError(t, err)
+		r, err := row.Decode(v)
+		require.NoError(t, err)
+		require.Len(t, r.Cells, 1)
+		return r.Cells[0]
+	}
+
+	// Not expired yet: the value stays.
+	compactAll(t, e, tbl, tableFileList(e, tbl))
+	require.Equal(t, big, string(raw().Value))
+	require.Equal(t, expiresAt, tableFileList(e, tbl)[0].stats.minValueExpiry)
+
+	// Expired, within gc grace: the cell stays without its value.
+	clock.Store(expiresAt)
+	before := tableFileList(e, tbl)[0].size
+	compactAll(t, e, tbl, tableFileList(e, tbl))
+	c := raw()
+	require.True(t, c.ValueDropped)
+	require.Nil(t, c.Value)
+	require.Equal(t, expiresAt, c.LocalDeletionTime)
+	require.False(t, liveAt(t, tbl, "ttl", 0), "dead whatever the reader's clock")
+	require.True(t, liveAt(t, tbl, "live", clock.Load()))
+	f := tableFileList(e, tbl)[0]
+	require.Less(t, f.size, before-(4<<10)/2)
+	require.Equal(t, int64(row.NoDeletionTime), f.stats.minValueExpiry)
+	require.Equal(t, expiresAt, f.stats.minLDT, "still purged by its expiry time")
+
+	// The summary survives reopening.
+	require.NoError(t, e.Close())
+	e, tbl = purgeEngine(t, fs, &clock, TableOptions{GCGraceSeconds: 100})
+	defer e.Close()
+	require.Equal(t, int64(row.NoDeletionTime), tableFileList(e, tbl)[0].stats.minValueExpiry)
+	require.True(t, raw().ValueDropped)
+
+	// Past gc grace, the cell is purged.
+	clock.Store(expiresAt + 101)
+	compactAll(t, e, tbl, tableFileList(e, tbl))
+	require.Equal(t, []string{"live"}, rawRows(t, tbl))
+}

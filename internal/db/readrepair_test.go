@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/datastax/go-cassandra-native-protocol/message"
+	"github.com/pbonard/cassandra-room/internal/storage/lsm"
+	"github.com/pbonard/cassandra-room/internal/storage/row"
 	"github.com/stretchr/testify/require"
 )
 
@@ -56,4 +58,43 @@ func TestReadRepairBlocking(t *testing.T) {
 	// read_repair 'NONE': the read answers, node 2 stays behind.
 	require.Equal(t, []string{"x"}, c.values(0, all, "SELECT v FROM ks.nr WHERE k = 1"))
 	require.Zero(t, local("SELECT v FROM ks.nr WHERE k = 1"), "not repaired")
+}
+
+// TestReadValueAcrossCompaction: a replica that dropped an expired cell's
+// value in compaction and one that did not answer a read with the same
+// bytes, so their digests match, judged with the coordinator's time that
+// the request carries.
+func TestReadValueAcrossCompaction(t *testing.T) {
+	const expiresAt = 1000
+	v := row.Append(nil, &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: row.NoTimestamp}, Cells: []row.Cell{
+		{Column: 1, Timestamp: 10, LocalDeletionTime: row.NoDeletionTime, Value: []byte("live")},
+		{Column: 2, Timestamp: 10, LocalDeletionTime: expiresAt, TTL: 60, Value: []byte("expired")},
+	}})
+	compacted, changed, _, err := row.Purge(nil, v, expiresAt, 0, func(int64, int64) (int64, error) { return 0, nil })
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NotEqual(t, rowDigest(true, v), rowDigest(true, compacted))
+
+	// The coordinator's time travels with the request.
+	p := &proxy{d: &DB{opts: Options{Now: func() time.Time { return time.Unix(1, 0) }}}}
+	id, parts, rest, err := decodeParts(encodeRead(7, expiresAt+5, []byte("k")), 1)
+	require.NoError(t, err)
+	require.Equal(t, lsm.TableID(7), id)
+	require.Equal(t, [][]byte{[]byte("k")}, parts)
+	now := p.readNow(rest)
+	require.Equal(t, int64(expiresAt+5), now)
+	_, _, rest, err = decodeParts(encodeKey(7, []byte("k")), 1)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), p.readNow(rest), "a request without it: this node's time")
+
+	a, err := readValue(v, now)
+	require.NoError(t, err)
+	b, err := readValue(compacted, now)
+	require.NoError(t, err)
+	require.Equal(t, rowDigest(true, a), rowDigest(true, b))
+
+	// Before the cell expires, a replica returns it with its value.
+	early, err := readValue(v, expiresAt-1)
+	require.NoError(t, err)
+	require.Equal(t, v, early)
 }

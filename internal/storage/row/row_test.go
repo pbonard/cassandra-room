@@ -21,6 +21,13 @@ func expiring(col uint32, ts, expiresAt int64, ttl uint32, v string) Cell {
 	return Cell{Column: col, Timestamp: ts, LocalDeletionTime: expiresAt, TTL: ttl, Value: []byte(v)}
 }
 
+// dropped is an expired cell whose value was dropped.
+func dropped(col uint32, ts, expiresAt int64, ttl uint32) Cell {
+	c := expiring(col, ts, expiresAt, ttl, "")
+	c.dropValue()
+	return c
+}
+
 func enc(r Row) []byte {
 	if r.Deletion == (Deletion{}) {
 		r.Deletion.MarkedForDeleteAt = NoTimestamp
@@ -51,6 +58,13 @@ func TestReconcile(t *testing.T) {
 		{"later local deletion time wins", tombstone(1, 10, 101), tombstone(1, 10, 100), true},
 		{"lower TTL wins for equal expiry", expiring(1, 10, 200, 30, "a"), expiring(1, 10, 200, 60, "a"), true},
 		{"greater value wins otherwise", live(1, 10, "b"), live(1, 10, "a"), true},
+		// A dropped value is the empty value, and the flag is not consulted
+		// before it: dropping never changes which cell wins against another.
+		{"later expiry beats dropped value", expiring(1, 10, 200, 60, "a"), dropped(1, 10, 100, 60), true},
+		{"dropped value with later expiry wins", dropped(1, 10, 200, 60), expiring(1, 10, 100, 60, "a"), true},
+		{"tombstone beats dropped value", tombstone(1, 10, 100), dropped(1, 10, 200, 60), true},
+		{"value beats dropped value", expiring(1, 10, 200, 60, "a"), dropped(1, 10, 200, 60), true},
+		{"kept empty value beats dropped value", expiring(1, 10, 200, 60, ""), dropped(1, 10, 200, 60), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, swap := range []bool{false, true} {
@@ -84,6 +98,9 @@ func TestLiveAndTimestamps(t *testing.T) {
 	}}
 	require.Equal(t, []Cell{live(1, 3, "a"), expiring(3, 5, 100, 10, "c")}, r.Live(99))
 	require.Equal(t, []Cell{live(1, 3, "a")}, r.Live(100))
+	// A dropped value is dead whatever the reader's clock.
+	r.Cells[2] = dropped(3, 5, 100, 10)
+	require.Equal(t, []Cell{live(1, 3, "a")}, r.Live(0))
 	minTS, maxTS, ok, err := Timestamps(Append(nil, &r))
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -105,7 +122,11 @@ func randomRow(rng *rand.Rand) []byte {
 		case 0:
 			r.Cells = append(r.Cells, tombstone(col, ts, int64(rng.IntN(3))))
 		case 1:
-			r.Cells = append(r.Cells, expiring(col, ts, int64(rng.IntN(3)), uint32(1+rng.IntN(2)), string(rune('a'+rng.IntN(3)))))
+			c := expiring(col, ts, int64(rng.IntN(3)), uint32(1+rng.IntN(2)), string(rune('a'+rng.IntN(3))))
+			if rng.IntN(4) == 0 {
+				c.dropValue()
+			}
+			r.Cells = append(r.Cells, c)
 		default:
 			r.Cells = append(r.Cells, live(col, ts, string(rune('a'+rng.IntN(3)))))
 		}
@@ -216,10 +237,53 @@ func TestPurgeInvisible(t *testing.T) {
 		s, err := Summarize(a, nil)
 		require.NoError(t, err)
 		if changed {
-			require.Less(t, s.MinLDT, gcBefore, "purged before the earliest deletion time")
+			// Something was purged, or only values of expired cells dropped.
+			require.True(t, s.MinLDT < gcBefore || s.MinValueExpiry <= now, "purged before the earliest deletion time")
 		}
 	}
 	require.Greater(t, purged, 1000)
+}
+
+// TestDropExpiredValues checks that dropping the values of expired cells is
+// invisible to reads from then on, merged with any other fragment, and that
+// it makes a replica that compacted a row (dropping values at an earlier
+// time, or purging) return the same bytes as one that did not.
+func TestDropExpiredValues(t *testing.T) {
+	rng := rand.New(rand.NewPCG(13, 14))
+	visible := func(v []byte, now int64) []Cell {
+		r, err := Decode(v)
+		require.NoError(t, err)
+		return r.Live(now)
+	}
+	changed := 0
+	for i := 0; i < 50000; i++ {
+		a, b := randomRow(rng), randomRow(rng)
+		now := int64(rng.IntN(6))
+		d, err := DropExpiredValues(nil, a, now)
+		require.NoError(t, err)
+		if !bytes.Equal(d, a) {
+			changed++
+		}
+		again, err := DropExpiredValues(nil, d, now)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(again, d), "idempotent")
+		for _, at := range []int64{now, now + 1, now + 10} {
+			require.Equal(t, visible(a, at), visible(d, at), "row %d at %d", i, at)
+			require.Equal(t, visible(mustMerge(t, a, b), at), visible(mustMerge(t, d, b), at), "row %d at %d", i, at)
+		}
+
+		// A replica that compacted a at an earlier time (dropping values,
+		// purging nothing) answers a read at now with the same bytes.
+		before := now - int64(rng.IntN(3))
+		c, _, _, err := Purge(nil, a, before, math.MinInt64, func(int64, int64) (int64, error) { return math.MinInt64, nil })
+		require.NoError(t, err)
+		dc, err := DropExpiredValues(nil, c, now)
+		require.NoError(t, err)
+		da, err := DropExpiredValues(nil, mustMerge(t, a, a), now)
+		require.NoError(t, err)
+		require.True(t, bytes.Equal(mustMerge(t, dc, dc), da), "row %d", i)
+	}
+	require.Greater(t, changed, 1000)
 }
 
 // TestPurgeAndSummarize checks that the stats PurgeAndSummarize returns are

@@ -7,21 +7,26 @@
 // with Merge, which is commutative and associative, so the storage engine can
 // combine them in any order.
 //
-// Encoding (version 3):
+// Encoding (version 4):
 //
 //	row  := version(1) | flags(1) | [deletion] | uvarint numCells | cell...
 //	deletion := varint markedForDeleteAt | varint localDeletionTime
 //	cell := uvarint (column << 4 | cellFlags) | [uvarint len | path]
 //	        | varint timestamp
-//	        | (unless cellLive) varint localDeletionTime | uvarint ttl
-//	        | (live or expiring only) uvarint len | value
+//	        | (unless cellLive) varint localDeletionTime
+//	          | uvarint (ttl << 1 | valueDropped)
+//	        | (live or expiring, unless valueDropped) uvarint len | value
 //
 // localDeletionTime is NoDeletionTime for live cells, the expiry time for
 // expiring cells, and the deletion time for tombstones. A live cell without
 // TTL (most cells) has the cellLive flag and stores neither: they would take
-// 11 of its bytes. Version 2, read but no longer written, has no cellLive
-// flag (column << 3 | cellFlags) and always stores both; version 1 has no
-// cell flags, paths or counters either.
+// 11 of its bytes. An expired cell whose value was dropped (see
+// Cell.ValueDropped) has the valueDropped bit and no value; the bit is in
+// the TTL field, which only tombstones and expiring cells store, rather than
+// in cellFlags, which would make every cell header of columns 4 to 7 a byte
+// longer. Version 3, read but no longer written, stores the TTL alone;
+// version 2 has no cellLive flag either (column << 3 | cellFlags) and always
+// stores both; version 1 has no cell flags, paths or counters either.
 //
 // Multi-cell (complex) columns, such as non-frozen collections, have one
 // cell per element, identified by its path (the element's byte-comparable
@@ -41,7 +46,7 @@ import (
 )
 
 const (
-	version         = 3
+	version         = 4
 	flagHasDeletion = 1
 
 	cellHasPath         = 1
@@ -50,6 +55,9 @@ const (
 	// cellLive marks a live cell without TTL: no local deletion time or
 	// TTL follows (version 3).
 	cellLive = 8
+	// ttlValueDropped is the bit of the TTL field marking an expired cell
+	// whose value was dropped: no value follows (version 4).
+	ttlValueDropped = 1
 	// NoDeletionTime marks a live cell, as Cassandra's Cell.NO_DELETION_TIME.
 	NoDeletionTime = math.MaxInt64
 	// NoTimestamp means "no deletion" for a row deletion.
@@ -73,6 +81,14 @@ type Cell struct {
 	LocalDeletionTime int64 // NoDeletionTime for live cells
 	TTL               uint32
 	Value             []byte
+	// ValueDropped marks an expiring cell that has expired and whose value
+	// was dropped (by compaction, or by a replica answering a read): it is
+	// dead whatever the clock of whoever reads it, and its Value is nil.
+	// Cassandra turns such cells into tombstones instead, but a tombstone
+	// beats an expiring cell of the same timestamp, so the conversion can
+	// hide a later-expiring cell stored elsewhere; reconcile does not look
+	// at this flag, except to break a tie that the values do not.
+	ValueDropped bool
 }
 
 // Compare orders cells within a row: by column, a column's complex
@@ -99,10 +115,19 @@ func (c *Cell) IsTombstone() bool { return c.LocalDeletionTime != NoDeletionTime
 func (c *Cell) IsExpiring() bool { return c.TTL != 0 }
 
 // IsLive reports whether the cell is visible at nowInSec (Cassandra's
-// AbstractCell.isLive).
+// AbstractCell.isLive). A cell whose value was dropped is not.
 func (c *Cell) IsLive(nowInSec int64) bool {
-	return c.LocalDeletionTime == NoDeletionTime || (c.TTL != 0 && nowInSec < c.LocalDeletionTime)
+	return c.LocalDeletionTime == NoDeletionTime || (c.TTL != 0 && !c.ValueDropped && nowInSec < c.LocalDeletionTime)
 }
+
+// canDropValue reports whether the cell is expired at nowInSec and still
+// holds its value.
+func (c *Cell) canDropValue(nowInSec int64) bool {
+	return c.TTL != 0 && !c.ValueDropped && c.LocalDeletionTime <= nowInSec
+}
+
+// dropValue marks an expired cell's value as dropped.
+func (c *Cell) dropValue() { c.Value, c.ValueDropped = nil, true }
 
 // Deletion is a row deletion: every cell with a timestamp at or below
 // MarkedForDeleteAt is deleted.
@@ -218,9 +243,13 @@ func appendCell(dst []byte, c *Cell) []byte {
 	dst = binary.AppendVarint(dst, c.Timestamp)
 	if !live {
 		dst = binary.AppendVarint(dst, c.LocalDeletionTime)
-		dst = binary.AppendUvarint(dst, uint64(c.TTL))
+		t := uint64(c.TTL) << 1
+		if c.ValueDropped {
+			t |= ttlValueDropped
+		}
+		dst = binary.AppendUvarint(dst, t)
 	}
-	if !c.IsTombstone() {
+	if !c.IsTombstone() && !c.ValueDropped {
 		dst = binary.AppendUvarint(dst, uint64(len(c.Value)))
 		dst = append(dst, c.Value...)
 	}
@@ -280,7 +309,7 @@ func (d *decoder) next(c *Cell) bool {
 		return false
 	}
 	d.n--
-	c.Path, c.Counter, c.ComplexDeletion = nil, false, false
+	c.Path, c.Counter, c.ComplexDeletion, c.ValueDropped = nil, false, false, false
 	live := false
 	if d.ver == 1 {
 		c.Column = uint32(d.uvarint())
@@ -307,10 +336,18 @@ func (d *decoder) next(c *Cell) bool {
 		c.LocalDeletionTime, c.TTL = NoDeletionTime, 0
 	} else {
 		c.LocalDeletionTime = d.varint()
-		c.TTL = uint32(d.uvarint())
+		t := d.uvarint()
+		if d.ver >= 4 {
+			c.ValueDropped, t = t&ttlValueDropped != 0, t>>1
+		}
+		c.TTL = uint32(t)
 	}
 	c.Value = nil
-	if !c.IsTombstone() {
+	if c.ValueDropped && c.TTL == 0 {
+		d.err = ErrCorrupt // only expiring cells drop their value
+		return false
+	}
+	if !c.IsTombstone() && !c.ValueDropped {
 		l := d.uvarint()
 		if d.err == nil && uint64(len(d.b)) < l {
 			d.err = ErrCorrupt
@@ -402,10 +439,22 @@ func reconcile(l, r *Cell) *Cell {
 			return r
 		}
 	}
-	if bytes.Compare(l.Value, r.Value) >= 0 {
+	if c := bytes.Compare(l.Value, r.Value); c != 0 {
+		if c > 0 {
+			return l
+		}
+		return r
+	}
+	// Equal values: a cell that kept its (empty) value beats one that
+	// dropped it, so merging is commutative and a reader whose clock is
+	// behind still sees the value.
+	if r.ValueDropped && !l.ValueDropped {
 		return l
 	}
-	return r
+	if l.ValueDropped && !r.ValueDropped {
+		return r
+	}
+	return l
 }
 
 // Merge reconciles two fragments of the same row and appends the result to
@@ -529,6 +578,32 @@ type Stats struct {
 	// Cells counts the row's cells, live or not (Cassandra's cell count,
 	// the denominator of the droppable tombstone ratio).
 	Cells int
+	// MinValueExpiry is the earliest expiry time of an expiring cell that
+	// still holds its value, or NoDeletionTime if there is none: purging
+	// drops no value before it.
+	MinValueExpiry int64
+}
+
+func newStats() Stats {
+	return Stats{MinTS: math.MaxInt64, MaxTS: math.MinInt64, MaxLDT: math.MinInt64, MinLDT: NoDeletionTime, MinValueExpiry: NoDeletionTime}
+}
+
+// addCell accounts for c; droppable is called with the local deletion time
+// of a droppable part.
+func (s *Stats) addCell(c *Cell, droppable func(int64)) {
+	s.Cells++
+	s.MinTS, s.MaxTS, s.HasTS = min(s.MinTS, c.Timestamp), max(s.MaxTS, c.Timestamp), true
+	if c.LocalDeletionTime == NoDeletionTime {
+		s.MaxLDT = NoDeletionTime
+		if t, ok := markerTime(c); ok {
+			droppable(t)
+		}
+		return
+	}
+	droppable(c.LocalDeletionTime)
+	if c.TTL != 0 && !c.ValueDropped {
+		s.MinValueExpiry = min(s.MinValueExpiry, c.LocalDeletionTime)
+	}
 }
 
 // Summarize returns the row's Stats. If ldt is not nil, it is called with
@@ -536,7 +611,7 @@ type Stats struct {
 // (for the tombstone drop-time histogram).
 func Summarize(v []byte, ldt func(int64)) (Stats, error) {
 	d := newDecoder(v)
-	s := Stats{MinTS: math.MaxInt64, MaxTS: math.MinInt64, MaxLDT: math.MinInt64, MinLDT: NoDeletionTime}
+	s := newStats()
 	droppable := func(t int64) {
 		s.Tombstones++
 		s.MinLDT = min(s.MinLDT, t)
@@ -551,16 +626,7 @@ func Summarize(v []byte, ldt func(int64)) (Stats, error) {
 	}
 	var c Cell
 	for d.next(&c) {
-		s.Cells++
-		s.MinTS, s.MaxTS, s.HasTS = min(s.MinTS, c.Timestamp), max(s.MaxTS, c.Timestamp), true
-		if c.LocalDeletionTime == NoDeletionTime {
-			s.MaxLDT = NoDeletionTime
-			if t, ok := markerTime(&c); ok {
-				droppable(t)
-			}
-		} else {
-			droppable(c.LocalDeletionTime)
-		}
+		s.addCell(&c, droppable)
 	}
 	return s, d.err
 }
@@ -576,10 +642,9 @@ func Summarize(v []byte, ldt func(int64)) (Stats, error) {
 // than maxTS (it decides nothing), and may return math.MinInt64 as soon as
 // it finds data at or below minTS (then nothing can be purged).
 //
-// Unlike Cassandra, expired cells that cannot be purged yet are not turned
-// into tombstones: a tombstone beats an expiring cell of the same
-// timestamp, so the conversion could hide a later-expiring cell stored
-// elsewhere.
+// Expired cells that cannot be purged yet lose their value (see
+// Cell.ValueDropped), as Cassandra turns them into tombstones; that does not
+// change what reads return either.
 //
 // It appends the result to dst; empty reports that purging left nothing (no
 // cells and no row deletion), so the row can be dropped. If nothing is
@@ -598,7 +663,7 @@ func PurgeAndSummarize(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(
 	cand := false
 	minTS, maxTS := int64(math.MaxInt64), int64(math.MinInt64)
 	note := func(ts int64) { cand, minTS, maxTS = true, min(minTS, ts), max(maxTS, ts) }
-	st = Stats{MinTS: math.MaxInt64, MaxTS: math.MinInt64, MaxLDT: math.MinInt64, MinLDT: NoDeletionTime}
+	st = newStats()
 	var ldtBuf [8]int64
 	ldts := ldtBuf[:0]
 	droppable := func(t int64) {
@@ -613,21 +678,17 @@ func PurgeAndSummarize(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(
 			note(d.deletion.MarkedForDeleteAt)
 		}
 	}
+	drop := false // some expired cell still holds its value
 	var c Cell
 	for d.next(&c) {
-		st.Cells++
-		st.MinTS, st.MaxTS, st.HasTS = min(st.MinTS, c.Timestamp), max(st.MaxTS, c.Timestamp), true
+		st.addCell(&c, droppable)
 		if c.LocalDeletionTime == NoDeletionTime {
-			st.MaxLDT = NoDeletionTime
-			if t, ok := markerTime(&c); ok {
-				droppable(t)
-			}
 			continue
 		}
-		droppable(c.LocalDeletionTime)
 		if !c.IsLive(nowSec) && candidate(c.LocalDeletionTime) {
 			note(c.Timestamp)
 		}
+		drop = drop || c.canDropValue(nowSec)
 	}
 	if d.err != nil {
 		return nil, false, false, Stats{}, d.err
@@ -640,12 +701,14 @@ func PurgeAndSummarize(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(
 		}
 		return v, false, false, st, nil
 	}
-	if !cand {
+	if !cand && !drop {
 		return unchanged()
 	}
-	limit, err := maxPurgeable(minTS, maxTS)
-	if err != nil {
-		return nil, false, false, Stats{}, err
+	limit := int64(math.MinInt64) // nothing to purge
+	if cand {
+		if limit, err = maxPurgeable(minTS, maxTS); err != nil {
+			return nil, false, false, Stats{}, err
+		}
 	}
 	shouldPurge := func(ts, ldt int64) bool { return candidate(ldt) && ts < limit }
 	r := rowPool.Get().(*Row)
@@ -666,6 +729,10 @@ func PurgeAndSummarize(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(
 			changed = true
 			continue
 		}
+		if c.canDropValue(nowSec) {
+			c.dropValue()
+			changed = true
+		}
 		kept = append(kept, c)
 	}
 	r.Cells = kept
@@ -674,14 +741,14 @@ func PurgeAndSummarize(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(
 	}
 	empty = len(r.Cells) == 0 && r.Deletion.IsLive()
 	if empty {
-		return dst, true, true, Stats{MinTS: math.MaxInt64, MaxTS: math.MinInt64, MaxLDT: math.MinInt64, MinLDT: NoDeletionTime}, nil
+		return dst, true, true, newStats(), nil
 	}
 	return Append(dst, r), true, false, statsOf(r, ldt), nil
 }
 
 // statsOf is Summarize of a decoded row.
 func statsOf(r *Row, ldt func(int64)) Stats {
-	s := Stats{MinTS: math.MaxInt64, MaxTS: math.MinInt64, MaxLDT: math.MinInt64, MinLDT: NoDeletionTime}
+	s := newStats()
 	droppable := func(t int64) {
 		s.Tombstones++
 		s.MinLDT, s.MaxLDT = min(s.MinLDT, t), max(s.MaxLDT, t)
@@ -694,19 +761,44 @@ func statsOf(r *Row, ldt func(int64)) Stats {
 		droppable(r.Deletion.LocalDeletionTime)
 	}
 	for i := range r.Cells {
-		c := &r.Cells[i]
-		s.Cells++
-		s.MinTS, s.MaxTS, s.HasTS = min(s.MinTS, c.Timestamp), max(s.MaxTS, c.Timestamp), true
-		if c.LocalDeletionTime == NoDeletionTime {
-			s.MaxLDT = NoDeletionTime
-			if t, ok := markerTime(c); ok {
-				droppable(t)
-			}
-		} else {
-			droppable(c.LocalDeletionTime)
-		}
+		s.addCell(&r.Cells[i], droppable)
 	}
 	return s
+}
+
+// DropExpiredValues drops the values of the cells of row v that are expired
+// at nowSec (see Cell.ValueDropped), as a replica does to a row it returns
+// for a read, so that replicas that compacted it and replicas that did not
+// return the same bytes (Cassandra purges read responses the same way, with
+// the coordinator's time). It appends the result to dst, or returns v itself
+// if no cell is expired with its value.
+func DropExpiredValues(dst, v []byte, nowSec int64) ([]byte, error) {
+	d := newDecoder(v)
+	drop := false
+	var c Cell
+	for !drop && d.next(&c) {
+		drop = c.canDropValue(nowSec)
+	}
+	if d.err != nil {
+		return nil, d.err
+	}
+	if !drop {
+		return v, nil
+	}
+	r := rowPool.Get().(*Row)
+	defer func() {
+		clear(r.Cells) // drop references into v
+		rowPool.Put(r)
+	}()
+	if err := decodeInto(r, v); err != nil {
+		return nil, err
+	}
+	for i := range r.Cells {
+		if r.Cells[i].canDropValue(nowSec) {
+			r.Cells[i].dropValue()
+		}
+	}
+	return Append(dst, r), nil
 }
 
 // DeletionMarkerColumn is the column of a deletion marker: a live cell

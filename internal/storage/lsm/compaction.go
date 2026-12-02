@@ -1691,8 +1691,10 @@ func (c *compaction) compactShard(s int) error {
 	purge := false
 	if purger != nil {
 		for _, f := range in {
-			// Files without a summary may hold anything.
-			if !f.stats.valid || (f.stats.minLDT < gcBefore && f.stats.minLDT <= nowSec) {
+			// Files without a summary may hold anything. Rows are decoded
+			// to purge deletions past gcBefore, and to drop the values of
+			// expired cells.
+			if !f.stats.valid || (f.stats.minLDT < gcBefore && f.stats.minLDT <= nowSec) || f.stats.minValueExpiry <= nowSec {
 				purge = true
 			}
 		}
