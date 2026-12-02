@@ -39,6 +39,15 @@ type Agent interface {
 	Execute(txn *Txn, executeAt Timestamp, reads map[string][]byte) (Writes, []byte, error)
 }
 
+// ReplicaExecutor is implemented by Agents that can execute blind writes
+// on replicas (ReplicaExecution): ok is false when this node cannot compute
+// the outcome every other node computes (for example, it lacks the schema
+// the transaction was made with). Such a replica fetches the outcome from
+// the others instead.
+type ReplicaExecutor interface {
+	ExecuteAtReplica(txn *Txn, executeAt Timestamp) (writes Writes, result []byte, ok bool, err error)
+}
+
 // Config configures a node.
 type Config struct {
 	ID        NodeID
@@ -68,6 +77,9 @@ type Config struct {
 	// NoPrivilegedCoordinator disables the privileged coordinator fast
 	// path (a coordinator replica counting its own vote).
 	NoPrivilegedCoordinator bool
+	// NoReplicaExecution disables replica-side execution of single-key
+	// blind writes (when the Agent is a ReplicaExecutor).
+	NoReplicaExecution bool
 	// DurabilityRanges, if set, returns the ranges this node runs
 	// durability rounds over, every DurabilityInterval (default 30s): a
 	// sync point applied at every replica, which then makes everything
@@ -416,6 +428,10 @@ type preAcceptReply struct {
 	ExecuteAt Timestamp
 	Deps      Deps
 	FastVote  bool
+	// Ready: a fast vote for a blind write with every one of Deps applied
+	// here (READY_TO_EXECUTE): their write HLCs are final, and below the
+	// TxnID's.
+	Ready bool `json:",omitempty"`
 }
 
 type acceptReq struct {
@@ -459,6 +475,12 @@ type commitReq struct {
 	// (StableThenRead).
 	Read       bool
 	Invalidate bool
+	// UniqueHLC, if set, is the HLC the writes carry, accepted at Ballot
+	// with the commit (a replica-executed transaction's).
+	UniqueHLC int64 `json:",omitempty"`
+	// Execute: the replica computes the writes itself once it can execute,
+	// applies them, and answers once applied (replica-side execution).
+	Execute bool `json:",omitempty"`
 }
 
 type commitReply struct {
@@ -821,6 +843,9 @@ type metrics struct {
 	ephemeralReads, rangeReads, syncPoints, durableRounds     atomic.Int64
 	majorityRounds, persistShed                               atomic.Int64
 	preempted, stale, timeouts, epochSyncs, journalErrors     atomic.Int64
+	// replicaExecuted counts the transactions this node coordinated whose
+	// replicas executed them; executedHere those this replica executed.
+	replicaExecuted, executedHere atomic.Int64
 	// lateOwned counts transactions applied here without a key this node
 	// owned at the epoch they executed at (an invariant: always 0).
 	lateOwned atomic.Int64
@@ -832,7 +857,11 @@ type Stats struct {
 	EphemeralReads, RangeReads, SyncPoints, DurabilityRounds  int64
 	MajorityRounds, PersistShed                               int64
 	Preempted, Stale, Timeouts, EpochSyncs, JournalErrors     int64
-	Commands, Keys, Barriers, Redundant                       int
+	// ReplicaExecuted counts the transactions this node coordinated that
+	// its replicas executed (blind writes); ExecutedHere those this node
+	// executed as a replica.
+	ReplicaExecuted, ExecutedHere       int64
+	Commands, Keys, Barriers, Redundant int
 	// Bootstrapped is the number of ranges with a bootstrap point.
 	Bootstrapped int
 	// LateOwned counts transactions applied without a key this node owned
@@ -849,6 +878,7 @@ func (n *Node) Stats() Stats {
 		Recoveries: m.recoveries.Load(), Invalidations: m.invalidations.Load(), EphemeralReads: m.ephemeralReads.Load(),
 		RangeReads: m.rangeReads.Load(), SyncPoints: m.syncPoints.Load(), DurabilityRounds: m.durableRounds.Load(), MajorityRounds: m.majorityRounds.Load(), PersistShed: m.persistShed.Load(),
 		Preempted: m.preempted.Load(), Stale: m.stale.Load(), Timeouts: m.timeouts.Load(), EpochSyncs: m.epochSyncs.Load(), JournalErrors: m.journalErrors.Load(), LateOwned: m.lateOwned.Load(),
+		ReplicaExecuted: m.replicaExecuted.Load(), ExecutedHere: m.executedHere.Load(),
 		Epoch: n.epoch(), SyncedEpoch: n.synced.Load()}
 	n.s.mu.Lock()
 	st.Commands, st.Keys, st.Barriers, st.Redundant = len(n.s.cmds), len(n.s.keys), len(n.s.barriers), len(n.s.redundant)

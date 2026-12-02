@@ -1186,3 +1186,46 @@ func TestClusterAccordDurability(t *testing.T) {
 	require.Equal(t, byte(1), res.Data[0][0][0])
 	_ = c.values(0, one, "SELECT txn_id, status FROM system_views.accord_txns")
 }
+
+// TestClusterAccordReplicaExecution: plain writes to a 'full' table are
+// blind single-key writes, which their replicas execute themselves
+// (replica-side execution); every node reads each back.
+func TestClusterAccordReplicaExecution(t *testing.T) {
+	c := newTestCluster(t, 3)
+	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
+	c.ok(0, quorum, "CREATE TABLE ks.c (k int PRIMARY KEY, v int) WITH transactional_mode = 'full'")
+	stat := func(node int, name string) int64 {
+		v := c.values(node, one, "SELECT value FROM system_views.accord_stats WHERE name = ?", name)
+		require.Len(t, v, 1)
+		return int64(binary.BigEndian.Uint64([]byte(v[0])))
+	}
+	// Once the cluster's epochs are synchronised, phases span one epoch
+	// and uncontended writes take the fast path.
+	require.Eventually(t, func() bool {
+		for i := 0; i < 3; i++ {
+			if stat(i, "synced_epoch") != stat(i, "epoch") {
+				return false
+			}
+		}
+		return true
+	}, 30*time.Second, 100*time.Millisecond, "epochs synchronised")
+	for i := 0; i < 20; i++ {
+		c.ok(i%3, quorum, "INSERT INTO ks.c (k, v) VALUES (?, ?)", i, 10*i)
+	}
+	t.Logf("fast %d slow %d medium %d", stat(0, "fast_path")+stat(1, "fast_path")+stat(2, "fast_path"),
+		stat(0, "slow_path")+stat(1, "slow_path")+stat(2, "slow_path"), stat(0, "medium_path")+stat(1, "medium_path")+stat(2, "medium_path"))
+	var coordinated, executed int64
+	for i := 0; i < 3; i++ {
+		coordinated += stat(i, "replica_executed")
+		executed += stat(i, "executed_here")
+	}
+	require.Positive(t, coordinated, "uncontended plain writes executed on their replicas")
+	require.GreaterOrEqual(t, executed, 2*coordinated)
+	// Each write is read back from every coordinator (reads of 'full'
+	// tables are Accord transactions too).
+	for i := 0; i < 20; i++ {
+		for node := 0; node < 3; node++ {
+			require.Equal(t, []string{fmt.Sprint(10 * i)}, c.values(node, one, "SELECT v FROM ks.c WHERE k = ?", i))
+		}
+	}
+}

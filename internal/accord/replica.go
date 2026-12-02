@@ -76,9 +76,12 @@ type Command struct {
 	Scope []Key `json:",omitempty"`
 	// FastVote: this replica pre-accepted the transaction at its TxnID in
 	// the original coordinator's round.
-	FastVote bool   `json:",omitempty"`
-	Writes   Writes `json:",omitempty"`
-	Result   []byte `json:",omitempty"`
+	FastVote bool `json:",omitempty"`
+	// Execute: this replica computes the writes itself once it can
+	// execute (replica-side execution, at UniqueHLC).
+	Execute bool   `json:",omitempty"`
+	Writes  Writes `json:",omitempty"`
+	Result  []byte `json:",omitempty"`
 	// Durable: applied at every replica.
 	Durable bool `json:",omitempty"`
 	// Redundant: a sync point applied at every replica of its ranges, so
@@ -104,6 +107,8 @@ type command struct {
 	// ready: every dependency that executes earlier has applied.
 	ready     bool
 	executing bool
+	// computing: the replica is computing its writes (Execute).
+	computing bool
 	// reading counts reads of the command in progress: its writes wait.
 	reading int
 	// skipped are dependencies from before this node joined that it does
@@ -386,7 +391,31 @@ func (s *store) preAcceptLocked2(r *preAcceptReq) (*preAcceptReply, error) {
 	if c.Status >= Accepted {
 		deps = c.Deps
 	}
-	return &preAcceptReply{Outcome: ok, ExecuteAt: c.ExecuteAt, Deps: deps, FastVote: c.FastVote}, nil
+	ready := c.Status == PreAccepted && c.FastVote && s.readyLocked(c, deps)
+	return &preAcceptReply{Outcome: ok, ExecuteAt: c.ExecuteAt, Deps: deps, FastVote: c.FastVote, Ready: ready}, nil
+}
+
+// readyLocked reports whether a single-key blind write could execute here
+// now, at its TxnID (READY_TO_EXECUTE): every dependency applied (or never
+// executing), so their write HLCs are final, and every write applied on
+// the key below the TxnID's HLC.
+func (s *store) readyLocked(c *command, deps Deps) bool {
+	txn := c.Txn
+	if txn == nil || !txn.Blind || txn.Kind != Write || len(txn.Keys) != 1 {
+		return false
+	}
+	if f := s.keys[keyString(txn.Keys[0])]; f != nil && f.maxAppliedHLC >= c.ID.HLC {
+		return false
+	}
+	for _, ids := range deps {
+		for _, id := range ids {
+			d := s.cmds[id]
+			if d == nil || d.Status != Applied && d.Status != Invalidated && d.Status != Truncated {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (s *store) preAcceptLocked(c *command, txn *Txn, recovering bool) error {
@@ -482,6 +511,9 @@ func (s *store) commit(ctx context.Context, r *commitReq) (*commitReply, error) 
 		s.mu.Unlock()
 		return nil, err
 	}
+	if r.UniqueHLC > 0 || r.Execute {
+		return s.commitExecuteLocked(ctx, c, r)
+	}
 	if !r.Read {
 		return &commitReply{Outcome: ok}, s.unlock()
 	}
@@ -569,6 +601,92 @@ func (s *store) commit(ctx context.Context, r *commitReq) (*commitReply, error) 
 		return nil, err
 	}
 	return &commitReply{Outcome: ok, Reads: reads, MinHLC: minHLC}, nil
+}
+
+// commitExecuteLocked handles a commit of a replica-executed transaction:
+// it accepts the write HLC at the commit's ballot (unless a recovery
+// promised a higher one here: Paxos, as decideHLC), and with Execute the
+// replica computes and applies the writes itself once it can execute, and
+// answers once they are applied. It unlocks the store.
+func (s *store) commitExecuteLocked(ctx context.Context, c *command, r *commitReq) (*commitReply, error) {
+	refused := false
+	if r.UniqueHLC > 0 && c.Status < PreApplied {
+		switch {
+		case r.Ballot.Less(c.Promised) || c.UniqueHLC > 0 && r.Ballot.Less(c.HLCBallot):
+			refused = true
+		case c.UniqueHLC != r.UniqueHLC || c.HLCBallot != r.Ballot:
+			c.UniqueHLC, c.HLCBallot = r.UniqueHLC, r.Ballot
+			if err := s.saveLocked(c); err != nil {
+				s.mu.Unlock()
+				return nil, err
+			}
+		}
+	}
+	if r.Execute && !c.Execute && c.Status < PreApplied && c.Status.decided() {
+		c.Execute = true
+		if err := s.saveLocked(c); err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
+		s.maybeExecuteLocked(c)
+	}
+	if !r.Execute {
+		if refused {
+			return &commitReply{Outcome: rejectedBallot}, s.unlock()
+		}
+		return &commitReply{Outcome: ok}, s.unlock()
+	}
+	for c.Status != Applied && c.Status != Truncated {
+		ch := c.changed
+		if err := s.unlock(); err != nil {
+			return nil, err
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return &commitReply{Outcome: notReady}, nil
+		}
+		s.mu.Lock()
+	}
+	return &commitReply{Outcome: ok}, s.unlock()
+}
+
+// executeHere computes a replica-executed transaction's writes on this
+// replica (Commands.replicaExecute), then applies them as an Apply would.
+// A replica that cannot compute them as every other does leaves the
+// command stable: its progress log fetches the outcome from the others.
+func (s *store) executeHere(id TxnID, txn *Txn, at Timestamp) {
+	var writes Writes
+	var result []byte
+	done := false
+	if re, isRE := s.n.cfg.Agent.(ReplicaExecutor); isRE {
+		var err error
+		writes, result, done, err = re.ExecuteAtReplica(txn, at)
+		done = done && err == nil
+	}
+	s.mu.Lock()
+	c := s.cmds[id]
+	if c == nil {
+		s.mu.Unlock()
+		return
+	}
+	c.computing = false
+	if !done || c.Status != Stable {
+		s.mu.Unlock()
+		return
+	}
+	if writes == nil {
+		writes = Writes{}
+	}
+	c.Status, c.Writes, c.Result = PreApplied, writes, result
+	s.n.metrics.executedHere.Add(1)
+	s.witnessLocked(c, c.writeAt())
+	if err := s.saveLocked(c); err != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.maybeExecuteLocked(c)
+	_ = s.unlock()
 }
 
 // decideHLC accepts, at a ballot, the HLC a transaction's writes carry
@@ -748,6 +866,15 @@ func (s *store) maybeExecuteLocked(c *command) {
 		c.ready, c.blockedOn = true, nil
 		close(c.changed)
 		c.changed = make(chan struct{})
+	}
+	if c.Status == Stable && c.Execute && !c.computing && c.Txn != nil {
+		// Replica-side execution: the writes are computed here.
+		c.computing = true
+		id, txn, at := c.ID, c.Txn, c.writeAt()
+		if !s.n.background(func(context.Context) { s.executeHere(id, txn, at) }) {
+			c.computing = false
+		}
+		return
 	}
 	if c.Status != PreApplied || c.reading > 0 {
 		return

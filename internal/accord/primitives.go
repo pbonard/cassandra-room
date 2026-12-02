@@ -180,6 +180,10 @@ type Txn struct {
 	Ranges []Range `json:"ranges,omitempty"`
 	Read   []byte  `json:"r,omitempty"`
 	Update []byte  `json:"u,omitempty"`
+	// Blind: the transaction reads nothing; its writes follow from its
+	// definition and execution timestamp alone (a blind write), so its
+	// replicas may compute them (ReplicaExecution.BLIND_WRITE).
+	Blind bool `json:"b,omitempty"`
 }
 
 // Deps are, per key, the conflicting transactions a transaction must follow

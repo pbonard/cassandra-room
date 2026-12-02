@@ -285,6 +285,14 @@ once below the durability sync-point bound.
   | **Accepted** | Accepted / AcceptedInvalidate (highest ballot) | Re-proposes that timestamp (or invalidation), with dependencies from the latest phase merged with what replicas witnessed (`LatestDeps`). |
   | **Undecided** | Nothing accepted (`PreAccepted` / `NotDefined`) | Checks whether the fast path was possible (see below). |
 
+  A replica that answers `Truncated` (the transaction is below its
+  redundancy bound) is left out. If another reply has the transaction
+  decided, recovery completes it as above. If not, the bound proves it can
+  never commit: the universal sync point applied at that replica without
+  it, and its barrier refuses it. Recovery then invalidates it. (Taking
+  `Truncated` for "applied everywhere" left such a transaction pre-accepted
+  on its other shards, and every later transaction there waited on it.)
+
   In the **Undecided** branch (no replica in the quorum reported
   `Accepted`, so the slow/medium path never committed), recovery never
   invents a new slow-path timestamp — it either invalidates `T`, waits, or
@@ -329,6 +337,38 @@ once below the durability sync-point bound.
      later timestamp — it keeps `ExecuteAt = T.TxnID` and runs `Accept` →
      `Commit` → `Execute` → `Apply` so every replica executes `T` at
      `T.TxnID`.
+- **Replica-side execution** (`ReplicaExecution.BLIND_WRITE`,
+  `Commands.replicaExecute`): a single-key blind write (`Txn.Blind`: it
+  reads nothing, so its writes follow from its definition and timestamp)
+  is executed by each of its replicas, not by its coordinator.
+  - **When:** on the fast path, if every fast vote was `Ready`
+    (`READY_TO_EXECUTE`): the voter had already applied every dependency it
+    returned, and every write applied on the key has an HLC below the
+    TxnID's. Every earlier write is then a dependency with a final HLC
+    below the TxnID's, so the TxnID's HLC is the write HLC wherever it
+    executes (`HAS_UNIQUE_HLC`): nobody reads, and no round decides it.
+  - **How:** the coordinator commits the decision to a quorum of every shard
+    with that HLC accepted at ballot 0, then sends every replica (pending
+    ones too) `Stable` with `Execute`. Each one computes the writes itself
+    (`ReplicaExecutor.ExecuteAtReplica`) once its dependencies have applied,
+    applies them, and answers. The coordinator answers the client once a
+    quorum of every shard has applied them, then marks the transaction
+    durable as `Persist` does. That is two rounds after the decision
+    instead of three (`StableThenRead`, `DecideUniqueHlc`, `Apply`), and
+    no writes travel.
+  - **The HLC is decided:** the commit quorum accepts it as `DecideUniqueHlc`
+    would, so a recovery adopts it. A replica that already promised a
+    recovery's ballot refuses it (Paxos), and the coordinator yields to the
+    recovery, which then decides the HLC.
+  - **A replica that cannot compute the writes** as every other node does
+    (in the database, one without the schema the transaction was made with)
+    stays `Stable`; its progress log fetches the outcome another replica
+    computed. Every other case (a vote not `Ready`, a slow path, a read)
+    goes the usual way.
+  - **In the database:** plain writes (`mode` write) are blind:
+    `INSERT`/`UPDATE`/`DELETE` without conditions on `full` and
+    `mixed_reads` tables. `system_views.accord_stats` counts
+    `replica_executed` (coordinated) and `executed_here` (as a replica).
 - **Waiting for recovery coordinator** (`awaitOutcome`): a still-alive
   original coordinator that was preempted by a recovery (e.g. while
   slow/paused) or whose attempt went stale polls replicas (`CheckStatus`)
@@ -853,6 +893,16 @@ once below the durability sync-point bound.
 - `internal/accord/partial_test.go`: each replica keeps the dependencies
   of its keys only, and a recovery finding a decision committed at one
   shard recomputes the other shard's dependencies.
+- `internal/accord/replicaexec_test.go`: blind writes executed by each
+  replica, a replica that cannot compute the writes fetching them, and the
+  write HLC refused after a recovery's promise. The simulations run a third
+  of their transactions as blind single-key appends (the no-fault one checks
+  that replicas executed some), and their checks (every replica holds the
+  same list, each acknowledged append once at its timestamp) catch replicas
+  writing at different HLCs. `TestClusterAccordReplicaExecution`
+  (`internal/db`): plain writes to a `full` table.
+- `TestRecoverTruncatedUndecided`: an undecided transaction below one
+  shard's redundancy bound is invalidated.
 - `internal/accord/review_test.go`: recovery across epochs, a `Truncated`
   outcome, and ephemeral reads retried at a newer epoch.
 - `TestTransactionSchemaPinned` (`internal/db`): a table changed under a
@@ -876,7 +926,9 @@ once below the durability sync-point bound.
   snapshot, not one across the range. Sync points are the only range
   transactions; as in Cassandra, `BEGIN TRANSACTION` rejects range reads.
 - **Unported upstream work:** per-shard command stores, `PrivilegedCoordinatorWithDeps`,
-  replica-side execution, and Paxos migration (unnecessary here: Paxos was
+  replica-side execution of transactions that read (`ReplicaExecution.ALL`:
+  it needs a data store that detects reads racing their own writes), and
+  Paxos migration (unnecessary here: Paxos was
   removed).
 - **Transaction results:** the result of a transaction is not paged (a
   transaction executes once, as in Cassandra).

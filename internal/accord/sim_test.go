@@ -159,6 +159,12 @@ func (listAgent) Execute(txn *Txn, executeAt Timestamp, reads map[string][]byte)
 	return w, b, err
 }
 
+// ExecuteAtReplica executes a blind append on a replica.
+func (a listAgent) ExecuteAtReplica(txn *Txn, at Timestamp) (Writes, []byte, bool, error) {
+	w, res, err := a.Execute(txn, at, nil)
+	return w, res, err == nil, err
+}
+
 type simCluster struct {
 	t       *testing.T
 	net     *simNet
@@ -170,10 +176,17 @@ type simCluster struct {
 	cfgBase Config
 	// crashes are the times each node was crashed (under net.mu).
 	crashes map[NodeID][]time.Time
+	// agents, if set, replace a node's listAgent.
+	agents map[NodeID]Agent
 }
 
 func newSimCluster(t *testing.T, nodes, rf, keys int) *simCluster {
-	c := &simCluster{t: t, net: &simNet{nodes: map[NodeID]*Node{}, down: map[NodeID]bool{}, cut: map[[2]NodeID]bool{}, maxWait: time.Millisecond,
+	return newSimClusterWith(t, nodes, rf, keys, nil)
+}
+
+// newSimClusterWith creates a cluster whose nodes use agents where given.
+func newSimClusterWith(t *testing.T, nodes, rf, keys int, agents map[NodeID]Agent) *simCluster {
+	c := &simCluster{agents: agents, t: t, net: &simNet{nodes: map[NodeID]*Node{}, down: map[NodeID]bool{}, cut: map[[2]NodeID]bool{}, maxWait: time.Millisecond,
 		rng: rand.New(rand.NewPCG(simSeed, 1))},
 		stores: map[NodeID]*listStore{}, jours: map[NodeID]*MemJournal{}, rf: rf, crashes: map[NodeID][]time.Time{}}
 	for i := 0; i < nodes; i++ {
@@ -212,7 +225,11 @@ func (c *simCluster) start(i int) {
 	if running {
 		return
 	}
-	n, err := NewNode(Config{ID: id, Transport: &simTransport{net: c.net, from: id}, Data: c.stores[id], Agent: listAgent{},
+	var agent Agent = listAgent{}
+	if a := c.agents[id]; a != nil {
+		agent = a
+	}
+	n, err := NewNode(Config{ID: id, Transport: &simTransport{net: c.net, from: id}, Data: c.stores[id], Agent: agent,
 		Journal: c.jours[id], ProgressInterval: 20 * time.Millisecond, RecoverAfter: 500 * time.Millisecond,
 		RequestTimeout: time.Second, RetainApplied: time.Hour, Alive: c.net.up})
 	require.NoError(c.t, err)
@@ -288,7 +305,17 @@ func (c *simCluster) run(clients, ops int, chaos func(step int)) []*opRecord {
 				}
 				slices.SortFunc(keys, Key.Compare)
 				kind := Write
+				// A third of the transactions are blind single-key appends,
+				// which their replicas execute (replica-side execution).
+				blind := r.IntN(3) == 0
+				if blind {
+					keys = keys[:1]
+					u.Appends[keyString(keys[0])] = v
+				}
 				for i, k := range keys {
+					if blind {
+						break
+					}
 					if i == 0 || r.IntN(2) == 0 {
 						u.Reads = append(u.Reads, k)
 					}
@@ -311,7 +338,7 @@ func (c *simCluster) run(clients, ops int, chaos func(step int)) []*opRecord {
 				coord := live[r.IntN(len(live))]
 				rec := &opRecord{start: time.Now(), coord: coord.ID(), appends: u.Appends, keys: len(keys)}
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				out, err := coord.Coordinate(ctx, &Txn{Kind: kind, Keys: keys, Update: b})
+				out, err := coord.Coordinate(ctx, &Txn{Kind: kind, Keys: keys, Update: b, Blind: blind})
 				cancel()
 				rec.end, rec.err = time.Now(), err
 				if err == nil {
@@ -578,6 +605,16 @@ func testSimNoFaults(t *testing.T) {
 	// Without faults only an overloaded machine (the race detector, every
 	// package's tests at once) makes requests time out.
 	require.Less(t, failed, len(records)/10)
+	// Blind appends were executed by their replicas.
+	var coordinated, executed int64
+	for _, id := range c.ids {
+		st := c.node(slices.Index(c.ids, id)).Stats()
+		coordinated += st.ReplicaExecuted
+		executed += st.ExecutedHere
+	}
+	t.Logf("replica-executed: %d coordinated, %d executions", coordinated, executed)
+	require.Positive(t, coordinated)
+	require.GreaterOrEqual(t, executed, 2*coordinated)
 }
 
 func TestSimDrops(t *testing.T) { simTest(t, testSimDrops) }

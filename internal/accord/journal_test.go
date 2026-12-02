@@ -50,9 +50,9 @@ func randDeps(r *rand.Rand) Deps {
 func randCommand(r *rand.Rand) *Command {
 	c := &Command{ID: randID(r), Status: Status(r.IntN(10)), Promised: randTS(r), Accepted: randTS(r), ExecuteAt: randTS(r),
 		UniqueHLC: r.Int64N(100), HLCBallot: randTS(r), Deps: randDeps(r), LocalDeps: randDeps(r), FastVote: r.IntN(2) == 0,
-		Result: randBytes(r), Durable: r.IntN(2) == 0, Redundant: r.IntN(2) == 0, Bootstrap: r.IntN(2) == 0, SyncedEpoch: r.Int64N(3)}
+		Result: randBytes(r), Execute: r.IntN(2) == 0, Durable: r.IntN(2) == 0, Redundant: r.IntN(2) == 0, Bootstrap: r.IntN(2) == 0, SyncedEpoch: r.Int64N(3)}
 	if r.IntN(2) == 0 {
-		c.Txn = &Txn{Kind: Kind(r.IntN(3)), Read: randBytes(r), Update: randBytes(r)}
+		c.Txn = &Txn{Kind: Kind(r.IntN(3)), Read: randBytes(r), Update: randBytes(r), Blind: r.IntN(2) == 0}
 		for range r.IntN(3) {
 			c.Txn.Keys = append(c.Txn.Keys, Key{Token: r.Int64(), ID: "t" + fmt.Sprint(r.IntN(9))})
 			c.Txn.Ranges = append(c.Txn.Ranges, Range{Prefix: "p", Lo: -r.Int64N(9), Hi: r.Int64N(9)})

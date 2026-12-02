@@ -613,6 +613,17 @@ type accordAgent struct{ d *DB }
 
 // Execute checks the conditions against the rows read and computes the
 // writes, timestamped with the execution timestamp.
+// ExecuteAtReplica computes a plain write's mutations on a replica
+// (replica-side execution). Only with the schema the transaction was made
+// with: a replica without it fetches the outcome another computed.
+func (a accordAgent) ExecuteAtReplica(txn *accord.Txn, executeAt accord.Timestamp) (accord.Writes, []byte, bool, error) {
+	if _, changed, err := a.d.pinnedSchema(txn); err != nil || changed {
+		return nil, nil, false, err
+	}
+	w, res, err := a.Execute(txn, executeAt, nil)
+	return w, res, err == nil, err
+}
+
 func (a accordAgent) Execute(txn *accord.Txn, executeAt accord.Timestamp, reads map[string][]byte) (accord.Writes, []byte, error) {
 	// The outcome is decided from the reads: a replica whose table changed
 	// read nothing, and the transaction writes nothing.
@@ -821,7 +832,8 @@ func (p *proxy) accordCoordinate(u *accordUpdate, keys []accord.Key, kind accord
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*p.opts.WriteTimeout)
 	defer cancel()
-	out, err := p.accord.Coordinate(ctx, &accord.Txn{Kind: kind, Keys: keys, Update: b})
+	// Plain writes read nothing: their replicas may execute them.
+	out, err := p.accord.Coordinate(ctx, &accord.Txn{Kind: kind, Keys: keys, Update: b, Blind: u.Mode == "write"})
 	switch {
 	case errors.Is(err, accord.ErrTimeout), errors.Is(err, accord.ErrInvalidated):
 		if kind == accord.Read {
@@ -1149,7 +1161,8 @@ func accordStatRows(d *DB) []map[string][]byte {
 		{"recoveries", st.Recoveries}, {"invalidations", st.Invalidations}, {"ephemeral_reads", st.EphemeralReads},
 		{"range_reads", st.RangeReads}, {"sync_points", st.SyncPoints}, {"durability_rounds", st.DurabilityRounds},
 		{"preempted", st.Preempted}, {"stale_epoch_or_barrier", st.Stale}, {"timeouts", st.Timeouts},
-		{"majority_rounds", st.MajorityRounds}, {"journal_errors", st.JournalErrors}, {"persist_shed", st.PersistShed},
+		{"majority_rounds", st.MajorityRounds}, {"journal_errors", st.JournalErrors},
+		{"replica_executed", st.ReplicaExecuted}, {"executed_here", st.ExecutedHere}, {"persist_shed", st.PersistShed},
 		{"epoch_syncs", st.EpochSyncs},
 		{"commands", int64(st.Commands)}, {"keys", int64(st.Keys)}, {"barriers", int64(st.Barriers)},
 		{"redundant_bounds", int64(st.Redundant)}, {"bootstrapped_ranges", int64(st.Bootstrapped)}, {"late_owned", st.LateOwned}, {"epoch", st.Epoch}, {"synced_epoch", st.SyncedEpoch},

@@ -177,7 +177,11 @@ func (e *encoder) txn(t *Txn) {
 		return
 	}
 	e.bool(true)
-	e.uvarint(uint64(t.Kind))
+	k := uint64(t.Kind) << 1
+	if t.Blind {
+		k |= 1
+	}
+	e.uvarint(k)
 	e.keys(t.Keys)
 	e.uvarint(uint64(len(t.Ranges)))
 	for _, r := range t.Ranges {
@@ -208,6 +212,7 @@ const (
 	fSyncedEpoch
 	// fScope: Scope is set (nil and empty differ: nil covers every key).
 	fScope
+	fExecute
 )
 
 func (e *encoder) command(c *Command) {
@@ -235,6 +240,7 @@ func (e *encoder) command(c *Command) {
 	set(fBounds, len(c.Bounds) > 0)
 	set(fSyncedEpoch, c.SyncedEpoch != 0)
 	set(fScope, c.Scope != nil)
+	set(fExecute, c.Execute)
 	e.txnID(c.ID)
 	e.uvarint(uint64(c.Status))
 	e.uvarint(f)
@@ -438,7 +444,8 @@ func (d *decoder) txn() *Txn {
 	if !d.bool() {
 		return nil
 	}
-	t := &Txn{Kind: Kind(d.uvarint()), Keys: d.keys()}
+	k := d.uvarint()
+	t := &Txn{Kind: Kind(k >> 1), Blind: k&1 != 0, Keys: d.keys()}
 	if n := d.count(); n > 0 {
 		t.Ranges = make([]Range, n)
 		for i := range t.Ranges {
@@ -481,6 +488,7 @@ func (d *decoder) command() *Command {
 		c.LocalDeps = d.deps()
 	}
 	c.FastVote = f&fFastVote != 0
+	c.Execute = f&fExecute != 0
 	if f&fWrites != 0 {
 		n := d.count()
 		c.Writes = make(Writes, n)

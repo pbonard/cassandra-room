@@ -178,6 +178,9 @@ func (n *Node) coordinate(ctx context.Context, id TxnID, txn *Txn) ([]byte, erro
 			return nil, errPreempted
 		}
 		n.metrics.fastPath.Add(1)
+		if n.replicaExecutable(txn, oks) {
+			return n.executeAtReplicas(ctx, id, txn, deps)
+		}
 		return n.execute(ctx, Ballot{}, id, txn, id.Timestamp, deps)
 	}
 	if medium.done() && !id.Privileged {
@@ -197,6 +200,86 @@ func (n *Node) coordinate(ctx context.Context, id TxnID, txn *Txn) ([]byte, erro
 	}
 	n.metrics.slowPath.Add(1)
 	return n.propose(ctx, Ballot{}, id, txn, executeAt, deps, false)
+}
+
+// replicaExecutable reports whether a transaction decided on the fast path
+// executes on its replicas (ReplicaExecution.BLIND_WRITE): a single-key
+// blind write, every fast vote of which was Ready. Every dependency then
+// applied at some voter, below the TxnID's HLC, so no write before it has a
+// higher HLC, and the TxnID's is its write HLC wherever it executes: no
+// replica reads, and no round decides the HLC.
+func (n *Node) replicaExecutable(txn *Txn, oks map[NodeID]*preAcceptReply) bool {
+	if n.cfg.NoReplicaExecution || !txn.Blind || txn.Kind != Write || len(txn.Keys) != 1 {
+		return false
+	}
+	if _, isRE := n.cfg.Agent.(ReplicaExecutor); !isRE {
+		return false
+	}
+	for _, r := range oks {
+		if r.FastVote && !r.Ready {
+			return false
+		}
+	}
+	return true
+}
+
+// executeAtReplicas executes a transaction on its replicas (Commands'
+// replicaExecute, with ExecuteFlags READY_TO_EXECUTE and HAS_UNIQUE_HLC):
+// the decision and its write HLC, the TxnID's, are committed to a quorum of
+// every shard (a recovery adopts that HLC, as one DecideUniqueHlc decided),
+// then every replica is sent Stable with Execute: it computes the writes
+// itself once its dependencies applied, applies them, and answers. The
+// coordinator answers the client once a quorum of every shard applied them.
+// That saves the read, DecideUniqueHlc and Apply rounds.
+func (n *Node) executeAtReplicas(ctx context.Context, id TxnID, txn *Txn, deps Deps) ([]byte, error) {
+	executeAt := id.Timestamp
+	_, result, done, err := n.cfg.Agent.(ReplicaExecutor).ExecuteAtReplica(txn, executeAt)
+	if err != nil || !done {
+		// This node cannot compute it as the replicas would: the usual way.
+		return n.execute(ctx, Ballot{}, id, txn, executeAt, deps)
+	}
+	ts := n.phaseTopologies(txn.Keys, id.Epoch, executeAt.Epoch)
+	partial := n.partialFor(txn.Keys, id, executeAt, deps)
+	commit := func(to NodeID, execute bool) *commitReq {
+		d, scope := partial(to)
+		return &commitReq{ID: id, ExecuteAt: executeAt, Deps: d, Scope: scope, Txn: txn, Keys: txn.Keys,
+			Stable: execute, UniqueHLC: executeAt.HLC, Execute: execute}
+	}
+	nodes := ts.nodes()
+	ch := broadcast[commitReply](ctx, n, nodes, mCommit, func(to NodeID) any { return commit(to, false) })
+	tr := newTracker(ts, (*Shard).slowQuorum)
+	for i := 0; i < len(nodes) && !tr.done(); i++ {
+		var r response[commitReply]
+		select {
+		case r = <-ch:
+		case <-ctx.Done():
+			return nil, ErrTimeout
+		}
+		switch {
+		case r.err != nil:
+			tr.failure(r.from)
+		case r.reply.Outcome == rejectedBallot:
+			// A recovery promised a higher ballot there before the HLC was
+			// accepted: the recovery decides the HLC.
+			return nil, errPreempted
+		case r.reply.Outcome != ok:
+			tr.failure(r.from)
+		default:
+			tr.success(r.from)
+		}
+		if tr.impossible() {
+			return nil, ErrTimeout
+		}
+	}
+	if !tr.done() {
+		return nil, ErrTimeout
+	}
+	ats, err := n.applyTopologies(ctx, txn.Keys, id, executeAt)
+	if err != nil {
+		return nil, err
+	}
+	n.metrics.replicaExecuted.Add(1)
+	return result, n.persistWith(ctx, ats, id, mCommit, func(to NodeID) any { return commit(to, true) })
 }
 
 // fastQuorumOf returns the fast quorum size of each shard for a
@@ -550,9 +633,19 @@ func (n *Node) persist(ctx context.Context, ts *Topologies, id TxnID, txn *Txn, 
 		d, scope := partial(to)
 		return &applyReq{ID: id, ExecuteAt: executeAt, UniqueHLC: uniqueHLC, Deps: d, Scope: scope, Txn: txn, Writes: writes, Result: result}
 	}
+	return n.persistWith(ctx, ts, id, mApply, reqFor)
+}
+
+// persistWith sends every replica a request that it answers once it
+// applied the transaction (an Apply, or a replica-executed Stable),
+// returning once a quorum of every shard has; the rest continues in the
+// background, and once every replica has applied it they are told it is
+// durable.
+func (n *Node) persistWith(ctx context.Context, ts *Topologies, id TxnID, t msgType, reqFor func(NodeID) any) error {
 	nodes := ts.applyNodes()
-	// Not ctx: the replies are awaited after this returns (below).
-	ch := broadcast[applyReply](n.ctx, n, nodes, mApply, reqFor)
+	// Not ctx: the replies are awaited after this returns (below). Replies
+	// of either kind decode as applyReply (only Outcome is read).
+	ch := broadcast[applyReply](n.ctx, n, nodes, t, reqFor)
 	tr := newTracker(ts, (*Shard).slowQuorum)
 	got := 0
 	for ; got < len(nodes) && !tr.done(); got++ {
@@ -607,7 +700,7 @@ func (n *Node) persist(ctx context.Context, ts *Topologies, id TxnID, txn *Txn, 
 			for _, to := range nodes {
 				if !applied[to] {
 					var rep applyReply
-					if err := n.send(ctx, to, mApply, reqFor(to), &rep); err == nil && rep.Outcome == ok {
+					if err := n.send(ctx, to, t, reqFor(to), &rep); err == nil && rep.Outcome == ok {
 						applied[to] = true
 					}
 				}
