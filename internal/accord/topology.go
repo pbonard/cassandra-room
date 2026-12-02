@@ -135,11 +135,18 @@ type tracker struct {
 	members map[NodeID][]int
 }
 
+// newTracker creates a multi-shard, multi-epoch quorum counter over ts.
+// quorum computes the required count per shard (e.g. slow, fast, or
+// privileged fast quorum), and success/failure credits a node in every
+// shard it belongs to.
 func newTracker(ts *Topologies, quorum func(*Shard) int) *tracker {
 	t := &tracker{shards: ts.Shards, quorum: quorum, members: map[NodeID][]int{}}
 	for i, s := range ts.Shards {
 		t.ok = append(t.ok, map[NodeID]bool{})
 		t.failed = append(t.failed, map[NodeID]bool{})
+		// Index by slice position i (not epoch), because a single epoch
+		// can contain multiple shards (one per key group); i uniquely
+		// identifies each (epoch, shard) and directly indexes t.shards/ok/failed.
 		for _, n := range s.Nodes {
 			t.members[n] = append(t.members[n], i)
 		}

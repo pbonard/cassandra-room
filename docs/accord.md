@@ -166,7 +166,7 @@ once below the durability sync-point bound.
     `T2 (200)` committed on quorum `{n1, n2}` with `D1 = [T1 (100)]`, the
     coordinator crashes after `n1` reads, and a recovery on `{n2, n3}`
     discovers another conflicting transaction `T3` on `n3` and produces
-    `D2 = [T1 (100), T3]`. `T3` can never execute before `200` (say at
+    `D2 = [T1 (100), T3]`. `T3` can never execute before `200` (say at  
     `150`):
     1. *Before `T2`:* if `T3` had already committed at `150`, its 2-of-3
        quorum would have intersected `{n1, n2}`, so `T3` would already be
@@ -329,7 +329,7 @@ once below the durability sync-point bound.
      later timestamp — it keeps `ExecuteAt = T.TxnID` and runs `Accept` →
      `Commit` → `Execute` → `Apply` so every replica executes `T` at
      `T.TxnID`.
-- **Waiting for another coordinator** (`awaitOutcome`): a still-alive
+- **Waiting for recovery coordinator** (`awaitOutcome`): a still-alive
   original coordinator that was preempted by a recovery (e.g. while
   slow/paused) or whose attempt went stale polls replicas (`CheckStatus`)
   for the outcome so it can return the result to its waiting client. Once
@@ -358,48 +358,78 @@ once below the durability sync-point bound.
 
   It first fetches the outcome from other replicas (`FetchData`,
   `Propagate`), and recovers the transaction when nobody has finished it.
-  It is a timer queue, as in accord: each command is queued at the time it
-  next needs looking at (its stall, its truncation after `RetainApplied`,
-  or its tombstone's expiry), and requeued whenever it changes. A tick
+  It is implemented as a min-heap timer queue: each command is scheduled
+  for its next deadline (`dueAt`) — a stall check (`RecoverAfter`,
+  default 2 s), truncation (`RetainApplied`, default 1 min after becoming
+  `Applied` and `Durable`), or tombstone deletion (`TombstoneRetention`,
+  default 10 min) — and is re-scheduled with a new `dueAt` whenever its
+  status changes (outdated heap entries are skipped when popped). A tick
   (every `ProgressInterval`) looks only at the commands due, never at
-  every command the node keeps. A stall that waits on a live coordinator
-  is looked at again every tenth of `RecoverAfter`, as it is due sooner
-  once that coordinator goes down. The sweeps that depend on the
-  redundancy and majority bounds (forgetting records, dropping local
-  dependencies) run when those bounds move, as accord cleans up when
-  `RedundantBefore` changes.
+  every command the node keeps. While a command's coordinator is still
+  alive (which normally waits the full `RecoverAfter` = 2 s), the queue
+  still rechecks it every `RecoverAfter / 10` (200 ms) so that if the
+  coordinator goes down, recovery triggers after 200 ms instead of
+  waiting out the full 2 s. Cleanup sweeps based on durability bounds —
+  deleting applied/invalidated records below the universal redundancy
+  bound (`RedundantBefore`), and dropping local dependency lists below the
+  majority bound (`MajorityDurable`) — do not run on every 100 ms tick;
+  they run only when those bounds actually advance (e.g. when a durability
+  round finishes, default every 30 s).
 - **Ephemeral reads** (`CoordinateEphemeralRead`): a single-key read-only
   transaction is not committed or journaled.
   1. A quorum of every shard reports the writes on the key that are not yet
      applied at every replica.
   2. One replica waits until those have applied there, then reads.
 
-  Every write acknowledged before the read started is applied at a quorum,
-  and the dependency quorum intersects it. Reads of several keys use the
-  whole protocol, so that they form one snapshot.
-- **Epochs** (`Topologies`): each phase needs a quorum of every shard of
-  every epoch from the TxnID's (or the oldest epoch not yet synchronised)
-  to the execution timestamp's.
-  - **Newer epochs:** an Accept therefore also reaches the replicas of a
-    newer epoch and their dependencies (CASSANDRA-18365). A replica that
-    knows a newer epoch doesn't vote for the fast path of an older one.
-  - **Synchronisation:** older epochs leave the quorums only once no
-    transaction of theirs can still be in progress: a leader runs sync
-    points over the ranges that changed, then tells every node the epoch is
-    synchronised (see "Epoch synchronisation" below).
-  - **Stale epochs:** a replica refuses a new transaction from an epoch
-    before that (`StaleTopology`). The coordinator then recovers it (so it
-    never executes) and retries in the newer epoch.
-  - **Unknown epochs:** a replica sent a message of an epoch it does not
-    know yet (the transaction's id, or its execution timestamp) waits for
-    it, and asks the sender for the metadata (`FetchEpoch`); a coordinator
-    waits likewise before it proposes, executes or applies at an epoch a
-    replica proposed. A replica never executes a transaction before it
-    knows both epochs. Which keys a replica owns for a transaction depends
-    on the epochs the transaction spans. Previously, if a replica fell
-    back to an older epoch it already knew, it didn't yet realize it was a
-    pending replica for a moving key—so it applied the transaction without
-    that key and permanently lost that key's write once it caught up.
+  **Why it never misses an acknowledged write:** any write that already
+  returned `"OK"` was applied at a majority (e.g. `{n1, n2}` of 3), and
+  Step 1 asks a majority (e.g. `{n2, n3}`) for writes not yet applied
+  everywhere. Because two majorities always overlap on at least one
+  replica (`n2`), either that write is already durable on all 3 replicas
+  or `n2` reports it so Step 2 waits for it before reading.
+
+  **Why multi-key reads cannot be ephemeral:** without a shared
+  `ExecuteAt` timestamp across keys, a read of `{acc_1, acc_2}` during a
+  transfer could see `acc_1` after the transfer and `acc_2` before it (a
+  torn snapshot). Multi-key reads therefore run the full Accord protocol
+  so all keys are read at one consistent snapshot.
+- **Epochs** (`Topologies`): an **epoch** is a cluster-wide version number
+  (`1, 2, 3, ...`) that increments whenever the topology or schema changes
+  (e.g. Epoch 1 owns `keyA` on `{n1, n2, n3}`; in Epoch 2, `n4` replaces
+  `n3` so `keyA` is on `{n1, n2, n4}`). Every `TxnID` (e.g. `{Epoch: 1, HLC: ..., Node: "n1", Kind: Write}`) 
+  embeds the epoch when the transaction started (`TxnID.Epoch`), and `ExecuteAt`
+  carries the epoch when it executes (`ExecuteAt.Epoch`). Each protocol
+  phase needs a quorum in **every epoch** from `TxnID.Epoch` (or the oldest
+  unsynchronised epoch) through `ExecuteAt.Epoch`: the coordinator sends to
+  the union `{n1, n2, n3, n4}` and waits until **both** `{n1, n2, n3}` and
+  `{n1, n2, n4}` have a majority (`{n1, n2}` passes; `{n1, n3}` or
+  `{n1, n4}` alone is not enough). Even a transaction starting in Epoch 2
+  still includes Epoch 1 until Epoch 1 is synchronised — Epoch 1 cannot be
+  retired instantly because nodes learn about Epoch 2 at slightly different
+  times, so an Epoch-1 transaction on `{n2, n3}` and an Epoch-2 transaction
+  on `{n1, n4}` would otherwise not overlap at all (keeping Epoch 1 in
+  quorums lets Epoch-2 traffic keep running without pausing the cluster).
+  - **Synchronisation:** older epochs are safely retired once no
+    transaction of theirs can still be in progress: the epoch-sync leader
+    (the live normal node with the lowest address up to date on metadata,
+    `Config.IsLeader`) runs an exclusive sync point over the changed
+    ranges (placing a barrier that refuses new Epoch-1 transactions and
+    waiting for in-flight ones to finish), then tells every node the epoch
+    is synchronised (see "Epoch synchronisation" below).
+  - **Epoch mismatches (ahead vs. behind):** when a receiver's epoch
+    differs from a message's epoch (`TxnID.Epoch` or `ExecuteAt.Epoch`):
+
+    | Case | Receiver | Message | Status of Epoch 1 | What happens |
+    | --- | --- | --- | --- | --- |
+    | **Newer epoch** *(ahead, old epoch still active)* | Epoch 2 | Epoch 1 | Not yet synchronised | Refuses `FastVote` and proposes an Epoch-2 timestamp; if `T` takes the slow path at Epoch 2, `Accept` spans Epochs 1..2 so it also reaches `n4` and picks up `n4`'s dependencies. |
+    | **Stale epoch** *(ahead, old epoch retired)* | Epoch 2 | Epoch 1 | Already synchronised | Refuses the new transaction (`StaleTopology`); coordinator recovers/invalidates it and retries with a new `TxnID` in Epoch 2. |
+    | **Unknown epoch** *(behind)* | Epoch 1 | Epoch 2 | — | Waits and asks the sender for Epoch 2 (`FetchEpoch`) before processing or executing (a coordinator waits likewise before proposing/executing/applying at a replica-proposed epoch). |
+
+    A replica never executes a transaction before it knows both
+    `TxnID.Epoch` and `ExecuteAt.Epoch` — which keys a replica owns
+    depends on the epochs the transaction spans, so falling back to an
+    older epoch would miss keys the replica is a pending replica for and
+    permanently lose their writes.
   - **HLC order:** `ExecuteAt` (`{Epoch, HLC, Node}`) decides the order
     transactions execute in, while Cassandra cells only store a single
     `int64` HLC (no epoch or node). So writes use a separate cell
