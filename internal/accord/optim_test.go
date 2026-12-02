@@ -24,12 +24,10 @@ func TestPrivilegedFastPath(t *testing.T) {
 	var res listResult
 	require.NoError(t, json.Unmarshal(out, &res))
 	n := c.node(0)
-	n.s.mu.Lock()
 	var id TxnID
-	for cid := range n.s.cmds {
+	for cid := range n.st(k).cmds {
 		id = cid
 	}
-	n.s.mu.Unlock()
 	require.True(t, id.Privileged)
 	require.Equal(t, id.Timestamp, res.ExecuteAt, "the fast path with 2 of 3 replicas")
 }
@@ -105,9 +103,7 @@ func TestForgetTombstones(t *testing.T) {
 	require.Eventually(t, func() bool {
 		for i := 0; i < 3; i++ {
 			n := c.node(i)
-			n.s.mu.Lock()
-			left := len(n.s.cmds)
-			n.s.mu.Unlock()
+			left := n.cmdCount()
 			if left > 0 {
 				return false
 			}
@@ -330,7 +326,9 @@ func TestRangeIndex(t *testing.T) {
 		require.True(t, ok)
 		require.True(t, k.Token >= -3 && k.Token <= 4 && k.ID == "ak", ks)
 	}
-	require.True(t, slices.IsSortedFunc(n.s.sorted, func(a, b *cfk) int { return a.key.Compare(b.key) }))
+	for _, s := range n.s.all {
+		require.True(t, slices.IsSortedFunc(s.sorted, func(a, b *cfk) int { return a.key.Compare(b.key) }))
+	}
 }
 
 // TestPrivilegedRestrictions follows cassandra-accord fc4a769: no

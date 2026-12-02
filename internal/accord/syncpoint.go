@@ -89,7 +89,7 @@ func (s *store) syncOwnedLocked(c *command) {
 			keys = append(keys, k)
 		}
 	}
-	c.owned = s.n.owned(keys, 0)
+	c.owned = s.mine(s.n.owned(keys, 0))
 	if c.owned == nil {
 		c.owned = []Key{}
 	}
@@ -517,10 +517,10 @@ func (s *store) setBootstrapped(pts BootstrapPoints) error {
 	}
 	// One fixed id (no real command has it), so the record replaces any
 	// earlier bootstrap record.
-	rec := &Command{ID: bootstrapRecordID, Bootstrap: true, Bounds: slices.Clone(s.bootstrapped)}
+	rec := &Command{ID: bootstrapRecordID, Store: s.idx, Bootstrap: true, Bounds: slices.Clone(s.bootstrapped)}
 	s.bootstrapRec = rec
 	if s.gc != nil {
-		s.lastSeq = s.gc.enqueue(Record{ID: rec.ID, Data: encodeCommand(rec)})
+		s.lastSeq = s.gc.enqueue(Record{ID: rec.ID, Store: s.idx, Data: encodeCommand(rec)})
 		return s.unlock()
 	}
 	err := s.n.cfg.Journal.Append(rec)
@@ -570,7 +570,7 @@ func (s *store) adoptRedundant(id TxnID, bs []bound) bool {
 		}
 	}
 	s.forgetLocked()
-	if c := s.cmds[id]; c != nil && !c.Status.decided() && c.Status != Invalidated && c.Status != Truncated && len(s.n.owned(c.Keys, c.ID.Epoch)) == 0 {
+	if c := s.cmds[id]; c != nil && !c.Status.decided() && c.Status != Invalidated && c.Status != Truncated && len(s.mine(s.n.owned(c.Keys, c.ID.Epoch))) == 0 {
 		// Known here without owning its keys (seen as a dependency or
 		// through a recovery): nothing to keep; it either never committed
 		// or is durable at its replicas.

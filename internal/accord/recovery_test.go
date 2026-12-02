@@ -24,14 +24,8 @@ func (c *simCluster) node(i int) *Node {
 }
 
 func (c *simCluster) status(i int, id TxnID) (Status, Timestamp) {
-	n := c.node(i)
-	n.s.mu.Lock()
-	defer n.s.mu.Unlock()
-	cmd := n.s.cmds[id]
-	if cmd == nil {
-		return NotDefined, Timestamp{}
-	}
-	return cmd.Status, cmd.ExecuteAt
+	st, at, _ := c.node(i).cmdStatus(id)
+	return st, at
 }
 
 // TestRecoverFastPathCommit: the coordinator took the fast path and
@@ -170,9 +164,7 @@ func TestUndurableRepersisted(t *testing.T) {
 		}
 		for i := range c.ids {
 			n := c.node(i)
-			n.s.mu.Lock()
-			durable := n.s.cmds[id].Durable
-			n.s.mu.Unlock()
+			durable := n.durableEverywhere(id)
 			require.True(t, durable, "%s knows it durable", c.ids[i])
 		}
 	})

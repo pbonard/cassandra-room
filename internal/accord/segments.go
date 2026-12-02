@@ -44,7 +44,7 @@ type SegmentJournal struct {
 	mu       sync.Mutex
 	segs     map[segName]*segment
 	active   *segment
-	index    map[TxnID]recLoc
+	index    map[recKey]recLoc
 	closed   bool
 	compact  bool
 	compactC *sync.Cond
@@ -91,8 +91,12 @@ type recLoc struct {
 }
 
 const (
+	// recPut and recDelete are records of store 0 (the first format);
+	// recPutIn and recDeleteIn name their command store.
 	recPut byte = iota
 	recDelete
+	recPutIn
+	recDeleteIn
 	frameHeader = 8
 	// DefaultSegmentSize is the size past which a segment is sealed.
 	DefaultSegmentSize = 32 << 20
@@ -117,7 +121,7 @@ func OpenSegmentJournal(fs vfs.FS, dir string, segmentSize int64) (*SegmentJourn
 			return nil, err
 		}
 	}
-	j := &SegmentJournal{fs: fs, dir: dir, segmentSize: segmentSize, segs: map[segName]*segment{}, index: map[TxnID]recLoc{}}
+	j := &SegmentJournal{fs: fs, dir: dir, segmentSize: segmentSize, segs: map[segName]*segment{}, index: map[recKey]recLoc{}}
 	j.compactC = sync.NewCond(&j.mu)
 	names, err := fs.List(dir)
 	if err != nil {
@@ -188,8 +192,8 @@ func (j *SegmentJournal) replaySegment(n segName, last bool) error {
 					return err
 				}
 				if crc32.Checksum(payload, crcTable) == binary.BigEndian.Uint32(hdr[4:]) {
-					if id, kind, _, err := decodeRecordHead(payload); err == nil {
-						j.indexLocked(id, recLoc{seg: n, off: off, n: frameHeader + plen, del: kind == recDelete})
+					if key, del, _, err := decodeRecordHead(payload); err == nil {
+						j.indexLocked(key, recLoc{seg: n, off: off, n: frameHeader + plen, del: del})
 						ok = true
 						off += frameHeader + plen
 					}
@@ -261,7 +265,7 @@ func (j *SegmentJournal) syncDir() error {
 }
 
 // indexLocked points a command at its latest record.
-func (j *SegmentJournal) indexLocked(id TxnID, l recLoc) {
+func (j *SegmentJournal) indexLocked(id recKey, l recLoc) {
 	if old, ok := j.index[id]; ok && !old.del {
 		if s := j.segs[old.seg]; s != nil {
 			s.live -= old.n
@@ -289,14 +293,15 @@ func (j *SegmentJournal) startSegment(n segName) error {
 }
 
 // appendRecord frames a record.
-func appendRecord(buf []byte, id TxnID, data []byte) []byte {
+func appendRecord(buf []byte, store int, id TxnID, data []byte) []byte {
 	start := len(buf)
 	buf = append(buf, make([]byte, frameHeader)...)
-	kind := recPut
+	kind := recPutIn
 	if data == nil {
-		kind = recDelete
+		kind = recDeleteIn
 	}
 	buf = append(buf, kind)
+	buf = binary.AppendUvarint(buf, uint64(store))
 	buf = binary.AppendVarint(buf, id.Epoch)
 	buf = binary.AppendVarint(buf, id.HLC)
 	buf = appendBytes(buf, []byte(id.Node))
@@ -312,13 +317,17 @@ func appendRecord(buf []byte, id TxnID, data []byte) []byte {
 	return buf
 }
 
-// decodeRecordHead decodes a payload's kind and id, and returns the
-// encoded command after them.
-func decodeRecordHead(p []byte) (TxnID, byte, []byte, error) {
-	if len(p) == 0 || p[0] > recDelete {
-		return TxnID{}, 0, nil, errCorrupt
+// decodeRecordHead decodes a payload's command store and id, whether it
+// deletes the command, and returns the encoded command after them.
+func decodeRecordHead(p []byte) (recKey, bool, []byte, error) {
+	if len(p) == 0 || p[0] > recDeleteIn {
+		return recKey{}, false, nil, errCorrupt
 	}
 	d := &decoder{b: p[1:]}
+	store := 0
+	if p[0] >= recPutIn {
+		store = int(d.uvarint())
+	}
 	var id TxnID
 	id.Epoch = d.varint()
 	id.HLC = d.varint()
@@ -326,9 +335,9 @@ func decodeRecordHead(p []byte) (TxnID, byte, []byte, error) {
 	k := d.uvarint()
 	id.Kind, id.Privileged = Kind(k>>1), k&1 != 0
 	if d.err != nil {
-		return TxnID{}, 0, nil, errCorrupt
+		return recKey{}, false, nil, errCorrupt
 	}
-	return id, p[0], d.b, nil
+	return recKey{store, id}, p[0] == recDelete || p[0] == recDeleteIn, d.b, nil
 }
 
 // AppendBatch writes records (nil Data deletes a command) with one sync.
@@ -340,7 +349,7 @@ func (j *SegmentJournal) AppendBatch(recs []Record) error {
 	offs := make([]int64, len(recs)+1)
 	for i, r := range recs {
 		offs[i] = int64(len(buf))
-		buf = appendRecord(buf, r.ID, r.Data)
+		buf = appendRecord(buf, r.Store, r.ID, r.Data)
 	}
 	offs[len(recs)] = int64(len(buf))
 	j.mu.Lock()
@@ -358,7 +367,7 @@ func (j *SegmentJournal) AppendBatch(recs []Record) error {
 	base := s.size
 	s.size += int64(len(buf))
 	for i, r := range recs {
-		j.indexLocked(r.ID, recLoc{seg: s.name, off: base + offs[i], n: offs[i+1] - offs[i], del: r.Data == nil})
+		j.indexLocked(recKey{r.Store, r.ID}, recLoc{seg: s.name, off: base + offs[i], n: offs[i+1] - offs[i], del: r.Data == nil})
 	}
 	if s.size >= j.segmentSize {
 		if err := j.startSegment(segName{id: s.name.id + 1}); err != nil {
@@ -446,7 +455,7 @@ func (j *SegmentJournal) CompactNow() error {
 // one, then removes those segments.
 func (j *SegmentJournal) compactSealed() error {
 	type entry struct {
-		id  TxnID
+		id  recKey
 		loc recLoc
 	}
 	j.mu.Lock()
@@ -552,11 +561,11 @@ func (j *SegmentJournal) compactSealed() error {
 }
 
 func (j *SegmentJournal) Append(c *Command) error {
-	return j.AppendBatch([]Record{{ID: c.ID, Data: encodeCommand(c)}})
+	return j.AppendBatch([]Record{{ID: c.ID, Store: c.Store, Data: encodeCommand(c)}})
 }
 
-func (j *SegmentJournal) Delete(id TxnID) error {
-	return j.AppendBatch([]Record{{ID: id}})
+func (j *SegmentJournal) Delete(store int, id TxnID) error {
+	return j.AppendBatch([]Record{{ID: id, Store: store}})
 }
 
 // Load returns the latest record of every command.
@@ -565,7 +574,7 @@ func (j *SegmentJournal) Load() ([]*Command, error) {
 	defer j.mu.Unlock()
 	out := make([]*Command, 0, len(j.index))
 	var buf []byte
-	for _, l := range j.index {
+	for key, l := range j.index {
 		if l.del {
 			continue
 		}
@@ -581,6 +590,7 @@ func (j *SegmentJournal) Load() ([]*Command, error) {
 		if err != nil {
 			return nil, err
 		}
+		c.Store = key.store
 		out = append(out, c)
 	}
 	return out, nil

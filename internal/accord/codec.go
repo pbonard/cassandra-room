@@ -213,6 +213,8 @@ const (
 	// fScope: Scope is set (nil and empty differ: nil covers every key).
 	fScope
 	fExecute
+	fStore
+	fStores
 )
 
 func (e *encoder) command(c *Command) {
@@ -241,6 +243,8 @@ func (e *encoder) command(c *Command) {
 	set(fSyncedEpoch, c.SyncedEpoch != 0)
 	set(fScope, c.Scope != nil)
 	set(fExecute, c.Execute)
+	set(fStore, c.Store != 0)
+	set(fStores, c.Stores != 0)
 	e.txnID(c.ID)
 	e.uvarint(uint64(c.Status))
 	e.uvarint(f)
@@ -299,6 +303,12 @@ func (e *encoder) command(c *Command) {
 	}
 	if f&fScope != 0 {
 		e.keys(c.Scope)
+	}
+	if f&fStore != 0 {
+		e.uvarint(uint64(c.Store))
+	}
+	if f&fStores != 0 {
+		e.uvarint(uint64(c.Stores))
 	}
 }
 
@@ -517,6 +527,12 @@ func (d *decoder) command() *Command {
 		if c.Scope = d.keys(); c.Scope == nil {
 			c.Scope = []Key{}
 		}
+	}
+	if f&fStore != 0 {
+		c.Store = int(d.uvarint())
+	}
+	if f&fStores != 0 {
+		c.Stores = int(d.uvarint())
 	}
 	return c
 }

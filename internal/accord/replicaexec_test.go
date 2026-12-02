@@ -77,7 +77,7 @@ func TestReplicaExecution(t *testing.T) {
 // itself stays stable, and its progress log fetches the outcome another
 // replica computed.
 func TestReplicaExecutionDeclined(t *testing.T) {
-	c := newSimClusterWith(t, 3, 3, 1, map[NodeID]Agent{"n2": decliningAgent{}})
+	c := newSimClusterWith(t, 3, 3, 1, map[NodeID]Agent{"n2": decliningAgent{}}, simCommandStores)
 	k := c.keys[0]
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

@@ -8,21 +8,22 @@ import (
 // every change is appended before the node answers the request that caused
 // it, and replayed when the node restarts.
 type Journal interface {
-	// Append records a command's state, replacing earlier records of it.
+	// Append records a command's state (in its command store, c.Store),
+	// replacing earlier records of it.
 	Append(c *Command) error
 	// Load returns the latest record of every command.
 	Load() ([]*Command, error)
 	// Compact rewrites the journal with the given commands only.
 	Compact(cs []*Command) error
-	// Delete forgets a command.
-	Delete(id TxnID) error
+	// Delete forgets a command of a command store.
+	Delete(store int, id TxnID) error
 }
 
 // MemJournal is an in-memory journal (for tests: it survives a node being
 // recreated from it).
 type MemJournal struct {
 	mu   sync.Mutex
-	cmds map[TxnID][]byte
+	cmds map[recKey][]byte
 	n    int
 	// fail, if set, fails every write (for tests).
 	fail error
@@ -36,7 +37,7 @@ func (j *MemJournal) SetFail(err error) {
 }
 
 func (j *MemJournal) Append(c *Command) error {
-	return j.AppendBatch([]Record{{ID: c.ID, Data: encodeCommand(c)}})
+	return j.AppendBatch([]Record{{ID: c.ID, Store: c.Store, Data: encodeCommand(c)}})
 }
 
 // AppendBatch records several commands' states (nil Data forgets one).
@@ -47,23 +48,24 @@ func (j *MemJournal) AppendBatch(recs []Record) error {
 		return j.fail
 	}
 	if j.cmds == nil {
-		j.cmds = map[TxnID][]byte{}
+		j.cmds = map[recKey][]byte{}
 	}
 	for _, r := range recs {
+		k := recKey{r.Store, r.ID}
 		if r.Data == nil {
-			delete(j.cmds, r.ID)
+			delete(j.cmds, k)
 		} else {
-			j.cmds[r.ID] = r.Data
+			j.cmds[k] = r.Data
 		}
 		j.n++
 	}
 	return nil
 }
 
-func (j *MemJournal) Delete(id TxnID) error {
+func (j *MemJournal) Delete(store int, id TxnID) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	delete(j.cmds, id)
+	delete(j.cmds, recKey{store, id})
 	return nil
 }
 

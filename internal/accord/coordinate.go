@@ -889,6 +889,8 @@ func (n *Node) recover(ctx context.Context, id TxnID, txn *Txn, keys []Key) erro
 			truncated = true
 			continue
 		}
+		// Below the bound in some of its command stores only.
+		truncated = truncated || r.Redundant
 		if best == nil || phase(r) > phase(best) || phase(r) == phase(best) && best.Accepted.Less(r.Accepted) {
 			best = r
 		}
@@ -1220,10 +1222,7 @@ func (n *Node) progressLog() {
 		case <-t.C:
 		}
 		now := n.cfg.Now()
-		n.s.mu.Lock()
-		todo, undurable := n.s.progressLocked(now)
-		n.s.truncateLocked()
-		n.s.mu.Unlock()
+		todo, undurable := n.s.progress(now)
 		for _, req := range undurable {
 			if _, busy := n.recovering.LoadOrStore(req.ID, true); busy {
 				continue

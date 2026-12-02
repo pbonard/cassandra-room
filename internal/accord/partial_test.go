@@ -8,15 +8,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// command returns a node's state of a transaction, merged over its
+// command stores as a status reply is.
 func (c *simCluster) command(i int, id TxnID) *Command {
 	n := c.node(i)
-	n.s.mu.Lock()
-	defer n.s.mu.Unlock()
-	if cmd := n.s.cmds[id]; cmd != nil {
-		cc := cmd.Command
-		return &cc
+	if len(n.s.holding(id)) == 0 {
+		return nil
 	}
-	return nil
+	st, _, _ := n.cmdStatus(id)
+	r := n.s.checkStatus(id, nil)
+	return &Command{ID: id, Status: st, ExecuteAt: r.ExecuteAt, UniqueHLC: r.UniqueHLC, Deps: r.Deps, Scope: r.Scope, Txn: r.Txn, Keys: r.Keys}
 }
 
 // TestPartialDeps: a replica is sent, and keeps, the dependencies of the

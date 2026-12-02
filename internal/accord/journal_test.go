@@ -310,7 +310,7 @@ func TestSegmentJournalTornTail(t *testing.T) {
 		t.Fatal(err)
 	}
 	st, _ := f.Stat()
-	torn := appendRecord(nil, randID(r), encodeCommand(randCommand(r)))
+	torn := appendRecord(nil, 0, randID(r), encodeCommand(randCommand(r)))
 	if _, err := f.WriteAt(torn[:len(torn)-3], st.Size()); err != nil {
 		t.Fatal(err)
 	}

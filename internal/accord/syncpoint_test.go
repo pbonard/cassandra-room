@@ -46,18 +46,20 @@ func TestSyncPoint(t *testing.T) {
 	require.NoError(t, err)
 	for _, nid := range c.ids {
 		n := c.net.nodes[nid]
-		n.s.mu.Lock()
-		sp := n.s.cmds[id]
-		require.NotNil(t, sp, nid)
-		require.Equal(t, Applied, sp.Status, nid)
-		for _, ids := range sp.Deps {
-			for _, d := range ids {
-				if dc := n.s.cmds[d]; dc != nil && containsAny(n, dc.Keys) {
-					require.Contains(t, []Status{Applied, Invalidated, Truncated}, dc.Status, "%s: dependency %v of the sync point", nid, d)
+		for _, s := range n.s.all {
+			s.mu.Lock()
+			sp := s.cmds[id]
+			require.NotNil(t, sp, nid)
+			require.Equal(t, Applied, sp.Status, nid)
+			for _, ids := range sp.Deps {
+				for _, d := range ids {
+					if dc := s.cmds[d]; dc != nil && containsAny(n, dc.Keys) {
+						require.Contains(t, []Status{Applied, Invalidated, Truncated}, dc.Status, "%s: dependency %v of the sync point", nid, d)
+					}
 				}
 			}
+			s.mu.Unlock()
 		}
-		n.s.mu.Unlock()
 	}
 	records := <-done
 	// A transaction with an id below the sync point is refused.
@@ -145,9 +147,10 @@ func TestBootstrapSyncPoint(t *testing.T) {
 
 // bootstrappedAt is a node's bootstrap point over a key (zero if none).
 func bootstrappedAt(n *Node, k Key) Timestamp {
-	n.s.mu.Lock()
-	defer n.s.mu.Unlock()
-	return boundFor(n.s.bootstrapped, k)
+	s := n.st(k)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return boundFor(s.bootstrapped, k)
 }
 
 // TestBootstrapPerRange: bootstrap points are per range. A node
@@ -204,14 +207,15 @@ func TestMajorityDurability(t *testing.T) {
 		if n.Stats().MajorityRounds == 0 {
 			return false
 		}
-		n.s.mu.Lock()
-		defer n.s.mu.Unlock()
-		for _, cmd := range n.s.cmds {
+		n.s.lockAll()
+		defer n.s.unlockAll()
+		compacted := true
+		n.s.each(func(_ *store, cmd *command) {
 			if cmd.Status == Applied && cmd.ID.Kind != SyncPoint && cmd.LocalDeps != nil {
-				return false
+				compacted = false
 			}
-		}
-		return true
+		})
+		return compacted
 	}, 60*time.Second, 100*time.Millisecond, "applied records below the majority bound compacted")
 	// Back up, the node catches up through the next universal round,
 	// whose sync point waits for (and fetches) what it missed.
@@ -242,16 +246,17 @@ func TestBootstrapSkipsOnlyItsRanges(t *testing.T) {
 		k    Key
 		wait bool
 	}{{ka, false}, {kb, true}} {
-		n.s.mu.Lock()
+		s := n.st(tc.k)
+		s.mu.Lock()
 		id := TxnID{Timestamp: Timestamp{Epoch: 1, HLC: n.clock.Next(0), Node: "n1"}, Kind: Write}
-		cmd := n.s.get(id)
+		cmd := s.get(id)
 		cmd.Txn = appendTxn(t, tc.k, 9)
-		n.s.registerLocked(cmd, cmd.Txn.Keys)
+		s.registerLocked(cmd, cmd.Txn.Keys)
 		cmd.Status, cmd.ExecuteAt = Stable, id.Timestamp
 		cmd.Deps = Deps{keyString(tc.k): {unknown}}
-		n.s.maybeExecuteLocked(cmd)
+		s.maybeExecuteLocked(cmd)
 		ready, blocked := cmd.ready, cmd.blockedOn
-		n.s.mu.Unlock()
+		s.mu.Unlock()
 		if tc.wait {
 			require.False(t, ready, "key %s: not bootstrapped, waits", tc.k.ID)
 			require.NotNil(t, blocked)
