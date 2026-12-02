@@ -569,7 +569,9 @@ differences it found were fixed or are listed.) Cell reconciliation
   behind reads `null`, as with Cassandra's tombstone, never an empty value
   it would take for live. Reconciliation never consults the flag before
   the value (a dropped value is the empty value), and between equal values
-  the cell that kept it wins, so dropping changes no winner. The cell is
+  the cell that kept it wins. Values are dropped only once a cell has
+  expired, so dropping never lets an expired cell beat a cell it did not
+  already beat, and no live cell's outcome changes. The cell is
   purged at its expiry time plus gc grace, where Cassandra's tombstone
   takes the write time (`localDeletionTime − ttl`) and can go a full gc
   grace earlier. Each sstable's summary records the earliest expiry of a

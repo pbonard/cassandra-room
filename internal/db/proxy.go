@@ -1353,7 +1353,11 @@ func (p *proxy) liveHint(payload []byte) ([]byte, bool) {
 
 // ---- reads ----
 
-func (p *proxy) source(t *Table, id lsm.TableID, cl primitive.ConsistencyLevel) (source, error) {
+// source reads table id at cl. nowSec is the statement's time (protocol v5
+// NOW_IN_SECONDS, or the time the statement started): every read request
+// carries it, as Cassandra's ReadCommand carries nowInSec, so replicas judge
+// expiry at the same second the coordinator does, on every page and range.
+func (p *proxy) source(t *Table, id lsm.TableID, cl primitive.ConsistencyLevel, nowSec int64) (source, error) {
 	if _, err := p.d.engine.Table(id); err != nil {
 		return nil, invalidf("table %s.%s was dropped", t.Keyspace, t.Name)
 	}
@@ -1367,9 +1371,9 @@ func (p *proxy) source(t *Table, id lsm.TableID, cl primitive.ConsistencyLevel) 
 	}
 	k := p.d.schema.Load().Keyspaces[t.Keyspace]
 	if k == nil || k.virtual {
-		return localStorage{p.d}.source(t, id, cl)
+		return localStorage{p.d}.source(t, id, cl, nowSec)
 	}
-	return &distSource{p: p, k: k, id: id, cl: cl}, nil
+	return &distSource{p: p, k: k, id: id, cl: cl, nowSec: nowSec}, nil
 }
 
 type distSource struct {
@@ -1378,6 +1382,8 @@ type distSource struct {
 	k     *Keyspace
 	id    lsm.TableID
 	cl    primitive.ConsistencyLevel
+	// nowSec is the statement's time, sent with every read request.
+	nowSec int64
 }
 
 // policy is the table's speculative_retry option.
@@ -1424,12 +1430,17 @@ func encodeRead(id lsm.TableID, nowSec int64, parts ...[]byte) []byte {
 }
 
 // readNow returns the coordinator's time that follows a read request's
-// parts, or this node's for a request without it.
-func (p *proxy) readNow(rest []byte) int64 {
-	if now, k := binary.Varint(rest); k > 0 {
-		return now
+// parts, or this node's for a request without it (from a node that does not
+// send it). Anything else after the parts is a corrupt request.
+func (p *proxy) readNow(rest []byte) (int64, error) {
+	if len(rest) == 0 {
+		return p.d.opts.Now().Unix(), nil
 	}
-	return p.d.opts.Now().Unix()
+	now, k := binary.Varint(rest)
+	if k <= 0 || k != len(rest) {
+		return 0, errors.New("db: corrupt read request")
+	}
+	return now, nil
 }
 
 // readValue is the row a replica returns for a read: the values of cells
@@ -1451,7 +1462,10 @@ func (p *proxy) handleReadRow(ctx context.Context, from string, payload []byte) 
 	if err != nil {
 		return nil, err
 	}
-	nowSec := p.readNow(rest)
+	nowSec, err := p.readNow(rest)
+	if err != nil {
+		return nil, err
+	}
 	p.knownTables(from, epoch, id)
 	lt, err := p.d.engine.Table(id)
 	if err != nil {
@@ -1654,7 +1668,7 @@ func (s *distSource) getOnce(pl *placement, key []byte) (_ []byte, behind string
 		digest []byte
 	}
 	ch := make(chan resp, len(reps))
-	payload := fenced(pl.epoch, encodeRead(s.id, s.p.d.opts.Now().Unix(), key))
+	payload := fenced(pl.epoch, encodeRead(s.id, s.nowSec, key))
 	lat := s.p.latency(s.id)
 	ask := func(r *cluster.Node, data bool) {
 		start := time.Now()
@@ -1881,7 +1895,10 @@ func (p *proxy) handleReadRange(ctx context.Context, from string, payload []byte
 	if err != nil {
 		return nil, err
 	}
-	nowSec := p.readNow(rest)
+	nowSec, err := p.readNow(rest)
+	if err != nil {
+		return nil, err
+	}
 	p.knownTables(from, epoch, id)
 	lt, err := p.d.engine.Table(id)
 	if err != nil {
@@ -1938,7 +1955,10 @@ func (p *proxy) handleReadRangeReverse(ctx context.Context, from string, payload
 	if err != nil {
 		return nil, err
 	}
-	nowSec := p.readNow(rest)
+	nowSec, err := p.readNow(rest)
+	if err != nil {
+		return nil, err
+	}
 	p.knownTables(from, epoch, id)
 	lt, err := p.d.engine.Table(id)
 	if err != nil {
@@ -2201,7 +2221,7 @@ func (s *distSource) fetch(pl *placement, reps []*cluster.Node, need ackNeed, fr
 		err  error
 	}
 	ch := make(chan resp, len(reps))
-	payload := fenced(pl.epoch, encodeRead(it.s.id, p.d.opts.Now().Unix(), from, to))
+	payload := fenced(pl.epoch, encodeRead(it.s.id, it.s.nowSec, from, to))
 	ask := func(r *cluster.Node) {
 		b, err := p.m.Request(ctx, r.Addr, verb, payload)
 		if err != nil {

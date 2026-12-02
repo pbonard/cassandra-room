@@ -59,7 +59,9 @@ func TestReconcile(t *testing.T) {
 		{"lower TTL wins for equal expiry", expiring(1, 10, 200, 30, "a"), expiring(1, 10, 200, 60, "a"), true},
 		{"greater value wins otherwise", live(1, 10, "b"), live(1, 10, "a"), true},
 		// A dropped value is the empty value, and the flag is not consulted
-		// before it: dropping never changes which cell wins against another.
+		// before it. Values are dropped only once a cell has expired, so
+		// dropping never lets an expired cell beat a cell it did not already
+		// beat, and no live cell's outcome changes.
 		{"later expiry beats dropped value", expiring(1, 10, 200, 60, "a"), dropped(1, 10, 100, 60), true},
 		{"dropped value with later expiry wins", dropped(1, 10, 200, 60), expiring(1, 10, 100, 60, "a"), true},
 		{"tombstone beats dropped value", tombstone(1, 10, 100), dropped(1, 10, 200, 60), true},
@@ -279,9 +281,9 @@ func TestDropExpiredValues(t *testing.T) {
 		require.NoError(t, err)
 		dc, err := DropExpiredValues(nil, c, now)
 		require.NoError(t, err)
-		da, err := DropExpiredValues(nil, mustMerge(t, a, a), now)
+		da, err := DropExpiredValues(nil, a, now)
 		require.NoError(t, err)
-		require.True(t, bytes.Equal(mustMerge(t, dc, dc), da), "row %d", i)
+		require.True(t, bytes.Equal(dc, da), "row %d", i)
 	}
 	require.Greater(t, changed, 1000)
 }

@@ -623,7 +623,7 @@ func (c *current) of(col *Column) []row.Cell {
 func (d *DB) readCurrent(e *execCtx, t *Table, p, key []byte) (*current, error) {
 	d.tableMu.RLock()
 	defer d.tableMu.RUnlock()
-	lt, err := e.readStore().source(t, t.Storage, e.cl)
+	lt, err := e.readStore().source(t, t.Storage, e.cl, e.nowSec)
 	if err != nil {
 		return nil, err
 	}

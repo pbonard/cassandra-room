@@ -631,7 +631,7 @@ func (s *selectStmt) execute(e *execCtx) (message.Message, error) {
 		d.tableMu.RLock()
 		defer d.tableMu.RUnlock()
 		var err error
-		if src, err = e.readStore().source(s.t, s.t.Storage, e.cl); err != nil {
+		if src, err = e.readStore().source(s.t, s.t.Storage, e.cl, e.nowSec); err != nil {
 			return nil, err
 		}
 		if ds, ok := src.(*distSource); ok {

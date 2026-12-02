@@ -36,7 +36,7 @@ func (m *mutation) put(table lsm.TableID, key, value []byte, token int64) {
 // (StorageProxy).
 type storage interface {
 	apply(m *mutation, cl primitive.ConsistencyLevel) error
-	source(t *Table, storageID lsm.TableID, cl primitive.ConsistencyLevel) (source, error)
+	source(t *Table, storageID lsm.TableID, cl primitive.ConsistencyLevel, nowSec int64) (source, error)
 }
 
 // localStorage runs on this node's engine.
@@ -47,7 +47,7 @@ func (l localStorage) apply(m *mutation, _ primitive.ConsistencyLevel) error {
 	return l.d.applyLocal(m.writes)
 }
 
-func (l localStorage) source(t *Table, id lsm.TableID, _ primitive.ConsistencyLevel) (source, error) {
+func (l localStorage) source(t *Table, id lsm.TableID, _ primitive.ConsistencyLevel, _ int64) (source, error) {
 	lt, err := l.d.engine.Table(id)
 	if err != nil {
 		return nil, invalidf("table %s.%s was dropped", t.Keyspace, t.Name)

@@ -1694,7 +1694,8 @@ func (c *compaction) compactShard(s int) error {
 			// Files without a summary may hold anything. Rows are decoded
 			// to purge deletions past gcBefore, and to drop the values of
 			// expired cells.
-			if !f.stats.valid || (f.stats.minLDT < gcBefore && f.stats.minLDT <= nowSec) || f.stats.minValueExpiry <= nowSec {
+			if !f.stats.valid || (f.stats.minLDT < gcBefore && f.stats.minLDT <= nowSec) ||
+				(f.stats.minValueExpiry != row.NoDeletionTime && f.stats.minValueExpiry <= nowSec) {
 				purge = true
 			}
 		}

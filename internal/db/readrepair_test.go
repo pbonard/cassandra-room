@@ -1,6 +1,7 @@
 package db
 
 import (
+	"encoding/binary"
 	"testing"
 	"time"
 
@@ -81,11 +82,20 @@ func TestReadValueAcrossCompaction(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, lsm.TableID(7), id)
 	require.Equal(t, [][]byte{[]byte("k")}, parts)
-	now := p.readNow(rest)
+	now, err := p.readNow(rest)
+	require.NoError(t, err)
 	require.Equal(t, int64(expiresAt+5), now)
 	_, _, rest, err = decodeParts(encodeKey(7, []byte("k")), 1)
 	require.NoError(t, err)
-	require.Equal(t, int64(1), p.readNow(rest), "a request without it: this node's time")
+	legacy, err := p.readNow(rest)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), legacy, "a request without it: this node's time")
+	// Bytes after the parts that are not exactly one varint are corrupt, not
+	// a request without a time.
+	for _, bad := range [][]byte{{0x80}, append(binary.AppendVarint(nil, expiresAt), 0)} {
+		_, err = p.readNow(bad)
+		require.Error(t, err, "%x", bad)
+	}
 
 	a, err := readValue(v, now)
 	require.NoError(t, err)
@@ -97,4 +107,33 @@ func TestReadValueAcrossCompaction(t *testing.T) {
 	early, err := readValue(v, expiresAt-1)
 	require.NoError(t, err)
 	require.Equal(t, v, early)
+}
+
+// TestReadAtStatementTime: replicas judge expiry at the statement's time
+// (protocol v5 NOW_IN_SECONDS here), not at the coordinator's clock when it
+// sends each request. A read as of before a cell expired sees it on point
+// and range reads, though by the wall clock it has expired.
+func TestReadAtStatementTime(t *testing.T) {
+	c := newTestCluster(t, 3)
+	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
+	c.ok(0, quorum, "CREATE TABLE ks.kv (k int PRIMARY KEY, v text)")
+	before := int32(time.Now().Unix())
+	c.ok(0, all, "INSERT INTO ks.kv (k, v) VALUES (1, 'x') USING TTL 1")
+	require.Eventually(t, func() bool {
+		return len(c.values(0, all, "SELECT v FROM ks.kv WHERE k = 1")) == 0
+	}, 5*time.Second, 50*time.Millisecond, "expired by the wall clock")
+
+	read := func(q string) []string {
+		p := mustPrepare(t, c.nodes[0], q)
+		res := c.nodes[0].Execute(p, &RequestOptions{Consistency: all, NowInSec: &before})
+		rows, ok := res.(*message.RowsResult)
+		require.True(t, ok, "%v", res)
+		var out []string
+		for _, r := range rows.Data {
+			out = append(out, string(r[0]))
+		}
+		return out
+	}
+	require.Equal(t, []string{"x"}, read("SELECT v FROM ks.kv WHERE k = 1"), "point read")
+	require.Equal(t, []string{"x"}, read("SELECT v FROM ks.kv"), "range read")
 }
