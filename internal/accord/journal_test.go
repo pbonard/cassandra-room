@@ -67,6 +67,12 @@ func randCommand(r *rand.Rand) *Command {
 			c.Writes[fmt.Sprint(r.IntN(50))] = randBytes(r)
 		}
 	}
+	switch r.IntN(3) {
+	case 0:
+		c.Scope = []Key{}
+	case 1:
+		c.Scope = []Key{{Token: 3, ID: "s"}}
+	}
 	for range r.IntN(3) {
 		c.Bounds = append(c.Bounds, bound{R: Range{Prefix: "x", Lo: 1, Hi: 2}, TS: randTS(r), MaxHLC: r.Int64N(9)})
 	}

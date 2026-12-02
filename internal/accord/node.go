@@ -429,6 +429,14 @@ type acceptReq struct {
 	// NoDeps: the medium path, whose dependencies are those proposed; the
 	// replicas need not compute any.
 	NoDeps bool `json:",omitempty"`
+	// Scope: the keys Deps cover (nil: all).
+	Scope []Key `json:",omitempty"`
+	// Recompute: the execution timestamp is already decided, and the
+	// coordinator lacks the decided dependencies of some keys (a recovery
+	// that found them committed at some shards only): a replica that has
+	// the decision answers the dependencies it computes before it, and one
+	// that does not accepts it (LatestDeps.withCommitted's proposeOnly).
+	Recompute bool `json:",omitempty"`
 }
 
 type acceptReply struct {
@@ -445,6 +453,8 @@ type commitReq struct {
 	Txn       *Txn
 	Keys      []Key
 	Stable    bool
+	// Scope: the keys Deps cover (nil: all).
+	Scope []Key `json:",omitempty"`
 	// Read asks for the replica's reads once it can execute
 	// (StableThenRead).
 	Read       bool
@@ -473,6 +483,8 @@ type applyReq struct {
 	Txn       *Txn
 	Writes    Writes
 	Result    []byte
+	// Scope: the keys Deps cover (nil: all).
+	Scope []Key `json:",omitempty"`
 	// Minimal: only the id (Apply.Kind.Minimal): a replica that has the
 	// outcome answers once it applied it; one that does not answers
 	// insufficient, and is sent the full Apply.
@@ -517,6 +529,8 @@ type recoverReply struct {
 	// HLCBallot is the ballot UniqueHLC was accepted with.
 	HLCBallot Ballot `json:",omitempty"`
 	Deps      Deps
+	// Scope: the keys Deps cover (nil: all).
+	Scope     []Key `json:",omitempty"`
 	LocalDeps Deps
 	FastVote  bool
 	// Rejects: a transaction that executes later did not witness this one,
@@ -560,10 +574,12 @@ type checkStatusReply struct {
 	ExecuteAt Timestamp
 	UniqueHLC int64 `json:",omitempty"`
 	Deps      Deps
-	Txn       *Txn
-	Keys      []Key
-	Writes    Writes
-	Result    []byte
+	// Scope: the keys Deps cover (nil: all).
+	Scope  []Key `json:",omitempty"`
+	Txn    *Txn
+	Keys   []Key
+	Writes Writes
+	Result []byte
 	// Redundant are the replica's redundancy bounds over the keys, with
 	// Status Truncated: the transaction is below one.
 	Redundant []bound `json:",omitempty"`

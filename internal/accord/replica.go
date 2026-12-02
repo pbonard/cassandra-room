@@ -71,6 +71,9 @@ type Command struct {
 	// dependencies; LocalDeps those this replica computed at PreAccept.
 	Deps      Deps `json:",omitempty"`
 	LocalDeps Deps `json:",omitempty"`
+	// Scope are the keys Deps cover (PartialDeps: a replica is sent the
+	// dependencies of the keys it replicates only); nil covers every key.
+	Scope []Key `json:",omitempty"`
 	// FastVote: this replica pre-accepted the transaction at its TxnID in
 	// the original coordinator's round.
 	FastVote bool   `json:",omitempty"`
@@ -419,6 +422,12 @@ func (s *store) accept(r *acceptReq) (*acceptReply, error) {
 // this replica knows before the proposed timestamp.
 func (s *store) acceptLocked2(r *acceptReq) (*acceptReply, error) {
 	c := s.get(r.ID)
+	if r.Recompute && c.Status.decided() {
+		// Decided here: only the dependencies it executes after are asked
+		// for (nothing changes).
+		s.registerLocked(c, r.Keys)
+		return &acceptReply{Outcome: ok, Deps: s.depsLocked(c, c.ExecuteAt)}, nil
+	}
 	if r.Ballot.Less(c.Promised) {
 		return &acceptReply{Outcome: rejectedBallot, Promised: c.Promised}, nil
 	}
@@ -439,7 +448,7 @@ func (s *store) acceptLocked2(r *acceptReq) (*acceptReply, error) {
 		c.Txn = r.Txn
 	}
 	s.registerLocked(c, r.Keys)
-	c.Status, c.ExecuteAt, c.Deps = Accepted, r.ExecuteAt, r.Deps
+	c.Status, c.ExecuteAt, c.Deps, c.Scope = Accepted, r.ExecuteAt, r.Deps, r.Scope
 	s.witnessLocked(c, r.ExecuteAt)
 	if r.NoDeps {
 		return &acceptReply{Outcome: ok}, s.saveLocked(c)
@@ -469,7 +478,7 @@ func (s *store) commit(ctx context.Context, r *commitReq) (*commitReply, error) 
 	if c.Status == Invalidated {
 		return &commitReply{Outcome: redundant}, s.unlock()
 	}
-	if err := s.commitLocked(c, r.ExecuteAt, r.Deps, r.Txn, r.Keys, r.Ballot, r.Stable); err != nil {
+	if err := s.commitLocked(c, r.ExecuteAt, r.Deps, r.Scope, r.Txn, r.Keys, r.Ballot, r.Stable); err != nil {
 		s.mu.Unlock()
 		return nil, err
 	}
@@ -602,7 +611,7 @@ func (s *store) decideHLC(r *decideHLCReq) (*decideHLCReply, error) {
 	return rep, s.unlock()
 }
 
-func (s *store) commitLocked(c *command, executeAt Timestamp, deps Deps, txn *Txn, keys []Key, ballot Ballot, stable bool) error {
+func (s *store) commitLocked(c *command, executeAt Timestamp, deps Deps, scope []Key, txn *Txn, keys []Key, ballot Ballot, stable bool) error {
 	if c.Status == Truncated || c.Status == Applied || c.Status == PreApplied {
 		return nil
 	}
@@ -622,7 +631,7 @@ func (s *store) commitLocked(c *command, executeAt Timestamp, deps Deps, txn *Tx
 	default:
 		return nil
 	}
-	c.Status, c.ExecuteAt, c.Deps = max(want, c.Status), executeAt, deps
+	c.Status, c.ExecuteAt, c.Deps, c.Scope = max(want, c.Status), executeAt, deps, scope
 	c.Accepted = maxTimestamp(c.Accepted, ballot)
 	s.witnessLocked(c, executeAt)
 	if err := s.saveLocked(c); err != nil {
@@ -669,7 +678,7 @@ func (s *store) apply(ctx context.Context, r *applyReq) (*applyReply, error) {
 			c.Txn = r.Txn
 		}
 		s.registerLocked(c, r.Txn.Keys)
-		c.Status, c.ExecuteAt, c.UniqueHLC, c.Deps, c.Writes, c.Result = PreApplied, r.ExecuteAt, r.UniqueHLC, r.Deps, r.Writes, r.Result
+		c.Status, c.ExecuteAt, c.UniqueHLC, c.Deps, c.Scope, c.Writes, c.Result = PreApplied, r.ExecuteAt, r.UniqueHLC, r.Deps, r.Scope, r.Writes, r.Result
 		if r.Txn.Kind == SyncPoint {
 			s.syncOwnedLocked(c)
 		}
@@ -864,7 +873,7 @@ func (s *store) beginRecoveryLocked2(r *recoverReq) (*recoverReply, error) {
 	} else if err := s.saveLocked(c); err != nil {
 		return nil, err
 	}
-	rep := &recoverReply{Outcome: ok, Status: c.Status, Accepted: c.Accepted, ExecuteAt: c.ExecuteAt, UniqueHLC: c.UniqueHLC, HLCBallot: c.HLCBallot, Deps: c.Deps,
+	rep := &recoverReply{Outcome: ok, Status: c.Status, Accepted: c.Accepted, ExecuteAt: c.ExecuteAt, UniqueHLC: c.UniqueHLC, HLCBallot: c.HLCBallot, Deps: c.Deps, Scope: c.Scope,
 		LocalDeps: c.LocalDeps, FastVote: c.FastVote, Txn: c.Txn, Writes: c.Writes, Result: c.Result, Rejects: refused}
 	if c.Status >= Accepted {
 		return rep, nil
@@ -875,6 +884,11 @@ func (s *store) beginRecoveryLocked2(r *recoverReq) (*recoverReply, error) {
 		for _, id := range s.keyLocked(k).ids {
 			o := s.cmds[id]
 			if id == c.ID || o == nil || !id.conflicts(c.ID) || !c.ID.Timestamp.Less(o.ExecuteAt) {
+				continue
+			}
+			if !covers(o.Scope, k) {
+				// Its dependencies on k were not sent here (this replica
+				// gained k after o was planned): nothing to tell from them.
 				continue
 			}
 			switch {
@@ -919,7 +933,7 @@ func (s *store) checkStatus(id TxnID, keys []Key) *checkStatusReply {
 		}
 	}
 	return &checkStatusReply{Status: c.Status, Promised: c.Promised, Accepted: c.Accepted, ExecuteAt: c.ExecuteAt,
-		UniqueHLC: c.UniqueHLC, Deps: c.Deps, Txn: c.Txn, Keys: c.Keys, Writes: c.Writes, Result: c.Result}
+		UniqueHLC: c.UniqueHLC, Deps: c.Deps, Scope: c.Scope, Txn: c.Txn, Keys: c.Keys, Writes: c.Writes, Result: c.Result}
 }
 
 func (s *store) informDurable(id TxnID) error {
@@ -1070,7 +1084,7 @@ func (s *store) fastCommitLocked2(id TxnID, txn *Txn, deps Deps) bool {
 	if c.Status.decided() {
 		return c.ExecuteAt == id.Timestamp
 	}
-	return s.commitLocked(c, id.Timestamp, deps, txn, txn.Keys, Ballot{}, false) == nil
+	return s.commitLocked(c, id.Timestamp, deps, nil, txn, txn.Keys, Ballot{}, false) == nil
 }
 
 // ephemeralDeps returns the writes on keys a read must wait for

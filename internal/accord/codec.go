@@ -206,6 +206,8 @@ const (
 	fBootstrap
 	fBounds
 	fSyncedEpoch
+	// fScope: Scope is set (nil and empty differ: nil covers every key).
+	fScope
 )
 
 func (e *encoder) command(c *Command) {
@@ -232,6 +234,7 @@ func (e *encoder) command(c *Command) {
 	set(fBootstrap, c.Bootstrap)
 	set(fBounds, len(c.Bounds) > 0)
 	set(fSyncedEpoch, c.SyncedEpoch != 0)
+	set(fScope, c.Scope != nil)
 	e.txnID(c.ID)
 	e.uvarint(uint64(c.Status))
 	e.uvarint(f)
@@ -287,6 +290,9 @@ func (e *encoder) command(c *Command) {
 	}
 	if f&fSyncedEpoch != 0 {
 		e.varint(c.SyncedEpoch)
+	}
+	if f&fScope != 0 {
+		e.keys(c.Scope)
 	}
 }
 
@@ -498,6 +504,11 @@ func (d *decoder) command() *Command {
 	}
 	if f&fSyncedEpoch != 0 {
 		c.SyncedEpoch = d.varint()
+	}
+	if f&fScope != 0 {
+		if c.Scope = d.keys(); c.Scope == nil {
+			c.Scope = []Key{}
+		}
 	}
 	return c
 }

@@ -219,6 +219,29 @@ func (d Deps) contains(ks string, id TxnID) bool {
 	return found
 }
 
+// slice returns the dependencies on keys only (PartialDeps): what a replica
+// of those keys is sent. nil keys means every key.
+func (d Deps) slice(keys []Key) Deps {
+	if keys == nil || d == nil {
+		return d
+	}
+	out := Deps{}
+	for _, k := range keys {
+		ks := keyString(k)
+		if ids, ok := d[ks]; ok {
+			out[ks] = ids
+		}
+	}
+	return out
+}
+
+// covers reports whether dependencies sent for scope are known on key k: a
+// replica is sent those of the keys it replicates only (nil scope: every
+// key).
+func covers(scope []Key, k Key) bool {
+	return scope == nil || slices.ContainsFunc(scope, func(o Key) bool { return o == k })
+}
+
 // all returns every dependency once.
 func (d Deps) all() []TxnID {
 	seen := map[TxnID]bool{}

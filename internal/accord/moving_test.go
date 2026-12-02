@@ -420,7 +420,9 @@ func TestRecoveryAdoptsDecidedHLC(t *testing.T) {
 	defer cancel()
 	ts := n1.phaseTopologies(txn.Keys, id.Epoch, id.Epoch)
 	// n1 coordinated it up to the decided HLC, then stopped.
-	require.NoError(t, n1.quorum(ctx, ts, mCommit, &commitReq{ID: id, ExecuteAt: id.Timestamp, Deps: Deps{}, Txn: txn, Keys: txn.Keys}))
+	require.NoError(t, n1.quorum(ctx, ts, mCommit, func(NodeID) any {
+		return &commitReq{ID: id, ExecuteAt: id.Timestamp, Deps: Deps{}, Txn: txn, Keys: txn.Keys}
+	}))
 	decided, err := n1.decideHLC(ctx, ts, Ballot{}, id, id.Timestamp, txn.Keys, id.HLC)
 	require.NoError(t, err)
 	require.Equal(t, id.HLC, decided)
@@ -449,7 +451,9 @@ func TestDecideHLCPreempted(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	ts := n1.phaseTopologies(txn.Keys, id.Epoch, id.Epoch)
-	require.NoError(t, n1.quorum(ctx, ts, mCommit, &commitReq{ID: id, ExecuteAt: id.Timestamp, Deps: Deps{}, Txn: txn, Keys: txn.Keys}))
+	require.NoError(t, n1.quorum(ctx, ts, mCommit, func(NodeID) any {
+		return &commitReq{ID: id, ExecuteAt: id.Timestamp, Deps: Deps{}, Txn: txn, Keys: txn.Keys}
+	}))
 	b := Ballot{Epoch: 1, HLC: n0.clock.Next(0), Node: "n0"}
 	for i := 0; i < 3; i++ {
 		_, err := c.node(i).s.beginRecovery(&recoverReq{ID: id, Ballot: b, Txn: txn, Keys: txn.Keys})

@@ -79,7 +79,7 @@ func (s *store) progressLocked(now time.Time) (todo []stalled, undurable []*appl
 			// this replica missed that it did. The home shard finishes
 			// the job, the other replicas later if it does not.
 			undurable = append(undurable, &applyReq{ID: c.ID, ExecuteAt: c.ExecuteAt, UniqueHLC: c.UniqueHLC,
-				Deps: c.Deps, Txn: c.Txn, Writes: c.Writes, Result: c.Result})
+				Deps: c.Deps, Scope: c.Scope, Txn: c.Txn, Writes: c.Writes, Result: c.Result})
 			c.lastChange = now
 			c.recoveries++
 		case c.Status == Applied || c.Status == Invalidated || c.Status == Truncated:

@@ -591,6 +591,35 @@ once below the durability sync-point bound.
     and an unknown dependency on them held up the read of the others until
     the request timed out.) The coordinator keeps a reply's reads only for
     the keys its replica reads for.
+- **Partial dependencies** (`PartialDeps`, `LatestDeps`): a replica is
+  sent, and journals, only the dependencies of the keys it replicates or is
+  a pending replica of in some epoch the transaction spans (up to the
+  coordinator's newest), with those keys (`Scope`). Accept, Commit, Stable
+  and Apply are cut per recipient; for a transaction over many shards,
+  messages and records shrink with the number of shards.
+  - **Merging:** whoever adopts dependencies from replicas (recovery, a
+    replica fetching an outcome, `awaitOutcome`, `ensureDurable`) merges the
+    decided ones of several replies and checks that they cover every key it
+    needs. A fetching replica adopts an outcome only once the replies cover
+    its own keys.
+  - **Keys no reply covers** (a decision committed at some shards only, its
+    coordinator stopped): an Accept round at the decided timestamp, to a
+    quorum of those keys' shards, recomputes them
+    (`LatestDeps.withCommitted`'s `proposeOnly`). A replica with the
+    decision answers the dependencies it knows before it; one without
+    accepts the timestamp first, so that no conflicting transaction can
+    later commit below it unseen.
+
+    Example (`T` over `k0` on `{n0, n1, n2}` and `k3` on `{n3, n4, n0}`;
+    the coordinator committed `T` at `n1` only, with `k0`'s dependencies,
+    then stopped): a recovery hears `{n0, n1}` for `k0` and `{n3, n4}` for
+    `k3`. `n1` holds the decision but not the dependencies on `k3`, so
+    the recovery asks `k3`'s replicas to accept `T`'s timestamp and report
+    what they know before it; `T` then executes on `k3` after those, not
+    with no dependency there.
+  - **Superseding rejects:** a recovery reads another transaction's
+    dependencies on a key only if its scope covers the key.
+  - Sync points keep whole dependencies: they are over ranges.
 - **Shards** group a transaction's keys by the pair `(read replicas,
   pending replicas)`—not by read replicas alone. Otherwise, a node that is
   only a pending replica for key A would mistakenly appear to own key B
@@ -821,6 +850,9 @@ once below the durability sync-point bound.
   reopening with every acknowledged record and no deleted one.
   `TestAccordJournalMigration` (`internal/db`): an engine-table journal
   moved into segments.
+- `internal/accord/partial_test.go`: each replica keeps the dependencies
+  of its keys only, and a recovery finding a decision committed at one
+  shard recomputes the other shard's dependencies.
 - `internal/accord/review_test.go`: recovery across epochs, a `Truncated`
   outcome, and ephemeral reads retried at a newer epoch.
 - `TestTransactionSchemaPinned` (`internal/db`): a table changed under a
@@ -843,7 +875,7 @@ once below the durability sync-point bound.
 - **Range reads:** they are ephemeral, so they form a per-partition
   snapshot, not one across the range. Sync points are the only range
   transactions; as in Cassandra, `BEGIN TRANSACTION` rejects range reads.
-- **Unported upstream work:** per-shard command stores, partial dependencies, `PrivilegedCoordinatorWithDeps`,
+- **Unported upstream work:** per-shard command stores, `PrivilegedCoordinatorWithDeps`,
   replica-side execution, and Paxos migration (unnecessary here: Paxos was
   removed).
 - **Transaction results:** the result of a transaction is not paged (a
