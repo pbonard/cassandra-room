@@ -788,13 +788,28 @@ func (n *Node) recover(ctx context.Context, id TxnID, txn *Txn, keys []Key) erro
 	}
 	// The most advanced state found (by phase, then ballot).
 	var best *recoverReply
+	truncated := false
 	for _, r := range oks {
 		if r.Status == Truncated {
-			return nil // applied at every replica
+			// Below that replica's redundancy bound: applied at every
+			// replica, or never to commit.
+			truncated = true
+			continue
 		}
 		if best == nil || phase(r) > phase(best) || phase(r) == phase(best) && best.Accepted.Less(r.Accepted) {
 			best = r
 		}
+	}
+	if best == nil {
+		return nil // below the bound everywhere it was asked
+	}
+	if truncated && !best.Status.decided() && best.Status != Invalidated {
+		// Undecided, and below a replica's redundancy bound: a universal
+		// sync point applied there without it, so it was never witnessed
+		// there before the sync point's barrier, which refuses it. It can
+		// never commit (forgetOneLocked's reasoning): invalidated, not left
+		// pre-accepted elsewhere, where later transactions wait on it.
+		return n.invalidate(ctx, ballot, ts, id, keys)
 	}
 	switch {
 	case best.Status == Invalidated:
