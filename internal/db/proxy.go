@@ -54,6 +54,9 @@ type ClusterOptions struct {
 	// WriteTimeout and ReadTimeout bound requests to replicas
 	// (write_request_timeout, read_request_timeout): 2 s and 5 s.
 	WriteTimeout, ReadTimeout time.Duration
+	// AccordSegmentSize is the size past which an Accord journal segment
+	// is sealed (default accord.DefaultSegmentSize).
+	AccordSegmentSize int64
 	// AccordDurabilityInterval is how often Accord's durability rounds run
 	// (30 s by default).
 	AccordDurabilityInterval time.Duration
@@ -94,7 +97,9 @@ type proxy struct {
 	cms        *cluster.CMS
 	// accord runs Accord transactions (transactional_mode tables).
 	accord *accord.Node
-	lats   sync.Map // lsm.TableID -> *readLatency, for speculative retry
+	// accordJournal is closed after the node stops.
+	accordJournal *accord.SegmentJournal
+	lats          sync.Map // lsm.TableID -> *readLatency, for speculative retry
 	// initialCMS are the metadata service's members before the metadata
 	// records any.
 	initialCMS []string
@@ -677,6 +682,7 @@ func (p *proxy) stop() {
 	p.wg.Wait()
 	if p.accord != nil {
 		p.accord.Stop()
+		p.accordJournal.Close()
 	}
 	p.g.Stop()
 	p.m.Close()

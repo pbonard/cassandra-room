@@ -2,7 +2,6 @@ package accord
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -1318,12 +1317,7 @@ func (s *store) saveSynced() error {
 		s.mu.Unlock()
 		return err
 	}
-	b, err := json.Marshal(rec)
-	if err != nil {
-		s.mu.Unlock()
-		return err
-	}
-	s.lastSeq = s.gc.enqueue(Record{ID: rec.ID, Data: b})
+	s.lastSeq = s.gc.enqueue(Record{ID: rec.ID, Data: encodeCommand(rec)})
 	return s.unlock()
 }
 

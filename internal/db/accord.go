@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/datastax/go-cassandra-native-protocol/message"
@@ -39,10 +38,11 @@ import (
 //     has applied; the coordinator checks the conditions and computes the
 //     writes, timestamped with the execution timestamp's hlc (unique, and
 //     increasing among conflicting transactions).
-//   - Each node's command state is journaled in an engine table
-//     (system.accord_journal, AccordJournal), synced before it answers.
+//   - Each node's command state is journaled in a segmented binary
+//     journal (accord_journal/, AccordJournal), synced before it answers.
 
-// accordStorage is the engine table holding the Accord journal.
+// accordStorage is the engine table that held the Accord journal before
+// it moved to segment files (migrated from at startup).
 const accordStorage lsm.TableID = 1<<40 + 2
 
 // TransactionalMode values (transactional_mode).
@@ -271,10 +271,9 @@ func splitAccordKey(k accord.Key) (lsm.TableID, []byte, error) {
 
 func (p *proxy) startAccord() error {
 	d := p.d
-	if _, err := d.engine.Table(accordStorage); errors.Is(err, lsm.ErrUnknownTable) {
-		if _, err := d.engine.CreateTable(accordStorage); err != nil {
-			return err
-		}
+	journal, err := d.openAccordJournal(p.opts.AccordSegmentSize)
+	if err != nil {
+		return err
 	}
 	n, err := accord.NewNode(accord.Config{
 		ID:        p.self,
@@ -282,7 +281,7 @@ func (p *proxy) startAccord() error {
 		Transport: accordTransport{p},
 		Data:      accordData{d},
 		Agent:     accordAgent{d},
-		Journal:   &accordJournal{d: d},
+		Journal:   journal,
 		// Durability rounds (RedundantBefore) and nearest-first reads.
 		DurabilityRanges:   p.accordDurabilityRanges,
 		IsLeader:           p.accordLeader,
@@ -303,9 +302,10 @@ func (p *proxy) startAccord() error {
 		},
 	})
 	if err != nil {
+		journal.Close()
 		return err
 	}
-	p.accord = n
+	p.accord, p.accordJournal = n, journal
 	p.m.Handle(cluster.VerbAccord, func(ctx context.Context, from string, payload []byte) ([]byte, error) {
 		return n.Handle(ctx, from, payload)
 	})
@@ -422,84 +422,48 @@ func (t accordTransport) Request(ctx context.Context, to accord.NodeID, payload 
 	return t.p.m.Request(ctx, to, cluster.VerbAccord, payload)
 }
 
-// accordJournal keeps the Accord command state in an engine table, one
-// row per command whose single cell holds its latest state (newer records
-// have higher timestamps, so they win when the engine merges them).
-type accordJournal struct {
-	d    *DB
-	last atomic.Int64
-}
+// accordJournalDir is the directory of the Accord journal's segments.
+const accordJournalDir = "accord_journal"
 
-func journalKey(id accord.TxnID) []byte {
-	b := binary.BigEndian.AppendUint64(nil, uint64(id.Epoch))
-	b = binary.BigEndian.AppendUint64(b, uint64(id.HLC))
-	b = append(b, id.Node...)
-	return append(b, 0, byte(id.Kind))
-}
-
-func (j *accordJournal) nextTS() int64 {
-	ts := j.d.opts.Now().UnixMicro()
-	for {
-		last := j.last.Load()
-		ts = max(ts, last+1)
-		if j.last.CompareAndSwap(last, ts) {
-			return ts
-		}
+// openAccordJournal opens the node's segmented Accord journal. A journal
+// left by an older version in an engine table (one row per command, JSON)
+// is moved into it first, then the table is dropped: a crash before the
+// drop only moves the same records again.
+func (d *DB) openAccordJournal(segmentSize int64) (*accord.SegmentJournal, error) {
+	j, err := accord.OpenSegmentJournal(d.fs, d.fs.PathJoin(d.dir, accordJournalDir), segmentSize)
+	if err != nil {
+		return nil, err
 	}
-}
-
-// put adds a record to a batch: the command's state, or (no data) a row
-// deletion newer than its records.
-func (j *accordJournal) put(b *lsm.Batch, id accord.TxnID, data []byte) {
-	ts := j.nextTS()
-	r := &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: ts, LocalDeletionTime: j.d.opts.Now().Unix()}}
-	if data != nil {
-		r = &row.Row{Deletion: row.Deletion{MarkedForDeleteAt: row.NoTimestamp}, Cells: []row.Cell{liveCell(0, ts, 0, 0, data)}}
+	t, err := d.engine.Table(accordStorage)
+	if errors.Is(err, lsm.ErrUnknownTable) {
+		return j, nil
 	}
-	b.Put(accordStorage, journalKey(id), row.Append(nil, r))
+	if err == nil {
+		err = migrateAccordTable(t, j)
+	}
+	if err == nil {
+		err = d.engine.DropTable(accordStorage)
+	}
+	if err != nil {
+		j.Close()
+		return nil, err
+	}
+	return j, nil
 }
 
-func (j *accordJournal) apply(b *lsm.Batch) error {
-	j.d.tableMu.RLock()
-	defer j.d.tableMu.RUnlock()
-	return j.d.engine.Apply(b, lsm.Sync)
-}
-
-func (j *accordJournal) Append(c *accord.Command) error {
-	v, err := json.Marshal(c)
+// migrateAccordTable copies the latest record of every command of the
+// engine-table journal into j.
+func migrateAccordTable(t *lsm.Table, j *accord.SegmentJournal) error {
+	it, err := t.NewIter(nil, nil)
 	if err != nil {
 		return err
 	}
-	b := lsm.NewBatch()
-	j.put(b, c.ID, v)
-	return j.apply(b)
-}
-
-// AppendBatch writes several records with one synced commit-log write
-// (the node's group commit).
-func (j *accordJournal) AppendBatch(recs []accord.Record) error {
-	b := lsm.NewBatch()
-	for _, r := range recs {
-		j.put(b, r.ID, r.Data)
-	}
-	return j.apply(b)
-}
-
-func (j *accordJournal) Load() ([]*accord.Command, error) {
-	t, err := j.d.engine.Table(accordStorage)
-	if err != nil {
-		return nil, err
-	}
-	it, err := t.NewIter(nil, nil)
-	if err != nil {
-		return nil, err
-	}
 	defer it.Close()
-	var out []*accord.Command
+	var recs []accord.Record
 	for ok := it.First(); ok; ok = it.Next() {
 		r, err := row.Decode(it.Value())
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for _, cell := range r.Cells {
 			if r.Deletion.MarkedForDeleteAt != row.NoTimestamp && cell.Timestamp <= r.Deletion.MarkedForDeleteAt {
@@ -507,24 +471,16 @@ func (j *accordJournal) Load() ([]*accord.Command, error) {
 			}
 			var c accord.Command
 			if err := json.Unmarshal(cell.Value, &c); err != nil {
-				return nil, fmt.Errorf("db: corrupt accord journal: %w", err)
+				return fmt.Errorf("db: corrupt accord journal: %w", err)
 			}
-			out = append(out, &c)
-			j.last.Store(max(j.last.Load(), cell.Timestamp))
+			recs = append(recs, accord.Record{ID: c.ID, Data: slices.Clone(cell.Value)})
 		}
 	}
-	return out, it.Error()
+	if err := it.Error(); err != nil {
+		return err
+	}
+	return j.AppendBatch(recs)
 }
-
-// Delete forgets a command (a row deletion newer than its record).
-func (j *accordJournal) Delete(id accord.TxnID) error {
-	b := lsm.NewBatch()
-	j.put(b, id, nil)
-	return j.apply(b)
-}
-
-// Compact is a no-op: each command has one record, replaced in place.
-func (j *accordJournal) Compact([]*accord.Command) error { return nil }
 
 // ---- executing transactions ----
 

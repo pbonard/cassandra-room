@@ -1,7 +1,6 @@
 package accord
 
 import (
-	"encoding/json"
 	"sync"
 	"time"
 )
@@ -33,11 +32,11 @@ func (a batchAdapter) AppendBatch(recs []Record) error {
 			}
 			continue
 		}
-		var c Command
-		if err := json.Unmarshal(r.Data, &c); err != nil {
+		c, err := decodeCommand(r.Data)
+		if err != nil {
 			return err
 		}
-		if err := a.Append(&c); err != nil {
+		if err := a.Append(c); err != nil {
 			return err
 		}
 	}

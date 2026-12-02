@@ -2,7 +2,6 @@ package accord
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"slices"
 	"sort"
@@ -521,12 +520,7 @@ func (s *store) setBootstrapped(pts BootstrapPoints) error {
 	rec := &Command{ID: bootstrapRecordID, Bootstrap: true, Bounds: slices.Clone(s.bootstrapped)}
 	s.bootstrapRec = rec
 	if s.gc != nil {
-		b, err := json.Marshal(rec)
-		if err != nil {
-			s.mu.Unlock()
-			return err
-		}
-		s.lastSeq = s.gc.enqueue(Record{ID: rec.ID, Data: b})
+		s.lastSeq = s.gc.enqueue(Record{ID: rec.ID, Data: encodeCommand(rec)})
 		return s.unlock()
 	}
 	err := s.n.cfg.Journal.Append(rec)

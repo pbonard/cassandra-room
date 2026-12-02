@@ -597,6 +597,25 @@ once below the durability sync-point bound.
   just because A and B share the same read replicas.
 - **Journal** (`Journal`, `AccordJournal`): every state change is made
   durable before the replica answers, and replayed at startup.
+  - **Format** (`codec.go`): a command is a binary record: a version byte,
+    a table of the node ids it mentions (timestamps and dependencies refer
+    to them by index), then its fields as varints, absent ones left out
+    (a dependency's HLC is the difference from the previous one on its key).
+    A command with dependencies takes a quarter of its JSON or less. Older
+    JSON records still decode.
+  - **Segments** (`SegmentJournal`, Cassandra's `journal` package): records
+    are appended to the active segment file, framed with their length and a
+    CRC32C; a full segment (32 MiB) is sealed and a new one started. An
+    index in memory points each command at its latest record. A torn record
+    at the end of the last segment (a crash mid-write) is cut off at
+    startup; anywhere else it is corruption, and the node does not start.
+  - **Compaction:** once the sealed segments hold as many superseded bytes
+    as live ones, a background compaction copies their live records into
+    one segment, named after the largest it replaces with the next
+    generation (so it replays after them), then removes them oldest first,
+    each removal synced. Deleted commands leave nothing in the output: after
+    a crash at any point, what is left replays to the same state, as a
+    command's deletion is never removed before its earlier records.
   - **Group commit** (`BatchJournal`): handlers encode their records under
     the store lock and queue them; one writer makes each batch durable with
     one sync, and a handler waits for its records after releasing the lock.
@@ -722,8 +741,10 @@ once below the durability sync-point bound.
   or before the node restarted) does the replica read nothing; the
   transaction then writes nothing and fails with "the schema of a table
   changed during the transaction; retry it".
-- **Storage:** the journal is an engine table (one row per command); each
-  group-committed batch is one synced write. Messages use `VerbAccord` on their own stage.
+- **Storage:** the journal's segments are in `accord_journal/` in the data
+  directory; each group-committed batch is one synced write. A journal an
+  older version kept in an engine table (one JSON row per command) is moved
+  into the segments at startup, then the table is dropped. Messages use `VerbAccord` on their own stage.
 
 ## Tests
 
@@ -793,6 +814,13 @@ once below the durability sync-point bound.
     write HLC floored at the execution timestamp and waiting for the
     execution epoch;
   - majority durability with a replica down, and its catching up.
+- `internal/accord/journal_test.go`: the codec against random commands
+  (and older JSON records), and the segmented journal: reopening, torn
+  tails, corrupt sealed segments, and crash images of the filesystem
+  (unsynced writes lost at random) taken while compactions run, each
+  reopening with every acknowledged record and no deleted one.
+  `TestAccordJournalMigration` (`internal/db`): an engine-table journal
+  moved into segments.
 - `internal/accord/review_test.go`: recovery across epochs, a `Truncated`
   outcome, and ephemeral reads retried at a newer epoch.
 - `TestTransactionSchemaPinned` (`internal/db`): a table changed under a
@@ -815,8 +843,7 @@ once below the durability sync-point bound.
 - **Range reads:** they are ephemeral, so they form a per-partition
   snapshot, not one across the range. Sync points are the only range
   transactions; as in Cassandra, `BEGIN TRANSACTION` rejects range reads.
-- **Unported upstream work:** per-shard command stores, a segmented binary
-  journal (records are JSON rows, group-committed), partial dependencies, `PrivilegedCoordinatorWithDeps`,
+- **Unported upstream work:** per-shard command stores, partial dependencies, `PrivilegedCoordinatorWithDeps`,
   replica-side execution, and Paxos migration (unnecessary here: Paxos was
   removed).
 - **Transaction results:** the result of a transaction is not paged (a

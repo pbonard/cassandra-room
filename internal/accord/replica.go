@@ -2,7 +2,6 @@ package accord
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"slices"
 	"sort"
@@ -197,11 +196,7 @@ func (s *store) saveLocked(c *command) error {
 	c.recoveries = 0
 	s.scheduleLocked(c, c.lastChange.Add(s.n.cfg.ProgressInterval))
 	if s.gc != nil {
-		b, err := json.Marshal(&c.Command)
-		if err != nil {
-			return err
-		}
-		s.lastSeq = s.gc.enqueue(Record{ID: c.ID, Data: b})
+		s.lastSeq = s.gc.enqueue(Record{ID: c.ID, Data: encodeCommand(&c.Command)})
 	} else if err := s.n.cfg.Journal.Append(&c.Command); err != nil {
 		s.n.metrics.journalErrors.Add(1)
 		return err
