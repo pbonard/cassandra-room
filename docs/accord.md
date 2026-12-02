@@ -166,7 +166,7 @@ once below the durability sync-point bound.
     `T2 (200)` committed on quorum `{n1, n2}` with `D1 = [T1 (100)]`, the
     coordinator crashes after `n1` reads, and a recovery on `{n2, n3}`
     discovers another conflicting transaction `T3` on `n3` and produces
-    `D2 = [T1 (100), T3]`. `T3` can never execute before `200` (say at  
+    `D2 = [T1 (100), T3]`. `T3` can never execute before `200` (say at
     `150`):
     1. *Before `T2`:* if `T3` had already committed at `150`, its 2-of-3
        quorum would have intersected `{n1, n2}`, so `T3` would already be
@@ -396,7 +396,7 @@ once below the durability sync-point bound.
 - **Epochs** (`Topologies`): an **epoch** is a cluster-wide version number
   (`1, 2, 3, ...`) that increments whenever the topology or schema changes
   (e.g. Epoch 1 owns `keyA` on `{n1, n2, n3}`; in Epoch 2, `n4` replaces
-  `n3` so `keyA` is on `{n1, n2, n4}`). Every `TxnID` (e.g. `{Epoch: 1, HLC: ..., Node: "n1", Kind: Write}`) 
+  `n3` so `keyA` is on `{n1, n2, n4}`). Every `TxnID` (e.g. `{Epoch: 1, HLC: ..., Node: "n1", Kind: Write}`)
   embeds the epoch when the transaction started (`TxnID.Epoch`), and `ExecuteAt`
   carries the epoch when it executes (`ExecuteAt.Epoch`). Each protocol
   phase needs a quorum in **every epoch** from `TxnID.Epoch` (or the oldest
