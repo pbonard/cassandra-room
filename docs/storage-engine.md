@@ -363,7 +363,10 @@ and `unified/Controller.java`.
   back. Scylla keeps such deletions in side "garbage collected" sstables;
   the engine instead releases the inputs that contributed to a purged row
   only together (`TestIncrementalReleasePurgeTie` checks this at each
-  release and after a crash there, and fails without it). Every edit
+  release and after a crash there, and fails without it). Only a removed
+  deletion or cell ties inputs: dropping an expired cell's value keeps the
+  cell, which shadows all it did, so a row changed only that way does not
+  hold its inputs back (`TestIncrementalReleaseValueDrop`). Every edit
   leaves a complete table. Fragments of one compaction share a run
   identifier. Flushes are cut into fragments the same way, so later
   compactions can release their output piece by piece. A compaction

@@ -885,3 +885,41 @@ func TestCompactionDropsExpiredValues(t *testing.T) {
 	compactAll(t, e, tbl, tableFileList(e, tbl))
 	require.Equal(t, []string{"live"}, rawRows(t, tbl))
 }
+
+// TestIncrementalReleaseValueDrop checks that dropping expired values does
+// not tie inputs: the cell stays (timestamp, local deletion time, TTL) and
+// shadows all it did, so nothing can come back if one input is released
+// before another. A holds expired cells, B live cells of another column, on
+// the same keys: every row has fragments in both and drops a value, yet
+// inputs are released early.
+func TestIncrementalReleaseValueDrop(t *testing.T) {
+	var clock atomic.Int64
+	clock.Store(1_000_000)
+	e, tbl := purgeEngine(t, vfs.NewMem(), &clock, TableOptions{FragmentSize: 2 << 10, GCGraceSeconds: 1000})
+	defer e.Close()
+	expiresAt := clock.Load() + 10
+	for i := 0; i < 1000; i++ {
+		putCell(t, e, fmt.Sprintf("k%04d", i), row.Cell{Column: 1, Timestamp: 1, LocalDeletionTime: expiresAt, TTL: 10, Value: []byte("expiring")})
+	}
+	require.NoError(t, tbl.Flush())
+	for i := 0; i < 1000; i++ {
+		putCell(t, e, fmt.Sprintf("k%04d", i), row.Cell{Column: 2, Timestamp: 2, LocalDeletionTime: row.NoDeletionTime, Value: []byte("live-value-larger-than-a")})
+	}
+	require.NoError(t, tbl.Flush())
+	clock.Store(expiresAt)
+	swaps := 0
+	e.testAfterEarlyRelease = func() { swaps++ }
+	compactAll(t, e, tbl, tableFileList(e, tbl))
+	// Tied, the inputs form one group and are only swapped out once the
+	// last fragment is sealed.
+	require.Greater(t, swaps, 5, "inputs released as the compaction goes")
+	for i := 0; i < 1000; i += 97 {
+		v, err := tbl.Get([]byte(fmt.Sprintf("k%04d", i)))
+		require.NoError(t, err)
+		r, err := row.Decode(v)
+		require.NoError(t, err)
+		require.Len(t, r.Cells, 2)
+		require.True(t, r.Cells[0].ValueDropped, "k%04d", i)
+		require.Equal(t, "live-value-larger-than-a", string(r.Cells[1].Value))
+	}
+}

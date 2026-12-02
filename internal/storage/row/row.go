@@ -650,14 +650,20 @@ func Summarize(v []byte, ldt func(int64)) (Stats, error) {
 // cells and no row deletion), so the row can be dropped. If nothing is
 // purged, it returns v itself, and changed and empty are false.
 func Purge(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(minTS, maxTS int64) (int64, error)) (out []byte, changed, empty bool, err error) {
-	out, changed, empty, _, err = PurgeAndSummarize(dst, v, nowSec, gcBefore, maxPurgeable, nil)
+	out, changed, _, empty, _, err = PurgeAndSummarize(dst, v, nowSec, gcBefore, maxPurgeable, nil)
 	return out, changed, empty, err
 }
 
 // PurgeAndSummarize is Purge that also returns the Stats of the result (as
 // Summarize would, reporting its local deletion times to ldt), from the
 // same single decoding of v.
-func PurgeAndSummarize(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(minTS, maxTS int64) (int64, error), ldt func(int64)) (out []byte, changed, empty bool, st Stats, err error) {
+//
+// purged reports that a deletion or a cell was removed, not only values
+// dropped: a dropped value keeps its cell (timestamp, local deletion time,
+// TTL), which still shadows all it shadowed, so only purged can let older
+// data stored elsewhere come back (compaction releases inputs together for
+// it). empty implies purged.
+func PurgeAndSummarize(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(minTS, maxTS int64) (int64, error), ldt func(int64)) (out []byte, changed, purged, empty bool, st Stats, err error) {
 	d := newDecoder(v)
 	candidate := func(ldt int64) bool { return ldt < gcBefore && ldt <= nowSec }
 	cand := false
@@ -691,15 +697,15 @@ func PurgeAndSummarize(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(
 		drop = drop || c.canDropValue(nowSec)
 	}
 	if d.err != nil {
-		return nil, false, false, Stats{}, d.err
+		return nil, false, false, false, Stats{}, d.err
 	}
-	unchanged := func() ([]byte, bool, bool, Stats, error) {
+	unchanged := func() ([]byte, bool, bool, bool, Stats, error) {
 		if ldt != nil {
 			for _, t := range ldts {
 				ldt(t)
 			}
 		}
-		return v, false, false, st, nil
+		return v, false, false, false, st, nil
 	}
 	if !cand && !drop {
 		return unchanged()
@@ -707,7 +713,7 @@ func PurgeAndSummarize(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(
 	limit := int64(math.MinInt64) // nothing to purge
 	if cand {
 		if limit, err = maxPurgeable(minTS, maxTS); err != nil {
-			return nil, false, false, Stats{}, err
+			return nil, false, false, false, Stats{}, err
 		}
 	}
 	shouldPurge := func(ts, ldt int64) bool { return candidate(ldt) && ts < limit }
@@ -717,16 +723,16 @@ func PurgeAndSummarize(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(
 		rowPool.Put(r)
 	}()
 	if err := decodeInto(r, v); err != nil {
-		return nil, false, false, Stats{}, err
+		return nil, false, false, false, Stats{}, err
 	}
 	if !r.Deletion.IsLive() && shouldPurge(r.Deletion.MarkedForDeleteAt, r.Deletion.LocalDeletionTime) {
 		r.Deletion = Deletion{MarkedForDeleteAt: NoTimestamp}
-		changed = true
+		changed, purged = true, true
 	}
 	kept := r.Cells[:0]
 	for _, c := range r.Cells {
 		if c.LocalDeletionTime != NoDeletionTime && !c.IsLive(nowSec) && shouldPurge(c.Timestamp, c.LocalDeletionTime) {
-			changed = true
+			changed, purged = true, true
 			continue
 		}
 		if c.canDropValue(nowSec) {
@@ -741,9 +747,9 @@ func PurgeAndSummarize(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(
 	}
 	empty = len(r.Cells) == 0 && r.Deletion.IsLive()
 	if empty {
-		return dst, true, true, newStats(), nil
+		return dst, true, true, true, newStats(), nil
 	}
-	return Append(dst, r), true, false, statsOf(r, ldt), nil
+	return Append(dst, r), true, purged, false, statsOf(r, ldt), nil
 }
 
 // statsOf is Summarize of a decoded row.
@@ -820,7 +826,7 @@ func markerTime(c *Cell) (int64, bool) {
 func (Merger) Summarize(v []byte, ldt func(int64)) (Stats, error) { return Summarize(v, ldt) }
 
 // PurgeAndSummarize implements lsm.Purger.
-func (Merger) PurgeAndSummarize(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(minTS, maxTS int64) (int64, error), ldt func(int64)) ([]byte, bool, bool, Stats, error) {
+func (Merger) PurgeAndSummarize(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(minTS, maxTS int64) (int64, error), ldt func(int64)) ([]byte, bool, bool, bool, Stats, error) {
 	return PurgeAndSummarize(dst, v, nowSec, gcBefore, maxPurgeable, ldt)
 }
 

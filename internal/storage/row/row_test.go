@@ -289,17 +289,35 @@ func TestDropExpiredValues(t *testing.T) {
 }
 
 // TestPurgeAndSummarize checks that the stats PurgeAndSummarize returns are
-// Summarize's of its output, with the same reported deletion times.
+// Summarize's of its output, with the same reported deletion times, and
+// that purged reports exactly that a deletion or a cell was removed (not
+// only values dropped).
 func TestPurgeAndSummarize(t *testing.T) {
 	rng := rand.New(rand.NewPCG(8, 9))
+	valueOnly := 0
 	for i := 0; i < 20000; i++ {
 		a := randomRow(rng)
 		now := int64(rng.IntN(6))
 		limit := int64(rng.IntN(25))
 		var got []int64
-		out, _, empty, st, err := PurgeAndSummarize(nil, a, now, now-int64(rng.IntN(3)),
+		out, changed, purged, empty, st, err := PurgeAndSummarize(nil, a, now, now-int64(rng.IntN(3)),
 			func(int64, int64) (int64, error) { return limit, nil }, func(t int64) { got = append(got, t) })
 		require.NoError(t, err)
+		ra, err := Decode(a)
+		require.NoError(t, err)
+		removed := empty
+		if !empty {
+			ro, err := Decode(out)
+			require.NoError(t, err)
+			removed = len(ro.Cells) < len(ra.Cells) || ro.Deletion != ra.Deletion
+		}
+		require.Equal(t, removed, purged, "row %d", i)
+		if purged {
+			require.True(t, changed)
+		}
+		if changed && !purged {
+			valueOnly++
+		}
 		if empty {
 			require.Zero(t, st.Cells)
 			require.Empty(t, got)
@@ -311,6 +329,7 @@ func TestPurgeAndSummarize(t *testing.T) {
 		require.Equal(t, ws, st)
 		require.Equal(t, want, got)
 	}
+	require.Positive(t, valueOnly, "rows changed only by dropping values")
 }
 
 // TestSplitByTimestamp checks that a row's parts land in the buckets of

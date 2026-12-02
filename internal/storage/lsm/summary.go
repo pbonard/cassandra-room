@@ -18,8 +18,10 @@ type Purger interface {
 	// PurgeAndSummarize drops the parts of v whose deletion is older than
 	// gcBefore and whose timestamp is below maxPurgeable (see row.Purge),
 	// and returns the result's statistics, as Summarize would, from the
-	// same decoding.
-	PurgeAndSummarize(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(minTS, maxTS int64) (int64, error), ldt func(int64)) (out []byte, changed, empty bool, st row.Stats, err error)
+	// same decoding. purged reports that a deletion or a cell was removed;
+	// a row can change without it (an expired cell's value dropped, which
+	// shadows all it did before), and only purged ties inputs together.
+	PurgeAndSummarize(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(minTS, maxTS int64) (int64, error), ldt func(int64)) (out []byte, changed, purged, empty bool, st row.Stats, err error)
 }
 
 // fileStats is an sstable's summary (Cassandra's Statistics.db: maximum

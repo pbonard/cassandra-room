@@ -1852,16 +1852,17 @@ func (c *compaction) compactShard(s int) error {
 			// One decoding purges the row and yields its statistics.
 			key := mi.key
 			hist = ldtHistogram{}
-			out, changed, empty, st, err := purger.PurgeAndSummarize(purged[:0], value, nowSec, gcBefore, func(minTS, maxTS int64) (int64, error) {
+			out, changed, purgedSome, empty, st, err := purger.PurgeAndSummarize(purged[:0], value, nowSec, gcBefore, func(minTS, maxTS int64) (int64, error) {
 				return lookup.maxPurgeable(key, minTS, maxTS)
 			}, func(ldt int64) { hist.add(ldt, 1) })
 			if err != nil {
 				return fail(err)
 			}
-			if changed && incremental && len(mi.cur) > 1 {
+			if purgedSome && incremental && len(mi.cur) > 1 {
 				// The inputs holding this row's fragments are released
 				// together: a purged deletion may have shadowed data in
-				// another of them.
+				// another of them. Dropping an expired cell's value does
+				// not tie them: the cell stays and shadows what it did.
 				contrib = contrib[:0]
 				for _, ent := range mi.cur {
 					contrib = append(contrib, srcInput[ent.src])
