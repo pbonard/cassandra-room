@@ -115,8 +115,9 @@ const (
 	tagDropTable   = 7  // table
 	tagFlushedSeq  = 8  // table, seq
 	tagFileStats   = 9  // table, num, fileStats without cells (M5); follows tagAddFile
-	tagFileStats2  = 10 // table, num, fileStats; follows the file's tagAddFile
+	tagFileStats2  = 10 // table, num, fileStats without minValueExpiry; follows the file's tagAddFile
 	tagFileRun     = 11 // table, num, run; follows the file's tagAddFile
+	tagFileStats3  = 12 // table, num, fileStats; follows the file's tagAddFile
 )
 
 var errCorruptManifest = errors.New("lsm: corrupt manifest")
@@ -147,7 +148,7 @@ func (e *versionEdit) encode() []byte {
 			b = appendInternalKey(b, f.smallest)
 			b = appendInternalKey(b, f.largest)
 			if f.stats.valid {
-				put(tagFileStats2, id, f.num)
+				put(tagFileStats3, id, f.num)
 				b = appendFileStats(b, &f.stats)
 			}
 			if f.run != 0 && f.run != f.num {
@@ -258,16 +259,22 @@ func decodeVersionEdit(b []byte) (*versionEdit, error) {
 			if err == nil {
 				t.added[len(t.added)-1].run = run
 			}
-		case tagFileStats, tagFileStats2:
+		case tagFileStats, tagFileStats2, tagFileStats3:
 			t := tableEditFor(TableID(readNum()))
 			num := readNum()
 			s := fileStats{valid: true, created: readVarint(), entries: readNum()}
-			if tag == tagFileStats2 {
+			if tag != tagFileStats {
 				s.cells = readNum()
 			} else {
 				s.cells = s.entries // M5 files: one cell per row assumed
 			}
 			s.tombstones, s.maxLDT, s.minLDT = readNum(), readVarint(), readVarint()
+			if tag == tagFileStats3 {
+				s.minValueExpiry = readVarint()
+			} else {
+				// No expiring cell expires before the earliest deletion time.
+				s.minValueExpiry = s.minLDT
+			}
 			n := readNum()
 			if err == nil && n > uint64(len(b)) {
 				err = errCorruptManifest

@@ -82,7 +82,8 @@ What Pebble's format holds for Cassandra:
 - cells are encoded in the value by `internal/storage/row` (section 4); a
   live cell without TTL, the common case, stores only its column, flags,
   timestamp and value: the local deletion time and TTL that every cell
-  carried before (11 bytes) are implied by a flag (row format version 3);
+  carried before (11 bytes) are implied by a flag (row format version 3;
+  version 4 adds a bit for expired cells whose value was dropped);
 - the Bloom filter is built on the partition prefix through a `Comparer`
   whose `Split` returns its length;
 - blocks are compressed per the table's `compression` option
@@ -116,10 +117,15 @@ repair, hinted handoff and client-supplied timestamps cause routinely. So:
     superseding deletion wins (`DeletionTime.supersedes`);
   - merging is commutative, associative and idempotent (tested on random
     rows), so fragments combine in any order;
-  - the encoding (version 3) gives each cell a header `column << 4 |
+  - the encoding (version 4) gives each cell a header `column << 4 |
     flags` and, unless the `live` flag says it is a live cell without TTL,
-    its local deletion time and TTL. Version 2 values (no `live` flag) are
-    still read, and rewritten as version 3 by the next merge or compaction.
+    its local deletion time and `TTL << 1 | valueDropped` (see "Expired
+    cells lose their value", section 9). Version 2 values (no `live` flag)
+    and version 3 values (TTL alone) are still read, and rewritten as
+    version 4 by the next merge or compaction. The `valueDropped` bit is in
+    the TTL field, which only tombstones and expiring cells store, because
+    widening the header to `column << 5` would make every cell of columns
+    4 to 7 a byte longer.
     For a ten-cell row of one write this takes the value from 293 to 185
     bytes and encoding, decoding and merging about 30% less time
     (`BenchmarkRowFormat`); `BenchmarkRowSpace` reports the bytes per row
@@ -357,7 +363,10 @@ and `unified/Controller.java`.
   back. Scylla keeps such deletions in side "garbage collected" sstables;
   the engine instead releases the inputs that contributed to a purged row
   only together (`TestIncrementalReleasePurgeTie` checks this at each
-  release and after a crash there, and fails without it). Every edit
+  release and after a crash there, and fails without it). Only a removed
+  deletion or cell ties inputs: dropping an expired cell's value keeps the
+  cell, which shadows all it did, so a row changed only that way does not
+  hold its inputs back (`TestIncrementalReleaseValueDrop`). Every edit
   leaves a complete table. Fragments of one compaction share a run
   identifier. Flushes are cut into fragments the same way, so later
   compactions can release their output piece by piece. A compaction
@@ -541,19 +550,47 @@ differences it found were fixed or are listed.) Cell reconciliation
   later (`row.TestPurgeInvisible` checks this on random rows; changing the
   strict `<` to `<=` already fails it). A row left with nothing is dropped.
 - **Cheaper than it sounds.** Compaction decodes rows only if some input's
-  summary says it may hold a deletion past `gcBefore`; otherwise rows are
-  copied undecoded, as in M3.1. When it does, one decoding per row both
+  summary says it may hold a deletion past `gcBefore`, or an expired cell
+  that still has its value (below); otherwise rows are copied undecoded, as
+  in M3.1. When it does, one decoding per row both
   purges it and yields its statistics (`row.PurgeAndSummarize`), into a
   pooled scratch row. The lookups run only for rows with a candidate, skip
   sources whose data is all newer than every candidate, stop at the first
   source at or below the oldest candidate, read memtable fragments without
   merging them, and reuse one point iterator per sstable for the whole
   compaction shard (rows come in key order).
-- **Not ported: turning expired cells into tombstones.** Cassandra rewrites
-  an expired cell that cannot be purged yet as a tombstone (smaller). A
-  tombstone beats an expiring cell of the same timestamp, so the rewrite
-  could hide a later-expiring cell stored elsewhere; the engine keeps the
-  expired cell until it can be purged.
+- **Expired cells lose their value.** Cassandra rewrites an expired cell
+  that cannot be purged yet as a tombstone (`AbstractCell.purge`): it is
+  smaller, and dead whatever the reader's clock. But a tombstone beats an
+  expiring cell of the same timestamp, so the rewrite can hide a
+  later-expiring cell stored elsewhere: with cells A (expires at T+10) and
+  B (T+100) of the same timestamp in two sstables, B wins until A's sstable
+  is compacted alone after T+10, and then A's tombstone hides B 90 seconds
+  early. The engine instead keeps the expiring cell (timestamp, local
+  deletion time, TTL) and drops only its value, marking it `ValueDropped`:
+  `IsLive` treats it as dead at any time, so a coordinator whose clock is
+  behind reads `null`, as with Cassandra's tombstone, never an empty value
+  it would take for live. Reconciliation never consults the flag before
+  the value (a dropped value is the empty value), and between equal values
+  the cell that kept it wins. Values are dropped only once a cell has
+  expired, so dropping never lets an expired cell beat a cell it did not
+  already beat, and no live cell's outcome changes. The cell is
+  purged at its expiry time plus gc grace, where Cassandra's tombstone
+  takes the write time (`localDeletionTime − ttl`) and can go a full gc
+  grace earlier. Each sstable's summary records the earliest expiry of a
+  cell that still has its value (`minValueExpiry`; files from before have
+  their `minLDT` instead, a lower bound), so compaction decodes rows for
+  this only once that time has passed, and a file whose values were all
+  dropped is copied undecoded again.
+- **Read responses drop expired values too.** A replica that compacted a
+  row and one that did not would otherwise return different bytes, so
+  their read digests would differ for the whole gc grace and every read of
+  the row would read repair. As Cassandra's `ReadCommand` carries the
+  coordinator's `nowInSec` and replicas purge their responses with it,
+  point and range read requests carry the coordinator's time, and replicas
+  drop the values of cells expired at that time from the rows they return
+  (requests without it, from older nodes, use the replica's own clock).
+  Repair's Merkle trees already hash rows through the same purge.
 - **The gc grace contract.** As in Cassandra, a write that arrives after a
   deletion was purged, with an older timestamp than the deletion, is not
   shadowed by it: `gc_grace_seconds` bounds how late writes (hints, repair)

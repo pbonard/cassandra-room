@@ -356,9 +356,22 @@ func runModel(t *testing.T, seed uint64) {
 			}
 			return
 		}
-		// Without purging, rows match byte for byte. Empty rows (no cells,
-		// no deletion) carry nothing and may be dropped: an sstable of them
-		// counts as fully expired.
+		// Without purging, rows match byte for byte, once the values of
+		// cells expired by now are dropped: compactions dropped those of
+		// cells expired when they ran. Empty rows (no cells, no deletion)
+		// carry nothing and may be dropped: an sstable of them counts as
+		// fully expired.
+		norm := func(v []byte) []byte {
+			out, err := row.DropExpiredValues(nil, v, now)
+			require.NoError(t, err)
+			return out
+		}
+		for k, v := range want {
+			want[k] = norm(v)
+		}
+		for k, v := range got {
+			got[k] = norm(v)
+		}
 		empty := func(v []byte) bool {
 			r, err := row.Decode(v)
 			require.NoError(t, err)
@@ -372,7 +385,7 @@ func runModel(t *testing.T, seed uint64) {
 		for k, v := range want {
 			g, err := tbl.Get([]byte(k))
 			if empty(v) {
-				require.True(t, errors.Is(err, ErrNotFound) || (err == nil && bytes.Equal(v, g)), "get: key %s", k)
+				require.True(t, errors.Is(err, ErrNotFound) || (err == nil && bytes.Equal(v, norm(g))), "get: key %s", k)
 				if gv, ok := got[k]; ok {
 					require.True(t, bytes.Equal(v, gv), "scan: key %s", k)
 				}
@@ -380,7 +393,7 @@ func runModel(t *testing.T, seed uint64) {
 			}
 			require.True(t, bytes.Equal(v, got[k]), "scan: key %s", k)
 			require.NoError(t, err)
-			require.True(t, bytes.Equal(v, g), "get: key %s", k)
+			require.True(t, bytes.Equal(v, norm(g)), "get: key %s", k)
 		}
 	}
 	check := func(e *Engine, frags []frag) {

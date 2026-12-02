@@ -1353,7 +1353,11 @@ func (p *proxy) liveHint(payload []byte) ([]byte, bool) {
 
 // ---- reads ----
 
-func (p *proxy) source(t *Table, id lsm.TableID, cl primitive.ConsistencyLevel) (source, error) {
+// source reads table id at cl. nowSec is the statement's time (protocol v5
+// NOW_IN_SECONDS, or the time the statement started): every read request
+// carries it, as Cassandra's ReadCommand carries nowInSec, so replicas judge
+// expiry at the same second the coordinator does, on every page and range.
+func (p *proxy) source(t *Table, id lsm.TableID, cl primitive.ConsistencyLevel, nowSec int64) (source, error) {
 	if _, err := p.d.engine.Table(id); err != nil {
 		return nil, invalidf("table %s.%s was dropped", t.Keyspace, t.Name)
 	}
@@ -1367,9 +1371,9 @@ func (p *proxy) source(t *Table, id lsm.TableID, cl primitive.ConsistencyLevel) 
 	}
 	k := p.d.schema.Load().Keyspaces[t.Keyspace]
 	if k == nil || k.virtual {
-		return localStorage{p.d}.source(t, id, cl)
+		return localStorage{p.d}.source(t, id, cl, nowSec)
 	}
-	return &distSource{p: p, k: k, id: id, cl: cl}, nil
+	return &distSource{p: p, k: k, id: id, cl: cl, nowSec: nowSec}, nil
 }
 
 type distSource struct {
@@ -1378,6 +1382,8 @@ type distSource struct {
 	k     *Keyspace
 	id    lsm.TableID
 	cl    primitive.ConsistencyLevel
+	// nowSec is the statement's time, sent with every read request.
+	nowSec int64
 }
 
 // policy is the table's speculative_retry option.
@@ -1397,23 +1403,53 @@ func encodeKey(id lsm.TableID, parts ...[]byte) []byte {
 	return b
 }
 
-func decodeParts(b []byte, n int) (lsm.TableID, [][]byte, error) {
+func decodeParts(b []byte, n int) (lsm.TableID, [][]byte, []byte, error) {
 	bad := errors.New("db: corrupt read request")
 	id, k := binary.Uvarint(b)
 	if k <= 0 {
-		return 0, nil, bad
+		return 0, nil, nil, bad
 	}
 	b = b[k:]
 	out := make([][]byte, n)
 	for i := range out {
 		l, k := binary.Uvarint(b)
 		if k <= 0 || uint64(len(b)-k) < l {
-			return 0, nil, bad
+			return 0, nil, nil, bad
 		}
 		out[i] = b[k : k+int(l)]
 		b = b[k+int(l):]
 	}
-	return lsm.TableID(id), out, nil
+	return lsm.TableID(id), out, b, nil
+}
+
+// encodeRead is encodeKey for a read, followed by the coordinator's time
+// (Unix seconds), as Cassandra's ReadCommand carries nowInSec: replicas
+// judge with it which cells have expired.
+func encodeRead(id lsm.TableID, nowSec int64, parts ...[]byte) []byte {
+	return binary.AppendVarint(encodeKey(id, parts...), nowSec)
+}
+
+// readNow returns the coordinator's time that follows a read request's
+// parts, or this node's for a request without it (from a node that does not
+// send it). Anything else after the parts is a corrupt request.
+func (p *proxy) readNow(rest []byte) (int64, error) {
+	if len(rest) == 0 {
+		return p.d.opts.Now().Unix(), nil
+	}
+	now, k := binary.Varint(rest)
+	if k <= 0 || k != len(rest) {
+		return 0, errors.New("db: corrupt read request")
+	}
+	return now, nil
+}
+
+// readValue is the row a replica returns for a read: the values of cells
+// expired at the coordinator's time nowSec are dropped, so replicas that
+// compacted the row and replicas that did not return the same bytes, and
+// their digests match (Cassandra purges read responses with the command's
+// nowInSec).
+func readValue(v []byte, nowSec int64) ([]byte, error) {
+	return row.DropExpiredValues(nil, v, nowSec)
 }
 
 func (p *proxy) handleReadRow(ctx context.Context, from string, payload []byte) ([]byte, error) {
@@ -1422,7 +1458,11 @@ func (p *proxy) handleReadRow(ctx context.Context, from string, payload []byte) 
 		return nil, err
 	}
 	defer done()
-	id, parts, err := decodeParts(payload, 1)
+	id, parts, rest, err := decodeParts(payload, 1)
+	if err != nil {
+		return nil, err
+	}
+	nowSec, err := p.readNow(rest)
 	if err != nil {
 		return nil, err
 	}
@@ -1443,6 +1483,9 @@ func (p *proxy) handleReadRow(ctx context.Context, from string, payload []byte) 
 	}
 	if v == nil {
 		return []byte{0}, nil // all shadowed by a deletion
+	}
+	if v, err = readValue(v, nowSec); err != nil {
+		return nil, err
 	}
 	return append([]byte{1}, v...), nil
 }
@@ -1625,7 +1668,7 @@ func (s *distSource) getOnce(pl *placement, key []byte) (_ []byte, behind string
 		digest []byte
 	}
 	ch := make(chan resp, len(reps))
-	payload := fenced(pl.epoch, encodeKey(s.id, key))
+	payload := fenced(pl.epoch, encodeRead(s.id, s.nowSec, key))
 	lat := s.p.latency(s.id)
 	ask := func(r *cluster.Node, data bool) {
 		start := time.Now()
@@ -1848,7 +1891,11 @@ func (p *proxy) handleReadRange(ctx context.Context, from string, payload []byte
 		return nil, err
 	}
 	defer done()
-	id, parts, err := decodeParts(payload, 2)
+	id, parts, rest, err := decodeParts(payload, 2)
+	if err != nil {
+		return nil, err
+	}
+	nowSec, err := p.readNow(rest)
 	if err != nil {
 		return nil, err
 	}
@@ -1885,6 +1932,9 @@ func (p *proxy) handleReadRange(ctx context.Context, from string, payload []byte
 		if v == nil {
 			continue // shadowed by a deletion
 		}
+		if v, err = readValue(v, nowSec); err != nil {
+			return nil, err
+		}
 		out = binary.AppendUvarint(out, uint64(len(it.Key())))
 		out = append(out, it.Key()...)
 		out = binary.AppendUvarint(out, uint64(len(v)))
@@ -1901,7 +1951,11 @@ func (p *proxy) handleReadRangeReverse(ctx context.Context, from string, payload
 		return nil, err
 	}
 	defer done()
-	id, parts, err := decodeParts(payload, 2)
+	id, parts, rest, err := decodeParts(payload, 2)
+	if err != nil {
+		return nil, err
+	}
+	nowSec, err := p.readNow(rest)
 	if err != nil {
 		return nil, err
 	}
@@ -1940,6 +1994,9 @@ func (p *proxy) handleReadRangeReverse(ctx context.Context, from string, payload
 		}
 		if v == nil {
 			continue // shadowed by a deletion
+		}
+		if v, err = readValue(v, nowSec); err != nil {
+			return nil, err
 		}
 		out = binary.AppendUvarint(out, uint64(len(it.Key())))
 		out = append(out, it.Key()...)
@@ -2164,8 +2221,9 @@ func (s *distSource) fetch(pl *placement, reps []*cluster.Node, need ackNeed, fr
 		err  error
 	}
 	ch := make(chan resp, len(reps))
+	payload := fenced(pl.epoch, encodeRead(it.s.id, it.s.nowSec, from, to))
 	ask := func(r *cluster.Node) {
-		b, err := p.m.Request(ctx, r.Addr, verb, fenced(pl.epoch, encodeKey(it.s.id, from, to)))
+		b, err := p.m.Request(ctx, r.Addr, verb, payload)
 		if err != nil {
 			ch <- resp{node: r, err: err}
 			return

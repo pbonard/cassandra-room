@@ -9,12 +9,17 @@ import (
 )
 
 // appendV2 encodes r in version 2, the format before the cellLive flag.
-func appendV2(r *Row) []byte {
+func appendV2(r *Row) []byte { return appendOld(r, 2) }
+
+// appendV3 encodes r in version 3, the format before the valueDropped bit.
+func appendV3(r *Row) []byte { return appendOld(r, 3) }
+
+func appendOld(r *Row, ver byte) []byte {
 	flags := byte(0)
 	if !r.Deletion.IsLive() {
 		flags |= flagHasDeletion
 	}
-	dst := []byte{2, flags}
+	dst := []byte{ver, flags}
 	if flags&flagHasDeletion != 0 {
 		dst = binary.AppendVarint(dst, r.Deletion.MarkedForDeleteAt)
 		dst = binary.AppendVarint(dst, r.Deletion.LocalDeletionTime)
@@ -32,14 +37,24 @@ func appendV2(r *Row) []byte {
 		if c.ComplexDeletion {
 			f |= cellComplexDeletion
 		}
-		dst = binary.AppendUvarint(dst, uint64(c.Column)<<3|f)
+		live := ver == 3 && c.LocalDeletionTime == NoDeletionTime && c.TTL == 0
+		if ver == 2 {
+			dst = binary.AppendUvarint(dst, uint64(c.Column)<<3|f)
+		} else {
+			if live {
+				f |= cellLive
+			}
+			dst = binary.AppendUvarint(dst, uint64(c.Column)<<4|f)
+		}
 		if c.Path != nil {
 			dst = binary.AppendUvarint(dst, uint64(len(c.Path)))
 			dst = append(dst, c.Path...)
 		}
 		dst = binary.AppendVarint(dst, c.Timestamp)
-		dst = binary.AppendVarint(dst, c.LocalDeletionTime)
-		dst = binary.AppendUvarint(dst, uint64(c.TTL))
+		if !live {
+			dst = binary.AppendVarint(dst, c.LocalDeletionTime)
+			dst = binary.AppendUvarint(dst, uint64(c.TTL))
+		}
 		if !c.IsTombstone() {
 			dst = binary.AppendUvarint(dst, uint64(len(c.Value)))
 			dst = append(dst, c.Value...)
@@ -63,13 +78,21 @@ func formatRow() *Row {
 	}
 }
 
-// TestFormatV3 checks that version 3 round-trips every kind of cell, that
-// version 2 values still decode and merge, and that live cells lose their
-// deletion time and TTL.
-func TestFormatV3(t *testing.T) {
+// TestFormatV4 checks that version 4 round-trips every kind of cell, that
+// versions 2 and 3 values still decode and merge, and that live cells lose
+// their deletion time and TTL.
+func TestFormatV4(t *testing.T) {
 	r := formatRow()
-	v3, v2 := Append(nil, r), appendV2(r)
-	require.Equal(t, byte(3), v3[0])
+	v4, v3, v2 := Append(nil, r), appendV3(r), appendV2(r)
+	require.Equal(t, byte(4), v4[0])
+	// Version 4 differs from version 3 only in the TTL field.
+	got, err := Decode(v3)
+	require.NoError(t, err)
+	require.Equal(t, r, got)
+	m, err := Merge(nil, v3, v3)
+	require.NoError(t, err)
+	require.Equal(t, v4, m)
+	v3 = v4
 	for _, v := range [][]byte{v3, v2} {
 		got, err := Decode(v)
 		require.NoError(t, err)
@@ -83,13 +106,13 @@ func TestFormatV3(t *testing.T) {
 	counter := &Row{Deletion: Deletion{MarkedForDeleteAt: NoTimestamp}, Cells: []Cell{
 		{Column: 5, Counter: true, Timestamp: 16, LocalDeletionTime: NoDeletionTime, Value: bytes.Repeat([]byte{7}, counterShardSize)},
 	}}
-	for _, v := range [][]byte{Append(nil, counter), appendV2(counter)} {
+	for _, v := range [][]byte{Append(nil, counter), appendV2(counter), appendV3(counter)} {
 		got, err := Decode(v)
 		require.NoError(t, err)
 		require.Equal(t, counter, got)
 	}
 
-	// Merging a version 2 value gives the version 3 encoding.
+	// Merging a version 2 value gives the current encoding.
 	other := Append(nil, &Row{Deletion: Deletion{MarkedForDeleteAt: NoTimestamp}, Cells: []Cell{live(2, 20, "b")}})
 	m2, err := Merge(nil, v2, other)
 	require.NoError(t, err)
@@ -107,6 +130,26 @@ func TestFormatV3(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, s3, s2)
 
-	_, err = Decode([]byte{4, 0, 0})
+	_, err = Decode([]byte{5, 0, 0})
+	require.ErrorIs(t, err, ErrCorrupt)
+}
+
+// TestFormatValueDropped checks that a cell whose value was dropped
+// round-trips without its value, and that the flag on a cell without TTL is
+// rejected.
+func TestFormatValueDropped(t *testing.T) {
+	c := expiring(3, 12, 300, 60, "")
+	c.dropValue()
+	r := &Row{Deletion: Deletion{MarkedForDeleteAt: NoTimestamp}, Cells: []Cell{c}}
+	v := Append(nil, r)
+	got, err := Decode(v)
+	require.NoError(t, err)
+	require.Equal(t, r, got)
+	kept := Append(nil, &Row{Deletion: Deletion{MarkedForDeleteAt: NoTimestamp}, Cells: []Cell{expiring(3, 12, 300, 60, "")}})
+	require.Equal(t, len(kept)-1, len(v), "no value length")
+
+	bad := Append(nil, &Row{Deletion: Deletion{MarkedForDeleteAt: NoTimestamp}, Cells: []Cell{tombstone(2, 11, 200)}})
+	bad[len(bad)-1] |= ttlValueDropped // a tombstone ends with its TTL
+	_, err = Decode(bad)
 	require.ErrorIs(t, err, ErrCorrupt)
 }

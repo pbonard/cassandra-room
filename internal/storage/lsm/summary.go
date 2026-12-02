@@ -18,8 +18,10 @@ type Purger interface {
 	// PurgeAndSummarize drops the parts of v whose deletion is older than
 	// gcBefore and whose timestamp is below maxPurgeable (see row.Purge),
 	// and returns the result's statistics, as Summarize would, from the
-	// same decoding.
-	PurgeAndSummarize(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(minTS, maxTS int64) (int64, error), ldt func(int64)) (out []byte, changed, empty bool, st row.Stats, err error)
+	// same decoding. purged reports that a deletion or a cell was removed;
+	// a row can change without it (an expired cell's value dropped, which
+	// shadows all it did before), and only purged ties inputs together.
+	PurgeAndSummarize(dst, v []byte, nowSec, gcBefore int64, maxPurgeable func(minTS, maxTS int64) (int64, error), ldt func(int64)) (out []byte, changed, purged, empty bool, st row.Stats, err error)
 }
 
 // fileStats is an sstable's summary (Cassandra's Statistics.db: maximum
@@ -42,13 +44,17 @@ type fileStats struct {
 	// minLDT is the earliest local deletion time of a droppable part
 	// (row.NoDeletionTime if none): nothing in the file is purgeable before.
 	minLDT int64
+	// minValueExpiry is the earliest expiry time of an expiring cell that
+	// still holds its value (row.NoDeletionTime if none): compaction has no
+	// value to drop before.
+	minValueExpiry int64
 	// hist estimates the drop times (local deletion times) of the droppable
 	// parts.
 	hist ldtHistogram
 }
 
 func newFileStats(created int64) fileStats {
-	return fileStats{valid: true, created: created, maxLDT: math.MinInt64, minLDT: row.NoDeletionTime}
+	return fileStats{valid: true, created: created, maxLDT: math.MinInt64, minLDT: row.NoDeletionTime, minValueExpiry: row.NoDeletionTime}
 }
 
 // add accounts for one row.
@@ -58,6 +64,7 @@ func (s *fileStats) add(r *row.Stats) {
 	s.tombstones += uint64(r.Tombstones)
 	s.maxLDT = max(s.maxLDT, r.MaxLDT)
 	s.minLDT = min(s.minLDT, r.MinLDT)
+	s.minValueExpiry = min(s.minValueExpiry, r.MinValueExpiry)
 }
 
 // union combines the summaries of compaction inputs into a bound for the
@@ -75,6 +82,7 @@ func unionStats(created int64, files []*fileMeta) fileStats {
 		s.tombstones += f.stats.tombstones
 		s.maxLDT = max(s.maxLDT, f.stats.maxLDT)
 		s.minLDT = min(s.minLDT, f.stats.minLDT)
+		s.minValueExpiry = min(s.minValueExpiry, f.stats.minValueExpiry)
 		s.hist.merge(&f.stats.hist)
 	}
 	return s
@@ -151,6 +159,7 @@ func appendFileStats(b []byte, s *fileStats) []byte {
 	b = binary.AppendUvarint(b, s.tombstones)
 	b = binary.AppendVarint(b, s.maxLDT)
 	b = binary.AppendVarint(b, s.minLDT)
+	b = binary.AppendVarint(b, s.minValueExpiry)
 	b = binary.AppendUvarint(b, uint64(len(s.hist.points)))
 	for i := range s.hist.points {
 		b = binary.AppendVarint(b, s.hist.points[i])
