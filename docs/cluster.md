@@ -228,7 +228,7 @@ client certificates (`-admin-ca`):
 | `POST /api/v1/load` | `{"keyspace","table","files","consistency"}`: write sstables' rows through the coordinator to their replicas in this cluster, whatever its topology (sstableloader); `ALL` by default |
 | `POST /api/v1/commitlog/archive` | close the commit log's segment, so every acknowledged write is archived; `{"files"}`: the archived segments (needs `-commitlog-archive-dir`) |
 | `POST /api/v1/commitlog/replay` | `{"files","tables","until"}`: replay archived segments on this node, leaving out what was written after `until` (microseconds); `tables` maps the storage ids a snapshot reported to `keyspace.table` |
-| `GET /metrics` | Prometheus metrics: client requests' latency (by kind and consistency level) and errors (timeouts, unavailables...), each table's size, sstables and memtables, flushes and compactions, hints, nodes up and down by data center, dropped and forwarded messages, thread pools, Accord's paths, recoveries and queues, native connections, the Go runtime and process |
+| `GET /metrics` | Prometheus metrics: client requests' latency (by kind and consistency level) and errors (timeouts, unavailables...), each table's size, sstables and memtables, flushes and compactions, hints, streamed bytes (by direction, and whether by `sendfile`/`splice`, copied or in messages), nodes up and down by data center, dropped and forwarded messages, thread pools, Accord's paths, recoveries and queues, native connections, the Go runtime and process |
 
 A restore is a truncate (new, empty storage on every node) followed by each
 node importing its own snapshot files. Into a cluster of another topology
@@ -251,13 +251,22 @@ container to set per-pod flags.
 - **Streaming** (`internal/db/stream.go`) moves ranges as sstable files,
   as Cassandra's entire-sstable streaming does: the source exports the
   range (sstables wholly inside it hard-linked, the sections of the others
-  written out), the receiver pulls the files in 4 MiB chunks over the
-  large-message connection, imports them (hard-linked into the table, not
-  rewritten). A node
+  written out), the receiver pulls the files over a stream connection
+  and imports them (hard-linked into the table, not rewritten). A stream
+  connection is an internode connection of its own (a fourth class after
+  the handshake, so files never delay messages) carrying raw bytes: the
+  receiver asks for a file, the source answers with its length and its
+  bytes. On disk and without TLS the bytes stay in the kernel, as in
+  Cassandra's zero-copy streaming: the source sends the file with
+  `sendfile`, the receiver writes the socket to the file with `splice`;
+  with TLS they are copied once each way. Integrity is checked by the
+  import, which reads every block and verifies its checksum. A receiver
+  that cannot open a stream connection pulls 4 MiB chunks in messages
+  over the large-message connection instead. A node
   that must push a range asks the receiver to pull it. Bootstrap,
   decommission and removenode record every range they finish
   (`stream-progress.json`), so an interrupted operation run again resumes
-  where it stopped. Not done: sendfile (chunks go through messages).
+  where it stopped.
 - **Range movements** go through TCM's three steps, each a commit:
   Prepare, Mid, Finish. While ranges move, writes go to the old owners and
   the new ones together (and need a quorum plus every pending replica);
@@ -372,8 +381,7 @@ container to set per-pod flags.
   Fencing is by the epoch the node's placements last changed at, for every
   range (TCM refuses only requests for the ranges whose placements
   changed).
-- Repair is full repair only (no incremental repair); streaming sends
-  files through messages (no sendfile).
+- Repair is full repair only (no incremental repair).
 
 ## Tests
 

@@ -1,13 +1,17 @@
 package db
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -21,10 +25,22 @@ import (
 // Cassandra's entire-sstable streaming does (CASSANDRA-14556): the source
 // exports the range (lsm.Table.ExportRange hard-links sstables wholly
 // inside it and writes the sections of the others), the receiver pulls the
-// files in chunks over the large-message connection, imports them
-// (hard-linked into the table, not rewritten). The
-// receiver always pulls; a node that must push a range asks the receiver
-// to pull it.
+// files over a stream connection of their own and imports them
+// (hard-linked into the table, not rewritten). The receiver always pulls;
+// a node that must push a range asks the receiver to pull it.
+//
+// A stream connection (cluster.OpenStream) carries raw bytes after the
+// messaging handshake: the receiver asks for a file from an offset, the
+// source answers with its length and its bytes. On the engine's own file
+// system and without TLS the source hands the file to the kernel
+// (sendfile, through net.TCPConn.ReadFrom) and the receiver writes the
+// socket to the file the same way (splice), as Cassandra's zero-copy
+// streaming does: the bytes never reach user space. With TLS they are
+// copied once each way. The frames' checksum is not there to check them:
+// the import reads every block of every file, whose checksums the sstable
+// reader verifies, and refuses a file that fails. A receiver that cannot
+// open a stream connection pulls the file in chunks of messages over the
+// large-message connection instead.
 //
 // Bootstrap, decommission and removenode record each range they finish,
 // so an interrupted operation resumes where it stopped instead of
@@ -113,6 +129,7 @@ func (p *proxy) handleStreamFile(ctx context.Context, _ string, payload []byte) 
 		if err != nil && !errors.Is(err, io.EOF) {
 			return nil, err
 		}
+		p.streamed.WithLabelValues("out", "messages").Add(float64(n))
 		return buf[:n], nil
 	case "done":
 		return nil, d.fs.RemoveAll(dir)
@@ -211,11 +228,32 @@ func (p *proxy) fetchFiles(ctx context.Context, from string, id lsm.TableID, lo,
 	defer func() { _ = d.fs.RemoveAll(in) }()
 	var paths []string
 	var total int64
+	var sc *cluster.StreamConn
+	if len(files) > 0 && !p.testNoStreamConn.Load() {
+		if sc, err = p.m.OpenStream(ctx, from); err != nil {
+			sc = nil // pulled in messages instead
+		} else {
+			defer sc.Close()
+		}
+	}
 	for _, sf := range files {
 		path := d.fs.PathJoin(in, d.fs.PathBase(sf.Name))
-		if err := receiveFile(d.fs, path, sf, func(off int64) ([]byte, error) {
-			return request(streamRequest{Op: "chunk", Name: sf.Name, Offset: off}, time.Minute)
-		}); err != nil {
+		err := errNoStream
+		if sc != nil {
+			err = p.receiveStreamed(sc, session, path, sf)
+			if errors.Is(err, errNoStream) {
+				sc.Close()
+				sc = nil
+			}
+		}
+		if errors.Is(err, errNoStream) {
+			err = receiveFile(d.fs, path, sf, func(off int64) ([]byte, error) {
+				b, err := request(streamRequest{Op: "chunk", Name: sf.Name, Offset: off}, time.Minute)
+				p.streamed.WithLabelValues("in", "messages").Add(float64(len(b)))
+				return b, err
+			})
+		}
+		if err != nil {
 			return total, fmt.Errorf("db: streaming %s from %s: %w", sf.Name, from, err)
 		}
 		paths = append(paths, path)
@@ -227,6 +265,204 @@ func (p *proxy) fetchFiles(ctx context.Context, from string, id lsm.TableID, lo,
 		}
 	}
 	return total, nil
+}
+
+// errNoStream means a stream connection failed before the file's bytes
+// started: the file is pulled in messages instead.
+var errNoStream = errors.New("db: no stream connection")
+
+// streamTimeout bounds the transfer of n bytes over a stream connection.
+func streamTimeout(n int64) time.Duration { return 30*time.Second + time.Duration(n>>20)*time.Second }
+
+// maxStreamRequest bounds a request read from a stream connection.
+const maxStreamRequest = 64 << 10
+
+// Stream connection status bytes.
+const (
+	streamOK  = 0
+	streamErr = 1
+)
+
+// receiveStreamed pulls a file over a stream connection into path.
+func (p *proxy) receiveStreamed(sc *cluster.StreamConn, session, path string, sf streamFile) error {
+	d := p.d
+	req, _ := json.Marshal(streamRequest{Op: "file", Session: session, Name: sf.Name})
+	_ = sc.SetDeadline(time.Now().Add(streamTimeout(sf.Size)))
+	defer sc.SetDeadline(time.Time{})
+	if _, err := sc.Write(append(binary.AppendUvarint(nil, uint64(len(req))), req...)); err != nil {
+		return fmt.Errorf("%w: %v", errNoStream, err)
+	}
+	// The header is read unbuffered: the bytes after it go from the
+	// socket to the file directly.
+	var status [1]byte
+	if _, err := io.ReadFull(sc, status[:]); err != nil {
+		return fmt.Errorf("%w: %v", errNoStream, err)
+	}
+	if status[0] != streamOK {
+		n, err := binary.ReadUvarint(byteReader{sc})
+		if err != nil || n > maxStreamRequest {
+			return fmt.Errorf("%w: bad error from the source", errNoStream)
+		}
+		msg := make([]byte, n)
+		if _, err := io.ReadFull(sc, msg); err != nil {
+			return fmt.Errorf("%w: %v", errNoStream, err)
+		}
+		return errors.New(string(msg))
+	}
+	var size [8]byte
+	if _, err := io.ReadFull(sc, size[:]); err != nil {
+		return fmt.Errorf("%w: %v", errNoStream, err)
+	}
+	if n := int64(binary.BigEndian.Uint64(size[:])); n != sf.Size {
+		return fmt.Errorf("db: the source sends %d bytes of %s, not %d", n, sf.Name, sf.Size)
+	}
+	var (
+		dst  io.Writer
+		sync func() error
+		how  = "copy"
+	)
+	if d.fs == vfs.Default {
+		f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		dst, sync = f, f.Sync
+		if _, tcp := sc.Conn.(*net.TCPConn); tcp {
+			how = "splice"
+		}
+	} else {
+		f, err := d.fs.Create(path, vfs.WriteCategoryUnspecified)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		dst, sync = f, f.Sync
+	}
+	// The connection's bytes cannot be resynchronized after a partial
+	// file: an error closes it (and fails the stream).
+	// From the connection itself: os.File.ReadFrom splices only from a
+	// *net.TCPConn.
+	n, err := io.CopyN(dst, sc.Conn, sf.Size)
+	p.streamed.WithLabelValues("in", how).Add(float64(n))
+	if err != nil {
+		sc.Close()
+		return err
+	}
+	return sync()
+}
+
+// byteReader reads a reader a byte at a time (for a varint read
+// unbuffered).
+type byteReader struct{ r io.Reader }
+
+func (b byteReader) ReadByte() (byte, error) {
+	var c [1]byte
+	_, err := io.ReadFull(b.r, c[:])
+	return c[0], err
+}
+
+// serveStream serves the files of outbound sessions over a stream
+// connection, one request after another.
+func (p *proxy) serveStream(from string, c net.Conn, r io.Reader) {
+	br, ok := r.(io.ByteReader)
+	if !ok {
+		br = bufio.NewReader(r)
+		r = br.(io.Reader)
+	}
+	for {
+		n, err := binary.ReadUvarint(br)
+		if err != nil || n > maxStreamRequest {
+			return
+		}
+		b := make([]byte, n)
+		if _, err := io.ReadFull(r, b); err != nil {
+			return
+		}
+		var req streamRequest
+		if err := json.Unmarshal(b, &req); err != nil {
+			return
+		}
+		if err := p.sendStreamed(c, req); err != nil {
+			return
+		}
+	}
+}
+
+// sendStreamed answers a stream connection's request for a file: its
+// length and its bytes, which the kernel copies from the file to the
+// socket when it can (sendfile). A request that cannot be served gets an
+// error and the connection stays usable; an error once bytes are sent
+// ends it.
+func (p *proxy) sendStreamed(c net.Conn, req streamRequest) error {
+	d := p.d
+	fail := func(err error) error {
+		msg := []byte(err.Error())
+		if len(msg) > maxStreamRequest {
+			msg = msg[:maxStreamRequest]
+		}
+		b := append([]byte{streamErr}, binary.AppendUvarint(nil, uint64(len(msg)))...)
+		_ = c.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		_, werr := c.Write(append(b, msg...))
+		return werr
+	}
+	if req.Op != "file" || req.Session == "" || !isHex(req.Session) || req.Name == "" || req.Name != d.fs.PathBase(req.Name) || req.Offset < 0 {
+		return fail(errors.New("db: bad stream request"))
+	}
+	p.touchStream(req.Session, false)
+	path := d.fs.PathJoin(d.streamDir("out", req.Session), req.Name)
+	var (
+		src  io.Reader
+		size int64
+		how  = "copy"
+	)
+	if d.fs == vfs.Default {
+		f, err := os.Open(path)
+		if err != nil {
+			return fail(err)
+		}
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil {
+			return fail(err)
+		}
+		size = st.Size()
+		if _, err := f.Seek(min(req.Offset, size), io.SeekStart); err != nil {
+			return fail(err)
+		}
+		// net.TCPConn.ReadFrom sends an *os.File, or a LimitedReader of
+		// one, with sendfile.
+		src = io.LimitReader(f, max(0, size-req.Offset))
+		if _, tcp := c.(*net.TCPConn); tcp {
+			how = "sendfile"
+		}
+	} else {
+		f, err := d.fs.Open(path)
+		if err != nil {
+			return fail(err)
+		}
+		defer f.Close()
+		st, err := f.Stat()
+		if err != nil {
+			return fail(err)
+		}
+		size = st.Size()
+		src = io.NewSectionReader(f, min(req.Offset, size), max(0, size-req.Offset))
+	}
+	n := max(0, size-req.Offset)
+	var head [9]byte
+	head[0] = streamOK
+	binary.BigEndian.PutUint64(head[1:], uint64(n))
+	_ = c.SetWriteDeadline(time.Now().Add(streamTimeout(n)))
+	if _, err := c.Write(head[:]); err != nil {
+		return err
+	}
+	sent, err := io.Copy(c, src)
+	p.streamed.WithLabelValues("out", how).Add(float64(sent))
+	if err == nil && sent != n {
+		err = io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 func receiveFile(fs vfs.FS, path string, sf streamFile, chunk func(off int64) ([]byte, error)) error {

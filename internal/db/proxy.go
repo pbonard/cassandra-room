@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/prometheus/client_golang/prometheus"
 	"io"
 	"math"
 	"math/rand/v2"
@@ -88,6 +89,11 @@ type proxy struct {
 	// testNoGossipCatchUp stops catching up with nodes that gossip a
 	// newer epoch (tests).
 	testNoGossipCatchUp atomic.Bool
+	// testNoStreamConn, in tests, streams files in messages only.
+	testNoStreamConn atomic.Bool
+	// streamed counts the bytes of streamed files, by direction and how
+	// (sendfile, splice, copy, messages).
+	streamed *prometheus.CounterVec
 	// streamUsed is when each outbound stream session was last used.
 	streamMu   sync.Mutex
 	streamUsed map[string]time.Time
@@ -213,7 +219,7 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 	if err != nil {
 		return err
 	}
-	p := &proxy{d: d, m: m, opts: *o, self: m.Addr(), stopCh: make(chan struct{}), started: time.Now()}
+	p := &proxy{d: d, m: m, opts: *o, self: m.Addr(), stopCh: make(chan struct{}), started: time.Now(), streamed: d.metrics.streamed}
 	if o.PreferLocal {
 		m.SetDialAddress(p.dialAddress)
 	}
@@ -225,6 +231,7 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 	m.Handle(cluster.VerbRepair, p.handleRepair)
 	m.Handle(cluster.VerbStreamPush, p.handleStreamPush)
 	m.Handle(cluster.VerbStreamFile, p.handleStreamFile)
+	m.HandleStream(p.serveStream)
 	m.Handle(cluster.VerbCounterMutation, p.handleCounterMutation)
 	p.g = cluster.NewGossiper(m, cluster.EndpointState{HostID: d.local.HostID, Epoch: d.schema.Load().Epoch}, o.Seeds)
 	if o.Membership != nil {

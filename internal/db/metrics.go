@@ -25,6 +25,8 @@ type dbMetrics struct {
 	reg     *prometheus.Registry
 	latency *prometheus.HistogramVec
 	errors  *prometheus.CounterVec
+	// streamed counts streamed files' bytes.
+	streamed *prometheus.CounterVec
 }
 
 func newMetrics(d *DB) *dbMetrics {
@@ -35,7 +37,10 @@ func newMetrics(d *DB) *dbMetrics {
 	m.errors = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "client_request_errors_total",
 		Help: "Client requests that failed, by kind and error (timeout, unavailable, overloaded, invalid, unauthorized, other)."},
 		[]string{"request", "error"})
-	m.reg.MustRegister(m.latency, m.errors, &collector{d: d},
+	m.streamed = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "streaming_bytes_total",
+		Help: "Bytes of streamed sstable files, by direction (in, out) and how they moved: sendfile or splice (by the kernel), copy (through user space: TLS or another file system), messages (in chunks, without a stream connection)."},
+		[]string{"direction", "path"})
+	m.reg.MustRegister(m.latency, m.errors, m.streamed, &collector{d: d},
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }
