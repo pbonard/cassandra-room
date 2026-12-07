@@ -367,7 +367,14 @@ once below the durability sync-point bound.
     goes the usual way.
   - **In the database:** plain writes (`mode` write) are blind:
     `INSERT`/`UPDATE`/`DELETE` without conditions on `full` and
-    `mixed_reads` tables. `system_views.accord_stats` counts
+    `mixed_reads` tables, unless a node would compute them differently:
+    a `uuid()` or `now()` (random bits on each node), or a list operation
+    that reads the row (`l[i] = v`, `DELETE l[i]`, `l = l - [v]`: each
+    replica would read its own data). Those are executed by their
+    coordinator, which sends the cells; `ExecuteAtReplica` refuses them too.
+  - **Streamed data:** a replica is not `Ready` while the data streamed in
+    for the key (its bootstrap point) holds a write at the TxnID's HLC or
+    above, as the read path raises the write HLC above it. `system_views.accord_stats` counts
     `replica_executed` (coordinated) and `executed_here` (as a replica).
 - **Waiting for recovery coordinator** (`awaitOutcome`): a still-alive
   original coordinator that was preempted by a recovery (e.g. while
@@ -678,13 +685,19 @@ once below the durability sync-point bound.
     store lock at a time (no lock order to get wrong), and the replies
     merged: refusals win; PreAccept takes the latest proposal and a fast
     vote only if every store voted fast; reads and dependencies are unions.
-    A recovery or status reply reports the most advanced store's state,
-    with the dependencies of the stores at that state and the keys they
-    cover. The coordinator completes the others' as it does for replicas
+    Handlers that wait (a read waiting for its dependencies, an Apply for
+    its writes) run in every store at once, so one store waiting on a
+    stalled dependency does not hold up the others. A recovery or status
+    reply reports the most advanced store's state; once decided, with the
+    dependencies of every store holding the decision (Committed, Stable or
+    applied alike), and the keys they cover. The coordinator completes the others' as it does for replicas
     (`decidedDeps`). A store below its redundancy bound is reported
     (`Redundant`), as a replica answering `Truncated` is.
   - **Sync points** are over ranges: proposed to and applied in every
-    store; each waits on the dependencies of its own keys.
+    store; each waits on the dependencies of its own keys. Each store's
+    part claims every key, so a sync point's status is its least advanced
+    store's, with every store's dependencies: another replica adopts it
+    whole only once every store holds its part.
   - **Waiting stores:** a store whose commands wait on a transaction gets
     every message about it, whatever keys the message names. An
     invalidation fetched from replicas that hold it under another store's
@@ -710,7 +723,12 @@ once below the durability sync-point bound.
     JSON records still decode.
   - **Segments** (`SegmentJournal`, Cassandra's `journal` package): records
     are appended to the active segment file, framed with their length and a
-    CRC32C; a full segment (32 MiB) is sealed and a new one started. An
+    CRC32C; a full segment (32 MiB) is sealed and a new one started.
+    Each batch is written at the end of the segment's good records, not
+    the file's: a write that fails part way (a full disk) leaves bytes the
+    retry overwrites, and a segment is cut back to its good records before
+    it is sealed (if that fails, it stays active), since only the last
+    segment may end torn. An
     index in memory points each command at its latest record. A torn record
     at the end of the last segment (a crash mid-write) is cut off at
     startup; anywhere else it is corruption, and the node does not start.

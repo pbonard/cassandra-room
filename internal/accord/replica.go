@@ -415,6 +415,11 @@ func (s *store) readyLocked(c *command, deps Deps) bool {
 	if f := s.keys[keyString(txn.Keys[0])]; f != nil && f.maxAppliedHLC >= c.ID.HLC {
 		return false
 	}
+	// Nor in the data streamed in for the key (its bootstrap point), which
+	// no command here applied: as the read path's write HLC floor.
+	if boundMaxHLC(s.bootstrapped, txn.Keys[0]) >= c.ID.HLC {
+		return false
+	}
 	for _, ids := range deps {
 		for _, id := range ids {
 			d := s.cmds[id]

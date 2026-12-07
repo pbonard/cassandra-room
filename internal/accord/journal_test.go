@@ -2,12 +2,14 @@ package accord
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"reflect"
 	"testing"
 
 	"github.com/cockroachdb/pebble/vfs"
+	"github.com/stretchr/testify/require"
 )
 
 func randTS(r *rand.Rand) Timestamp {
@@ -354,5 +356,92 @@ func TestSegmentJournalCorrupt(t *testing.T) {
 	f.Close()
 	if _, err := OpenSegmentJournal(fs, "j", 0); err == nil {
 		t.Fatal("a corrupt sealed segment was accepted")
+	}
+}
+
+// faultFS is a disk that fills up while armed: every write stores half its
+// bytes and fails, until disarmed.
+type faultFS struct {
+	vfs.FS
+	armed *bool
+}
+
+type faultFile struct {
+	vfs.File
+	armed *bool
+}
+
+func (fs faultFS) Create(name string, c vfs.DiskWriteCategory) (vfs.File, error) {
+	f, err := fs.FS.Create(name, c)
+	return faultFile{f, fs.armed}, err
+}
+
+func (fs faultFS) OpenReadWrite(name string, c vfs.DiskWriteCategory, opts ...vfs.OpenOption) (vfs.File, error) {
+	f, err := fs.FS.OpenReadWrite(name, c, opts...)
+	return faultFile{f, fs.armed}, err
+}
+
+var errDiskFull = errors.New("no space left on device")
+
+func (f faultFile) WriteAt(p []byte, off int64) (int, error) {
+	if *f.armed {
+		n, _ := f.File.WriteAt(p[:len(p)/2], off)
+		return n, errDiskFull
+	}
+	return f.File.WriteAt(p, off)
+}
+
+func (f faultFile) Write(p []byte) (int, error) {
+	if *f.armed {
+		n, _ := f.File.Write(p[:len(p)/2])
+		return n, errDiskFull
+	}
+	return f.File.Write(p)
+}
+
+// TestSegmentJournalFailedWrite: batches half written while the disk is
+// full leave torn bytes in the active segment. The batches after overwrite
+// them (they are written at the end of the good records, not the file's),
+// and a segment is cut back to its good records before it is sealed: the
+// journal reopens with every acknowledged record. It used to start a new
+// segment and then copy the torn one without its tail, which a full disk
+// refused, so the torn segment was no longer the last and the journal
+// failed to open as corrupt.
+func TestSegmentJournalFailedWrite(t *testing.T) {
+	for _, closeAfter := range []bool{true, false} {
+		mem := vfs.NewMem()
+		armed := false
+		fs := faultFS{mem, &armed}
+		j, err := OpenSegmentJournal(fs, "j", 4<<10)
+		require.NoError(t, err)
+		r := rand.New(rand.NewPCG(13, 14))
+		want := model{}
+		add := func() error {
+			c := randCommand(r)
+			if err := j.Append(c); err != nil {
+				return err
+			}
+			want[c.ID] = c
+			return nil
+		}
+		for range 5 {
+			require.NoError(t, add())
+		}
+		armed = true
+		require.Error(t, add())
+		require.Error(t, add(), "still full")
+		armed = false
+		if !closeAfter {
+			// Enough to roll several segments past the torn one.
+			for range 200 {
+				require.NoError(t, add())
+			}
+		}
+		checkJournal(t, j, want)
+		j.Close()
+		j, err = OpenSegmentJournal(mem, "j", 4<<10)
+		require.NoError(t, err, "reopen (closed right after the failure: %v)", closeAfter)
+		checkJournal(t, j, want)
+		j.Close()
 	}
 }

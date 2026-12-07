@@ -373,9 +373,10 @@ func (n *Node) ensureDurable(ctx context.Context, req *applyReq) {
 	var ask []NodeID
 	for _, to := range nodes {
 		switch {
-		case to == n.cfg.ID:
-			// Applied here (or the command would not be undurable).
 		case n.alive(to):
+			// This node too: the command applied in the store that found
+			// it undurable, but another of its stores may not have the
+			// outcome yet (and holds the dependencies of its own keys).
 			ask = append(ask, to)
 		default:
 			all = false

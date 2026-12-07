@@ -3,8 +3,10 @@ package accord
 import (
 	"cmp"
 	"context"
+	"errors"
 	"runtime"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -186,6 +188,27 @@ func worst(a, b outcome) outcome {
 	return a
 }
 
+// each runs f in every store at once, and returns their replies in store
+// order: for handlers that wait (a read for its dependencies, an apply
+// for its writes), so that a store waiting on a stalled dependency does
+// not hold up the others (one would not even record the outcome until the
+// one before it was done).
+func each[R any](stores []*store, f func(*store) (R, error)) ([]R, error) {
+	reps := make([]R, len(stores))
+	if len(stores) == 1 {
+		rep, err := f(stores[0])
+		reps[0] = rep
+		return reps, err
+	}
+	errs := make([]error, len(stores))
+	var wg sync.WaitGroup
+	for i, s := range stores {
+		wg.Go(func() { reps[i], errs[i] = f(s) })
+	}
+	wg.Wait()
+	return reps, errors.Join(errs...)
+}
+
 // ---- handlers: each store concerned, then the replies merged ----
 
 func (cs *commandStores) preAccept(r *preAcceptReq) (*preAcceptReply, error) {
@@ -237,14 +260,13 @@ func (cs *commandStores) accept(r *acceptReq) (*acceptReply, error) {
 }
 
 func (cs *commandStores) commit(ctx context.Context, r *commitReq) (*commitReply, error) {
-	stores := cs.forKeys(r.ID, r.Keys, r.ID.Epoch)
+	reps, err := each(cs.forKeys(r.ID, r.Keys, r.ID.Epoch), func(s *store) (*commitReply, error) { return s.commit(ctx, r) })
+	if err != nil {
+		return nil, err
+	}
 	var out *commitReply
 	redundantAll := true
-	for _, s := range stores {
-		rep, err := s.commit(ctx, r)
-		if err != nil {
-			return nil, err
-		}
+	for _, rep := range reps {
 		if rep.Outcome != redundant {
 			redundantAll = false
 		}
@@ -292,12 +314,12 @@ func (cs *commandStores) apply(ctx context.Context, r *applyReq) (*applyReply, e
 	} else {
 		stores = cs.forKeys(r.ID, r.Txn.Keys, r.ID.Epoch)
 	}
+	reps, err := each(stores, func(s *store) (*applyReply, error) { return s.apply(ctx, r) })
+	if err != nil {
+		return nil, err
+	}
 	out := &applyReply{Outcome: ok}
-	for _, s := range stores {
-		rep, err := s.apply(ctx, r)
-		if err != nil {
-			return nil, err
-		}
+	for _, rep := range reps {
 		out.Outcome = worst(out.Outcome, rep.Outcome)
 		out.MaxHLC = max(out.MaxHLC, rep.MaxHLC)
 	}
@@ -383,7 +405,7 @@ func (cs *commandStores) beginRecovery(r *recoverReq) (*recoverReply, error) {
 		if rep.UniqueHLC > 0 && (out.UniqueHLC == 0 || out.HLCBallot.Less(rep.HLCBallot)) {
 			out.UniqueHLC, out.HLCBallot = rep.UniqueHLC, rep.HLCBallot
 		}
-		if rep.Status == base.Status && rep.ExecuteAt == base.ExecuteAt {
+		if sameDecision(base.Status, base.ExecuteAt, rep.Status, rep.ExecuteAt) {
 			out.Deps = out.Deps.with(rep.Deps)
 			out.Scope = unionScope(out.Scope, rep.Scope, false)
 		}
@@ -394,10 +416,28 @@ func (cs *commandStores) beginRecovery(r *recoverReq) (*recoverReply, error) {
 	return &out, nil
 }
 
+// sameDecision reports whether a store's dependencies belong with the
+// reported state's: once decided, those of every store that holds the
+// decision (whether Committed, Stable or applied: each holds the decided
+// dependencies of its keys); before, those of the stores at the same
+// state. A truncated record holds none (and claims no keys).
+func sameDecision(base Status, baseAt Timestamp, st Status, at Timestamp) bool {
+	if at != baseAt || st == Truncated {
+		return false
+	}
+	if base.decided() && base != Truncated {
+		return st.decided()
+	}
+	return st == base
+}
+
 // checkStatus merges the stores' states as beginRecovery does; a
 // transaction below the redundancy bound of every store asked is reported
 // Truncated, with their bounds.
 func (cs *commandStores) checkStatus(id TxnID, keys []Key) *checkStatusReply {
+	if id.Kind == SyncPoint {
+		return cs.syncPointStatus(id)
+	}
 	stores := cs.holding(id)
 	if len(stores) == 0 && len(keys) > 0 {
 		stores = cs.forKeys(id, keys, id.Epoch)
@@ -433,7 +473,7 @@ func (cs *commandStores) checkStatus(id TxnID, keys []Key) *checkStatusReply {
 		txnKeys = out.Txn.Keys
 	}
 	for _, rep := range reps {
-		if rep.Status == base.Status && rep.ExecuteAt == base.ExecuteAt {
+		if sameDecision(base.Status, base.ExecuteAt, rep.Status, rep.ExecuteAt) {
 			out.Deps = out.Deps.with(rep.Deps)
 			out.Scope = unionScope(out.Scope, rep.Scope, false)
 		}
@@ -446,6 +486,30 @@ func (cs *commandStores) checkStatus(id TxnID, keys []Key) *checkStatusReply {
 		out.Scope = nil
 	}
 	return &out
+}
+
+// syncPointStatus reports a sync point's state in its least advanced
+// store: a sync point is over ranges, its dependencies are split between
+// every store by key, and each store's part claims every key (Scope nil),
+// so it is reported applied (and adopted whole by another replica) only
+// once every store holds its part. The dependencies are every store's.
+func (cs *commandStores) syncPointStatus(id TxnID) *checkStatusReply {
+	var out *checkStatusReply
+	deps := Deps{}
+	for _, s := range cs.all {
+		rep := s.checkStatus(id, nil)
+		if rep.Status == NotDefined || rep.Status == Truncated && rep.ExecuteAt.IsZero() {
+			// A store without it: nothing to adopt yet.
+			return &checkStatusReply{}
+		}
+		deps = deps.with(rep.Deps)
+		if out == nil || statusPhase(rep.Status) < statusPhase(out.Status) {
+			out = rep
+		}
+	}
+	merged := *out
+	merged.Deps, merged.Scope = deps, nil
+	return &merged
 }
 
 // statusPhase orders statuses as phase orders recovery replies.

@@ -77,7 +77,9 @@ func parseSegName(s string) (segName, bool) {
 type segment struct {
 	name segName
 	f    vfs.File
-	size int64
+	// size is where the segment's good records end; written, how far a
+	// write may have reached (a failed write leaves bytes past size).
+	size, written int64
 	// live is the size of the records the index points to here.
 	live int64
 }
@@ -209,13 +211,13 @@ func (j *SegmentJournal) replaySegment(n segName, last bool) error {
 	}
 	s.size = off
 	if off < size {
-		return j.truncateSegment(s, off)
+		return j.truncateSegment(s, off, false)
 	}
 	return nil
 }
 
 // truncateSegment rewrites a segment with its first n bytes only.
-func (j *SegmentJournal) truncateSegment(s *segment, n int64) error {
+func (j *SegmentJournal) truncateSegment(s *segment, n int64, writable bool) error {
 	buf := make([]byte, n)
 	if _, err := s.f.ReadAt(buf, 0); err != nil && !errors.Is(err, io.EOF) {
 		return err
@@ -231,7 +233,13 @@ func (j *SegmentJournal) truncateSegment(s *segment, n int64) error {
 		return err
 	}
 	s.f.Close()
-	f, err := j.fs.Open(j.path(s.name))
+	var f vfs.File
+	var err error
+	if writable {
+		f, err = j.fs.OpenReadWrite(j.path(s.name), vfs.WriteCategoryUnspecified)
+	} else {
+		f, err = j.fs.Open(j.path(s.name))
+	}
 	if err != nil {
 		return err
 	}
@@ -357,42 +365,43 @@ func (j *SegmentJournal) AppendBatch(recs []Record) error {
 	if j.closed {
 		return errStopped
 	}
+	// At the end of the good records, not the file's: a write that failed
+	// (no space, an I/O error) may have left part of its batch, which the
+	// retry (the group commit retries until written) overwrites.
 	s := j.active
-	if _, err := s.f.Write(buf); err != nil {
-		return j.failedWriteLocked(err)
+	s.written = max(s.written, s.size+int64(len(buf)))
+	if _, err := s.f.WriteAt(buf, s.size); err != nil {
+		return err
 	}
 	if err := s.f.Sync(); err != nil {
-		return j.failedWriteLocked(err)
+		return err
 	}
 	base := s.size
 	s.size += int64(len(buf))
 	for i, r := range recs {
 		j.indexLocked(recKey{r.Store, r.ID}, recLoc{seg: s.name, off: base + offs[i], n: offs[i+1] - offs[i], del: r.Data == nil})
 	}
-	if s.size >= j.segmentSize {
-		if err := j.startSegment(segName{id: s.name.id + 1}); err != nil {
-			return err
-		}
+	if s.size >= j.segmentSize && j.rollLocked() == nil {
+		// (If it could not roll, the batch is written all the same: the
+		// active segment grows until it can.)
 		j.maybeCompactLocked()
 	}
 	return nil
 }
 
-// failedWriteLocked handles a failed write: what the segment holds after
-// the failure is unknown, so later records go to a new segment (the next
-// open cuts the failed one's tail off only if it is the last: a torn
-// record before others is corruption, so the failed segment is not left
-// with a partial record followed by good ones).
-func (j *SegmentJournal) failedWriteLocked(err error) error {
-	old := j.active
-	if serr := j.startSegment(segName{id: old.name.id + 1}); serr != nil {
-		return err
+// rollLocked seals the active segment and starts the next. Bytes a failed
+// write left past its good records are cut off first: only the last
+// segment may end torn (replay cuts it off; elsewhere it is corruption).
+// On failure the segment stays active.
+func (j *SegmentJournal) rollLocked() error {
+	s := j.active
+	if s.written > s.size {
+		if err := j.truncateSegment(s, s.size, true); err != nil {
+			return err
+		}
+		s.written = s.size
 	}
-	// Rewrite the failed segment with what it held before the write.
-	if terr := j.truncateSegment(old, old.size); terr != nil {
-		return errors.Join(err, terr)
-	}
-	return err
+	return j.startSegment(segName{id: s.name.id + 1})
 }
 
 // maybeCompactLocked starts a compaction of the sealed segments once they
@@ -439,7 +448,7 @@ func (j *SegmentJournal) CompactNow() error {
 		return errStopped
 	}
 	j.compact = true
-	err := j.startSegment(segName{id: j.active.name.id + 1})
+	err := j.rollLocked()
 	j.mu.Unlock()
 	if err == nil {
 		err = j.compactSealed()
@@ -572,6 +581,9 @@ func (j *SegmentJournal) Delete(store int, id TxnID) error {
 func (j *SegmentJournal) Load() ([]*Command, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.closed {
+		return nil, errStopped
+	}
 	out := make([]*Command, 0, len(j.index))
 	var buf []byte
 	for key, l := range j.index {
@@ -610,8 +622,8 @@ func (j *SegmentJournal) Close() error {
 		j.compactC.Wait()
 	}
 	j.closed = true
-	j.mu.Unlock()
 	j.closeFiles()
+	j.mu.Unlock()
 	return nil
 }
 

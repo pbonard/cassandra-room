@@ -944,8 +944,9 @@ func (n *Node) Commands() []CommandInfo {
 	n.s.lockAll()
 	defer n.s.unlockAll()
 	// One entry per transaction: its least advanced store's state, with
-	// the dependencies of every store.
+	// the dependencies of every store (each counted once).
 	byID := map[TxnID]*CommandInfo{}
+	deps := map[TxnID]Deps{}
 	n.s.each(func(_ *store, c *command) {
 		switch c.Status {
 		case Applied, Invalidated, Truncated:
@@ -961,10 +962,11 @@ func (n *Node) Commands() []CommandInfo {
 		if ci.BlockedOn == nil {
 			ci.BlockedOn = c.blockedOn
 		}
-		ci.Deps += len(c.Deps.all())
+		deps[c.ID] = deps[c.ID].with(c.Deps)
 	})
 	var out []CommandInfo
-	for _, ci := range byID {
+	for id, ci := range byID {
+		ci.Deps = len(deps[id].all())
 		out = append(out, *ci)
 	}
 	slices.SortFunc(out, func(a, b CommandInfo) int { return a.ID.Compare(b.ID) })
