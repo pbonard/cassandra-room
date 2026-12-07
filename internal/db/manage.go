@@ -36,6 +36,24 @@ type NodeInfo struct {
 	Self         bool   `json:"self,omitempty"`
 }
 
+// CMSInfo describes the cluster metadata service: its members, and the
+// members a reconfiguration in progress moves to.
+type CMSInfo struct {
+	Epoch   int64    `json:"epoch"`
+	Members []string `json:"members"`
+	Target  []string `json:"target,omitempty"`
+}
+
+// CMSState describes the metadata service as this node knows it.
+func (d *DB) CMSState() CMSInfo {
+	s := d.schema.Load()
+	info := CMSInfo{Epoch: s.Epoch, Target: s.CMSTarget}
+	if d.proxy != nil {
+		info.Members = d.proxy.membersOf(s)
+	}
+	return info
+}
+
 // Nodes describes every node of the cluster (just this one for a single
 // node), ordered by address.
 func (d *DB) Nodes() []NodeInfo {

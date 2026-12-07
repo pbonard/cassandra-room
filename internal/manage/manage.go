@@ -72,8 +72,17 @@ func Handler(d *db.DB, serving func() bool) http.Handler {
 		h.done(w, d.CancelMovement(r.URL.Query().Get("node")))
 	})
 	mux.HandleFunc("POST /api/v1/cms", func(w http.ResponseWriter, r *http.Request) {
-		h.done(w, d.ReconfigureCMS(splitList(r.URL.Query().Get("members"))))
+		q := r.URL.Query()
+		switch {
+		case q.Has("resume"):
+			h.done(w, d.ResumeCMSReconfiguration())
+		case q.Has("cancel"):
+			h.done(w, d.CancelCMSReconfiguration())
+		default:
+			h.done(w, d.ReconfigureCMS(splitList(q.Get("members"))))
+		}
 	})
+	mux.HandleFunc("GET /api/v1/cms", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, d.CMSState()) })
 	mux.HandleFunc("POST /api/v1/repair", h.repair)
 	mux.HandleFunc("POST /api/v1/snapshots", h.snapshot)
 	mux.HandleFunc("DELETE /api/v1/snapshots/{name}", func(w http.ResponseWriter, r *http.Request) {

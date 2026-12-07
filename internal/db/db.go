@@ -133,6 +133,7 @@ type schemaFile struct {
 	Roles     []*Role         `json:",omitempty"`
 	Nodes     []*cluster.Node `json:",omitempty"`
 	CMS       []string        `json:",omitempty"`
+	CMSTarget []string        `json:",omitempty"`
 	Log       []LogEntry      `json:",omitempty"`
 }
 
@@ -298,7 +299,7 @@ func parseSchemaFile(b []byte) (*Schema, *schemaFile, error) {
 		return nil, nil, fmt.Errorf("db: corrupt schema file: %w", err)
 	}
 	s := &Schema{Keyspaces: map[string]*Keyspace{}, Epoch: sf.Epoch, NextStorageID: sf.NextStorageID,
-		Roles: map[string]*Role{}, Nodes: map[string]*cluster.Node{}, CMS: sf.CMS, Log: sf.Log}
+		Roles: map[string]*Role{}, Nodes: map[string]*cluster.Node{}, CMS: sf.CMS, CMSTarget: sf.CMSTarget, Log: sf.Log}
 	for _, r := range sf.Roles {
 		s.Roles[r.Name] = r
 	}
@@ -391,7 +392,7 @@ func (d *DB) timestamp() int64 {
 
 // file returns the durable form of the metadata.
 func (s *Schema) file() *schemaFile {
-	sf := &schemaFile{Epoch: s.Epoch, NextStorageID: s.NextStorageID, CMS: s.CMS, Log: s.Log}
+	sf := &schemaFile{Epoch: s.Epoch, NextStorageID: s.NextStorageID, CMS: s.CMS, CMSTarget: s.CMSTarget, Log: s.Log}
 	for _, r := range s.Roles {
 		sf.Roles = append(sf.Roles, r)
 	}

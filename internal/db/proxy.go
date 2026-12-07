@@ -422,6 +422,11 @@ func (p *proxy) registerOnce(me *cluster.Node) error {
 				next.CMS = slices.Clone(next.CMS)
 				next.CMS[i] = n.Addr // still a member of the metadata service
 			}
+			if i := slices.Index(next.CMSTarget, cur.Addr); i >= 0 && cur.Addr != n.Addr {
+				next.CMSTarget = slices.Clone(next.CMSTarget)
+				next.CMSTarget[i] = n.Addr
+				slices.Sort(next.CMSTarget)
+			}
 		}
 		if n.Status == cluster.StatusJoining && (cur == nil || cur.Status == cluster.StatusLeft) {
 			if o := movingOther(next, me.HostID); o != nil {

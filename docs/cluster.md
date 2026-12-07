@@ -117,6 +117,14 @@ is a linearized log of epochs**.
   seen in gossip) fetches the entries after its epoch from a peer and
   replays them, or a snapshot when the peer's log (the last 256 entries)
   no longer reaches back. A hash mismatch also falls back to a snapshot.
+  Applying an entry decodes and hashes only the elements it changes (and
+  the tables of a keyspace whose types it changes): each snapshot keeps
+  its elements encoded with a SHA-256 digest each, and the hash an entry
+  is checked against covers the scalars, the XOR of each collection's
+  digests and of the retained log entries', so unchanged elements are
+  neither encoded again nor decoded, and still count (one that differs
+  from the proposer's is detected). The schema version is derived from
+  the same sums.
   Each node logs an entry durably (`metadata-log.json`) before installing
   it and replays logged entries at startup, so a crash in between loses
   nothing. Installing creates storage for new tables and drops storage of
@@ -212,6 +220,7 @@ client certificates (`-admin-ca`):
 | `POST /api/v1/flush` | flush every memtable |
 | `POST /api/v1/decommission` | leave the ring, in the background (`/node` shows LEAVING, MID_LEAVE, then LEFT) |
 | `POST /api/v1/cleanup?keyspace=`, `/removenode?node=`, `/cms?members=` | as nodetool |
+| `POST /api/v1/cms?resume`, `?cancel`; `GET /api/v1/cms` | finish or give up the reconfiguration of the metadata service in progress; its members and target |
 | `POST /api/v1/cancel?node=` | give up the join (or replacement) of a node gone for good |
 | `POST /api/v1/repair` | `{"keyspace","table","start","end"}`: a token range (start, end], wrapping allowed, or the whole keyspace |
 | `POST /api/v1/snapshots`, `DELETE /api/v1/snapshots/{name}` | snapshot user keyspaces (returns each table's files), clear |
@@ -335,23 +344,28 @@ container to set per-pod flags.
   part of the metadata: the members of epoch N decide epoch N+1. As TCM's
   Prepare/AdvanceCMSReconfiguration, a reconfiguration moves one member
   per epoch, additions first; a node is brought up to date with the log
-  (`VerbMetadataSync`) before it is added. A step checks the members it
-  starts from, so concurrent reconfigurations fail instead of mixing; an
-  interrupted one is continued by running it again. The seeds are the
-  initial members.
+  (`VerbMetadataSync`) before it is added. The target is committed first
+  (PREPARE_CMS_RECONFIGURATION, `CMSTarget` in the metadata) and cleared
+  by the step that reaches it, so an interrupted reconfiguration is known
+  to every node: any of them finishes it (`POST /api/v1/cms?resume`) or
+  gives it up (`?cancel`, keeping the members of its last step), and
+  another one is refused meanwhile. A step checks the members it starts
+  from and the target, so two nodes advancing the same one do not mix
+  steps. The seeds are the initial members.
 - **Metadata history**: each commit records its epoch, kind (REGISTER,
   MID_JOIN/FINISH_JOIN, PREPARE_LEAVE/MID_LEAVE/FINISH_LEAVE,
   PREPARE_REMOVE/MID_REMOVE/FINISH_REMOVE,
-  PREPARE_REPLACE/MID_REPLACE/FINISH_REPLACE, RECONFIGURE_CMS, SCHEMA_CHANGE, ROLES)
+  PREPARE_REPLACE/MID_REPLACE/FINISH_REPLACE,
+  PREPARE_CMS_RECONFIGURATION/RECONFIGURE_CMS/CANCEL_CMS_RECONFIGURATION,
+  SCHEMA_CHANGE, ROLES)
   and what it did; the last 256 are in `system_views.cluster_metadata_log`,
   the node directory in `system_views.cluster_metadata_directory`.
 - `GET /api/v1/nodes` is nodetool status.
 
 ## Not done
 
-- Metadata: applying an entry still re-encodes the whole metadata to check
-  its hash; the target of an interrupted reconfiguration is not recorded
-  in the metadata (TCM records it so any node can finish it).
+- Metadata: the proposer still encodes the whole metadata to plan a
+  change (once per change, on one node; the nodes applying it do not).
 - Range movements: the lock is the whole ring, not the ranges moved (TCM
   locks only those, so movements of disjoint ranges run together); a
   leave cannot be cancelled (a dead leaving node is removed instead).

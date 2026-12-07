@@ -719,11 +719,14 @@ func (p *proxy) removeRanges(dead *cluster.Node, op string) error {
 
 // ReconfigureCMS sets the members of the cluster metadata service (TCM's
 // nodetool cms reconfigure): they must be normal, live nodes. As TCM's
-// PrepareCMSReconfiguration and AdvanceCMSReconfiguration, it moves one
+// PrepareCMSReconfiguration and AdvanceCMSReconfiguration, the target is
+// first committed to the metadata (CMSTarget), then the service moves one
 // member at a time, additions first, each its own epoch: a node is brought
 // up to date with the log before it joins, and every majority of the
-// members before a step shares a node with every majority after it. An
-// interrupted reconfiguration is continued by running it again.
+// members before a step shares a node with every majority after it. The
+// step that reaches the target clears it. An interrupted reconfiguration
+// is recorded, so any node can finish it (ResumeCMSReconfiguration) or
+// give it up (CancelCMSReconfiguration); another one is refused meanwhile.
 func (d *DB) ReconfigureCMS(members []string) error {
 	p := d.proxy
 	if p == nil {
@@ -732,17 +735,8 @@ func (d *DB) ReconfigureCMS(members []string) error {
 	if len(members) == 0 {
 		return errors.New("db: the metadata service needs at least one member")
 	}
-	s := d.schema.Load()
-	for _, m := range members {
-		ok := false
-		for _, n := range s.Nodes {
-			if n.Addr == m && n.Status == cluster.StatusNormal && p.up(n) {
-				ok = true
-			}
-		}
-		if !ok {
-			return fmt.Errorf("db: %s is not a live normal node", m)
-		}
+	if err := d.checkCMSMembers(members); err != nil {
+		return err
 	}
 	members = slices.Clone(members)
 	slices.Sort(members)
@@ -750,6 +744,95 @@ func (d *DB) ReconfigureCMS(members []string) error {
 	// This node may itself be behind the log: catch up first, so that new
 	// members are brought up to the service's epoch, not a stale one.
 	p.cms.CatchUpFromMembers()
+	_, err := d.change("PREPARE_CMS_RECONFIGURATION", func(n *Schema) (message.Message, bool, error) {
+		if len(n.CMSTarget) > 0 {
+			if slices.Equal(n.CMSTarget, members) {
+				return nil, false, nil // resumed
+			}
+			return nil, false, fmt.Errorf("db: a reconfiguration of the metadata service to %s is in progress; resume or cancel it first", strings.Join(n.CMSTarget, ", "))
+		}
+		have := slices.Clone(p.membersOf(n))
+		slices.Sort(have)
+		if slices.Equal(have, members) {
+			return nil, false, nil
+		}
+		n.CMSTarget = members
+		n.logDetail = "target " + strings.Join(members, ",")
+		return nil, true, nil
+	})
+	if err != nil {
+		return err
+	}
+	return d.advanceCMS()
+}
+
+// ResumeCMSReconfiguration finishes the reconfiguration of the metadata
+// service recorded in the metadata, from any node (TCM's nodetool cms
+// reconfigure --resume). Nothing is in progress: nothing to do.
+func (d *DB) ResumeCMSReconfiguration() error {
+	p := d.proxy
+	if p == nil {
+		return errors.New("db: not a cluster node")
+	}
+	p.cms.CatchUpFromMembers()
+	if t := d.schema.Load().CMSTarget; len(t) > 0 {
+		if err := d.checkCMSMembers(t); err != nil {
+			return fmt.Errorf("%w; cancel the reconfiguration to %s instead", err, strings.Join(t, ", "))
+		}
+	}
+	return d.advanceCMS()
+}
+
+// CancelCMSReconfiguration gives up the reconfiguration of the metadata
+// service in progress (TCM's nodetool cms reconfigure --cancel): the
+// members stay those of the last step, each step being complete in itself.
+func (d *DB) CancelCMSReconfiguration() error {
+	p := d.proxy
+	if p == nil {
+		return errors.New("db: not a cluster node")
+	}
+	p.cms.CatchUpFromMembers()
+	_, err := d.change("CANCEL_CMS_RECONFIGURATION", func(n *Schema) (message.Message, bool, error) {
+		if len(n.CMSTarget) == 0 {
+			return nil, false, nil
+		}
+		n.logDetail = "target " + strings.Join(n.CMSTarget, ",") + " cancelled"
+		n.CMSTarget = nil
+		return nil, true, nil
+	})
+	return err
+}
+
+// checkCMSMembers checks that members are live normal nodes.
+func (d *DB) checkCMSMembers(members []string) error {
+	s := d.schema.Load()
+	for _, m := range members {
+		ok := false
+		for _, n := range s.Nodes {
+			if n.Addr == m && n.Status == cluster.StatusNormal && d.proxy.up(n) {
+				ok = true
+			}
+		}
+		if !ok {
+			return fmt.Errorf("db: %s is not a live normal node", m)
+		}
+	}
+	return nil
+}
+
+// membersOf returns the metadata service's members recorded in s (the
+// initial ones before any).
+func (p *proxy) membersOf(s *Schema) []string {
+	if len(s.CMS) == 0 {
+		return p.initialCMS
+	}
+	return s.CMS
+}
+
+// advanceCMS takes the steps of the reconfiguration recorded in the
+// metadata until its target is reached (AdvanceCMSReconfiguration).
+func (d *DB) advanceCMS() error {
+	p := d.proxy
 	upToDate := func(m string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -763,45 +846,67 @@ func (d *DB) ReconfigureCMS(members []string) error {
 		return nil
 	}
 	for {
-		cur := slices.Clone(p.cmsMembers())
-		slices.Sort(cur)
-		step, next, ok := cmsStep(cur, members)
-		if !ok {
+		s := d.schema.Load()
+		target := s.CMSTarget
+		if len(target) == 0 {
 			return nil
 		}
-		switch step[0] {
-		case '+':
-			if err := upToDate(step[1:]); err != nil {
-				return err
-			}
-		case '-':
-			// The members that remain must know the log up to here (the
-			// additions included) before one leaves: otherwise one could be
-			// left alone, believing the old members still serve.
-			for _, m := range next {
-				if err := upToDate(m); err != nil {
+		cur := slices.Clone(p.membersOf(s))
+		slices.Sort(cur)
+		step, next, ok := cmsStep(cur, target)
+		if ok {
+			switch step[0] {
+			case '+':
+				if err := upToDate(step[1:]); err != nil {
 					return err
+				}
+			case '-':
+				// The members that remain must know the log up to here (the
+				// additions included) before one leaves: otherwise one could
+				// be left alone, believing the old members still serve.
+				for _, m := range next {
+					if err := upToDate(m); err != nil {
+						return err
+					}
 				}
 			}
 		}
 		_, err := d.change("RECONFIGURE_CMS", func(n *Schema) (message.Message, bool, error) {
-			have := slices.Clone(n.CMS)
-			if len(have) == 0 {
-				have = slices.Clone(p.initialCMS)
-			}
+			have := slices.Clone(p.membersOf(n))
 			slices.Sort(have)
-			if !slices.Equal(have, cur) {
-				return nil, false, errors.New("db: the metadata service was reconfigured concurrently")
+			if !slices.Equal(n.CMSTarget, target) || !slices.Equal(have, cur) {
+				return nil, false, errCMSConcurrent
+			}
+			if !ok { // the target was reached by a step that did not clear it
+				n.CMSTarget = nil
+				n.logDetail = "done"
+				return nil, true, nil
 			}
 			n.CMS = next
+			if slices.Equal(next, target) {
+				n.CMSTarget = nil
+			}
 			n.logDetail = step
 			return nil, true, nil
 		})
+		if errors.Is(err, errCMSConcurrent) {
+			// Another node advanced it (resuming it too) or cancelled it:
+			// carry on from what is recorded now.
+			p.cms.CatchUpFromMembers()
+			if s2 := d.schema.Load(); s2.Epoch == s.Epoch {
+				return err
+			}
+			continue
+		}
 		if err != nil {
 			return err
 		}
 	}
 }
+
+// errCMSConcurrent is a step of a reconfiguration of the metadata service
+// planned on members another step changed.
+var errCMSConcurrent = errors.New("db: the metadata service was reconfigured concurrently")
 
 // cmsStep returns the next step from the members cur to want ("+addr" or
 // "-addr") and the members after it, or false when there is none.
