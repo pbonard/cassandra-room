@@ -2,6 +2,7 @@ package db
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/cockroachdb/pebble/vfs"
@@ -112,4 +113,73 @@ func TestCMSStep(t *testing.T) {
 	}
 	require.Equal(t, []string{"+d", "+e", "-a", "-b"}, steps)
 	require.Equal(t, []string{"c", "d", "e"}, cur)
+}
+
+// TestMetadataDeltaIncremental checks that applying entries decodes and
+// hashes only what they change: unchanged tables and collections are
+// shared with the metadata before, a keyspace's tables are decoded again
+// when its types change, and a long chain of entries (past the log's
+// trimming) ends with the metadata, hash and version of the proposer's.
+func TestMetadataDeltaIncremental(t *testing.T) {
+	s := openTest(t, nil)
+	s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+	s.ok("CREATE KEYSPACE other WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+	s.ok("CREATE TYPE ks.addr (street text)")
+	s.ok("CREATE TABLE ks.users (k int PRIMARY KEY, a frozen<addr>)")
+	s.ok("CREATE TABLE other.t (k int PRIMARY KEY, v int)")
+	base, _, err := parseSchemaFile(metadataBytes(s.d.schema.Load()))
+	require.NoError(t, err)
+	prev := metadataBytes(s.d.schema.Load())
+
+	apply := func(q string) *Schema {
+		t.Helper()
+		s.ok(q)
+		after := s.d.schema.Load()
+		next, err := applyDelta(base, mustDiff(t, prev, after))
+		require.NoError(t, err, q)
+		require.Equal(t, string(metadataBytes(after)), string(metadataBytes(next)), q)
+		require.Equal(t, after.Version, next.Version, q)
+		prev = metadataBytes(after)
+		return next
+	}
+
+	next := apply("ALTER TABLE other.t ADD w text")
+	require.Same(t, base.Keyspaces["ks"].Tables["users"], next.Keyspaces["ks"].Tables["users"], "an unchanged table is shared")
+	require.NotSame(t, base.Keyspaces["other"].Tables["t"], next.Keyspaces["other"].Tables["t"])
+	require.Equal(t, base.elements().coll[collRoles], next.elements().coll[collRoles])
+	base = next
+
+	// A type changes: the keyspace's tables use the new one.
+	next = apply("ALTER TYPE ks.addr ADD city text")
+	users := next.Keyspaces["ks"].Tables["users"]
+	require.Equal(t, []string{"street", "city"}, users.Columns[0].Type.Fields)
+	require.Same(t, base.Keyspaces["other"].Tables["t"], next.Keyspaces["other"].Tables["t"])
+	base = next
+
+	// Past maxLog entries the log is trimmed alike on both sides.
+	for i := 0; i < maxLog+10; i++ {
+		base = apply(fmt.Sprintf("CREATE ROLE r%d", i))
+	}
+	full, _, err := parseSchemaFile(metadataBytes(s.d.schema.Load()))
+	require.NoError(t, err)
+	require.Equal(t, metaHash(full), metaHash(base))
+	require.Len(t, base.Log, maxLog)
+}
+
+// TestMetadataDeltaDivergedElement checks that an element that differs
+// from the proposer's, though the entry does not change it, is detected.
+func TestMetadataDeltaDivergedElement(t *testing.T) {
+	s := openTest(t, nil)
+	s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+	s.ok("CREATE TABLE ks.a (k int PRIMARY KEY, v int)")
+	prev := metadataBytes(s.d.schema.Load())
+	s.ok("CREATE TABLE ks.b (k int PRIMARY KEY, v int)")
+	value := mustDiff(t, prev, s.d.schema.Load())
+
+	base, _, err := parseSchemaFile(prev)
+	require.NoError(t, err)
+	base.Keyspaces["ks"].Tables["a"].Params.Comment = "diverged"
+	base.finish()
+	_, err = applyDelta(base, value)
+	require.ErrorIs(t, err, errDiverged)
 }

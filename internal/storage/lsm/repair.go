@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"math"
 	"math/big"
 	"math/bits"
@@ -65,11 +64,8 @@ const maxMerkleDepth = 20
 // allows, so a replica that has already purged a deletion agrees with one
 // that has not (Cassandra's validation compaction also purges).
 func (t *Table) MerkleTree(r TokenRange, depth int) (*MerkleTree, error) {
-	if depth < 0 || depth > maxMerkleDepth {
-		return nil, fmt.Errorf("lsm: merkle tree depth %d out of [0, %d]", depth, maxMerkleDepth)
-	}
-	if r.Last < r.First {
-		return nil, fmt.Errorf("lsm: empty token range %+v", r)
+	if err := checkTreeArgs(r, depth); err != nil {
+		return nil, err
 	}
 	sn, err := t.NewSnapshot()
 	if err != nil {
@@ -82,12 +78,20 @@ func (t *Table) MerkleTree(r TokenRange, depth int) (*MerkleTree, error) {
 		return nil, err
 	}
 	defer it.Close()
+	return t.merkleTree(it, r, depth, true)
+}
 
+// merkleTree hashes the iterator's rows in r. Without purge, no deletion is
+// purged (only_purge_repaired_tombstones, for data not repaired).
+func (t *Table) merkleTree(it *Iterator, r TokenRange, depth int, purge bool) (*MerkleTree, error) {
 	n := uint64(1) << depth
 	m := &MerkleTree{Range: r, Depth: depth, Leaves: make([]Hash, n)}
 	purger, _ := t.e.merger.(Purger)
 	nowSec := t.e.opts.Now().Unix()
 	gcBefore := t.o().gcBefore(nowSec)
+	if !purge {
+		gcBefore = math.MinInt64
+	}
 	noOther := func(int64, int64) (int64, error) { return math.MaxInt64, nil }
 	// The table's row filter too (rows shadowed by partition and range
 	// deletions, and those deletions once purgeable), as a validation

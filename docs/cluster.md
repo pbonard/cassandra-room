@@ -117,6 +117,14 @@ is a linearized log of epochs**.
   seen in gossip) fetches the entries after its epoch from a peer and
   replays them, or a snapshot when the peer's log (the last 256 entries)
   no longer reaches back. A hash mismatch also falls back to a snapshot.
+  Applying an entry decodes and hashes only the elements it changes (and
+  the tables of a keyspace whose types it changes): each snapshot keeps
+  its elements encoded with a SHA-256 digest each, and the hash an entry
+  is checked against covers the scalars, the XOR of each collection's
+  digests and of the retained log entries', so unchanged elements are
+  neither encoded again nor decoded, and still count (one that differs
+  from the proposer's is detected). The schema version is derived from
+  the same sums.
   Each node logs an entry durably (`metadata-log.json`) before installing
   it and replays logged entries at startup, so a crash in between loses
   nothing. Installing creates storage for new tables and drops storage of
@@ -212,14 +220,16 @@ client certificates (`-admin-ca`):
 | `POST /api/v1/flush` | flush every memtable |
 | `POST /api/v1/decommission` | leave the ring, in the background (`/node` shows LEAVING, MID_LEAVE, then LEFT) |
 | `POST /api/v1/cleanup?keyspace=`, `/removenode?node=`, `/cms?members=` | as nodetool |
-| `POST /api/v1/cancel?node=` | give up the join (or replacement) of a node gone for good |
-| `POST /api/v1/repair` | `{"keyspace","table","start","end"}`: a token range (start, end], wrapping allowed, or the whole keyspace |
+| `POST /api/v1/cms?resume`, `?cancel`; `GET /api/v1/cms` | finish or give up the reconfiguration of the metadata service in progress; its members and target |
+| `POST /api/v1/cancel?node=` | give up the join (or replacement) of a node gone for good, or the leave of any node |
+| `POST /api/v1/repair` | `{"keyspace","table","start","end","incremental"}`: a token range (start, end], wrapping allowed, or the whole keyspace; with `incremental`, only data no repair has covered |
+| `GET /api/v1/repair?keyspace=` | each table's repaired, unrepaired and pending bytes on this node, and its percent repaired |
 | `POST /api/v1/snapshots`, `DELETE /api/v1/snapshots/{name}` | snapshot user keyspaces (returns each table's files), clear |
 | `POST /api/v1/import` | `{"keyspace","table","files"}`: load sstables into a table on this node |
 | `POST /api/v1/load` | `{"keyspace","table","files","consistency"}`: write sstables' rows through the coordinator to their replicas in this cluster, whatever its topology (sstableloader); `ALL` by default |
 | `POST /api/v1/commitlog/archive` | close the commit log's segment, so every acknowledged write is archived; `{"files"}`: the archived segments (needs `-commitlog-archive-dir`) |
 | `POST /api/v1/commitlog/replay` | `{"files","tables","until"}`: replay archived segments on this node, leaving out what was written after `until` (microseconds); `tables` maps the storage ids a snapshot reported to `keyspace.table` |
-| `GET /metrics` | Prometheus metrics: client requests' latency (by kind and consistency level) and errors (timeouts, unavailables...), each table's size, sstables and memtables, flushes and compactions, hints, nodes up and down by data center, dropped and forwarded messages, thread pools, Accord's paths, recoveries and queues, native connections, the Go runtime and process |
+| `GET /metrics` | Prometheus metrics: client requests' latency (by kind and consistency level) and errors (timeouts, unavailables...), each table's size, sstables and memtables, its sstable bytes by repair set (repaired, unrepaired, pending), flushes, compactions and anticompactions, hints, streamed bytes (by direction, and whether by `sendfile`/`splice`, copied or in messages), nodes up and down by data center, dropped and forwarded messages, thread pools, Accord's paths, recoveries and queues, native connections, the Go runtime and process |
 
 A restore is a truncate (new, empty storage on every node) followed by each
 node importing its own snapshot files. Into a cluster of another topology
@@ -242,13 +252,22 @@ container to set per-pod flags.
 - **Streaming** (`internal/db/stream.go`) moves ranges as sstable files,
   as Cassandra's entire-sstable streaming does: the source exports the
   range (sstables wholly inside it hard-linked, the sections of the others
-  written out), the receiver pulls the files in 4 MiB chunks over the
-  large-message connection, imports them (hard-linked into the table, not
-  rewritten). A node
+  written out), the receiver pulls the files over a stream connection
+  and imports them (hard-linked into the table, not rewritten). A stream
+  connection is an internode connection of its own (a fourth class after
+  the handshake, so files never delay messages) carrying raw bytes: the
+  receiver asks for a file, the source answers with its length and its
+  bytes. On disk and without TLS the bytes stay in the kernel, as in
+  Cassandra's zero-copy streaming: the source sends the file with
+  `sendfile`, the receiver writes the socket to the file with `splice`;
+  with TLS they are copied once each way. Integrity is checked by the
+  import, which reads every block and verifies its checksum. A receiver
+  that cannot open a stream connection pulls 4 MiB chunks in messages
+  over the large-message connection instead. A node
   that must push a range asks the receiver to pull it. Bootstrap,
   decommission and removenode record every range they finish
   (`stream-progress.json`), so an interrupted operation run again resumes
-  where it stopped. Not done: sendfile (chunks go through messages).
+  where it stopped.
 - **Range movements** go through TCM's three steps, each a commit:
   Prepare, Mid, Finish. While ranges move, writes go to the old owners and
   the new ones together (and need a quorum plus every pending replica);
@@ -262,7 +281,16 @@ container to set per-pod flags.
   **Epoch fencing**: a coordinator tags each request to a replica
   (mutations, counter updates, row, digest and range reads, read repairs)
   with the epoch of the placements it planned it with. A replica refuses a
-  request planned before its own placements last changed; the
+  request planned before the placements of a range it touches last
+  changed, in its keyspace: each replica keeps, per keyspace, a ring of
+  the epochs at which each token range's read or write owners last
+  changed (on each change of placements it compares the old and new
+  owners range by range), so a movement, or a change of replication,
+  refuses only the requests of the ranges it changes, as TCM's fencing
+  by affected ranges does; the rest of the ring is served whatever the
+  coordinator's epoch. A restarted replica does not know what changed
+  before it started, and refuses every request planned before its epoch
+  then. The
   coordinator, refused, catches up with the log from that replica and
   plans the request again (up to 3 times; refused replicas get no hints,
   and counter deltas are only sent again to the leader that refused them,
@@ -287,11 +315,20 @@ container to set per-pod flags.
   at any step meets a quorum write at any neighbouring one (jumping from
   old reads to new ones in one step, as before, does not). A barrier
   takes a round trip, not a wait for request timeouts.
-- **One movement at a time** (TCM's locked ranges, for the whole ring):
-  starting a join, a replace, a decommission or a removenode is refused
-  while another node is in one of these states. A joining or replacing
-  node waits for it (up to 10 minutes); decommission and removenode
-  return the error.
+- **Locked ranges** (TCM's LockedRanges): movements run together when
+  they move disjoint ranges. Before a join, a replace, a decommission or
+  a removenode starts, every combination of the before and after states
+  of the movements in progress (at most 4 at once) is placed: the ranges
+  whose replicas, in some keyspace, can change with the new movement must
+  not be ones whose replicas can change with another (a leave can make a
+  range's replicas reach a node another movement adds, so the states are
+  combined, not checked one movement at a time). Each range then sees
+  the placements of one movement at every step. A movement streams only
+  its own ranges, and its progress barriers wait only for its ranges'
+  replicas. A joining or replacing node whose ranges are locked waits
+  (up to 10 minutes); decommission and removenode return the error.
+  Concurrent leaves also check together that enough nodes remain for
+  every replication factor.
 - **Bootstrap**: a new node catches up with the metadata, then commits its
   registration as JOINING (TCM's PrepareJoin: from that epoch writes also
   go to it), waits for the barrier, streams the ranges it will own from
@@ -307,6 +344,27 @@ container to set per-pod flags.
 - **Repair** (`POST /api/v1/repair`): for each range this node
   replicates, each replica builds a Merkle tree (the engine's, over purged
   rows); differing leaves are streamed both ways.
+- **Incremental repair** (`"incremental": true`; Cassandra 4's
+  consistent incremental repair, `internal/db/increpair.go`). Every
+  replica of the coordinator's ranges must be up. A session runs in three
+  steps:
+  1. **Prepare.** Every replica anticompacts the unrepaired data of the
+     ranges it shares with the coordinator into the session's pending set.
+  2. **Validate and stream.** Trees of the pending sets alone are compared.
+     Differing ranges stream between pending sets: first from every replica
+     to the coordinator, then from the coordinator to every replica. Only
+     those streams change a pending set, so afterwards every replica's set
+     holds the same data.
+  3. **Finalize.** Every replica marks its pending set repaired at the
+     session's start.
+
+  If any step fails, the session fails: the pending sets go back to
+  unrepaired data, for a later session. A replica also releases the
+  sessions it holds when it restarts, and those unused for an hour. Later
+  sessions validate and stream only data written since; repaired data is
+  never compared again. The response reports the session and the bytes
+  validated. The table option `only_purge_repaired_tombstones` (in
+  `compaction`) keeps deletions until they are repaired.
 - **Cleanup** (`POST /api/v1/cleanup?keyspace=`): rewrites the tables without the rows of ranges this node no longer replicates, as
   nodetool cleanup does after nodes join; refused while nodes are joining
   or leaving.
@@ -318,13 +376,23 @@ container to set per-pod flags.
   died decommissioning. A node that died joining is refused: made
   LEAVING, it would be an owner reads go to, though it never had the
   data; its join is cancelled instead.
-- **Cancel** (`POST /api/v1/cancel?node=`, a dead node): gives up a join
-  or replacement, so that it no longer holds every other movement up
-  (TCM's CancelInProgressSequence). From JOINING one commit makes the node
-  LEFT: reads never moved to it. From MID_JOIN the steps are undone in
-  turn: back to JOINING (reads return to the old owners, writes still
-  reach both), a progress barrier that does not wait for the dead node,
-  then LEFT. A node being replaced stays NORMAL, to be replaced again.
+- **Cancel** (`POST /api/v1/cancel?node=`; TCM's
+  CancelInProgressSequence): gives up a movement, so that it no longer
+  holds its ranges.
+  - A join or replacement of a dead node: from JOINING one commit makes
+    the node LEFT (reads never moved to it). From MID_JOIN the steps are
+    undone in turn: back to JOINING (reads return to the old owners,
+    writes still reach both), a progress barrier that does not wait for
+    the dead node, then LEFT. A node being replaced stays NORMAL, to be
+    replaced again.
+  - A leave (decommission or removenode), of a live or dead node, from
+    any node including the leaving one: from LEAVING one commit makes it
+    NORMAL again (reads never left it); from MID_LEAVE it is LEAVING again
+    (reads return to it; it got every write meanwhile), then NORMAL after
+    a progress barrier. Each step checks the state it moves from, so a
+    decommission still running fails at its next step; a decommission or
+    removenode started again streams everything again (writes after the
+    cancel reached only the old owners).
 - **Replace** (`-replace-address` on a new node's first boot): the new
   node takes the dead node's tokens as JOINING with `Replaces` set (writes
   of those ranges reach it as a pending replica, the dead node counts as
@@ -335,31 +403,39 @@ container to set per-pod flags.
   part of the metadata: the members of epoch N decide epoch N+1. As TCM's
   Prepare/AdvanceCMSReconfiguration, a reconfiguration moves one member
   per epoch, additions first; a node is brought up to date with the log
-  (`VerbMetadataSync`) before it is added. A step checks the members it
-  starts from, so concurrent reconfigurations fail instead of mixing; an
-  interrupted one is continued by running it again. The seeds are the
-  initial members.
+  (`VerbMetadataSync`) before it is added. The target is committed first
+  (PREPARE_CMS_RECONFIGURATION, `CMSTarget` in the metadata) and cleared
+  by the step that reaches it, so an interrupted reconfiguration is known
+  to every node: any of them finishes it (`POST /api/v1/cms?resume`) or
+  gives it up (`?cancel`, keeping the members of its last step), and
+  another one is refused meanwhile. A step checks the members it starts
+  from and the target, so two nodes advancing the same one do not mix
+  steps. The seeds are the initial members.
 - **Metadata history**: each commit records its epoch, kind (REGISTER,
   MID_JOIN/FINISH_JOIN, PREPARE_LEAVE/MID_LEAVE/FINISH_LEAVE,
   PREPARE_REMOVE/MID_REMOVE/FINISH_REMOVE,
-  PREPARE_REPLACE/MID_REPLACE/FINISH_REPLACE, RECONFIGURE_CMS, SCHEMA_CHANGE, ROLES)
+  PREPARE_REPLACE/MID_REPLACE/FINISH_REPLACE,
+  PREPARE_CMS_RECONFIGURATION/RECONFIGURE_CMS/CANCEL_CMS_RECONFIGURATION,
+  SCHEMA_CHANGE, ROLES)
   and what it did; the last 256 are in `system_views.cluster_metadata_log`,
   the node directory in `system_views.cluster_metadata_directory`.
 - `GET /api/v1/nodes` is nodetool status.
 
 ## Not done
 
-- Metadata: applying an entry still re-encodes the whole metadata to check
-  its hash; the target of an interrupted reconfiguration is not recorded
-  in the metadata (TCM records it so any node can finish it).
-- Range movements: the lock is the whole ring, not the ranges moved (TCM
-  locks only those, so movements of disjoint ranges run together); a
-  leave cannot be cancelled (a dead leaving node is removed instead).
-  Fencing is by the epoch the node's placements last changed at, for every
-  range (TCM refuses only requests for the ranges whose placements
-  changed).
-- Repair is full repair only (no incremental repair); streaming sends
-  files through messages (no sendfile).
+- Metadata: the proposer still encodes the whole metadata to plan a
+  change (once per change, on one node; the nodes applying it do not).
+- Range movements: locked ranges are computed from the nodes' states
+  (every combination of the movements in progress), not from placement
+  deltas recorded with each movement as TCM does; hence the bound of 4
+  movements at once.
+- Incremental repair:
+  - Sessions are not recorded: a coordinator that dies leaves its replicas
+    holding pending sets until they restart or the session idles out.
+  - It is refused while a replica is down: there is no `--force` that
+    repairs with the live replicas only.
+  - Previews (`nodetool repair --preview`) and the check that repaired
+    sets agree are not done.
 
 ## Tests
 
@@ -375,12 +451,22 @@ clusters: schema propagation, replication at RF 3, QUORUM with a node down
 and ALL unavailable, metadata catch-up and hint replay after restart, read repair of a divergent
 replica, counters and LWT from every coordinator,
 bootstrap streaming, repair of divergent replicas and decommission.
+`internal/db/increpair_test.go` runs incremental repairs:
+- Diverged replicas end up equal and wholly repaired.
+- A session with nothing new validates nothing, and the next one validates
+  only new data.
+- A session needs every replica up.
+- A failed session gives its data back.
+- A restarted replica releases the sessions it held.
 `internal/cluster/placements_test.go` checks that quorum reads and writes
 intersect at every pair of neighbouring steps of a join, a leave and a
 replace, and fail to when a step is skipped;
 `internal/db/transitions_test.go` checks the steps' commits, that the
-barrier waits for the nodes, and that a second movement waits or is
-refused; `internal/db/cancel_test.go` checks cancelling a dead joiner from
+barrier waits for the nodes, and that a second movement of the same
+ranges waits or is refused; `internal/db/movement_test.go` checks which
+movements conflict (directly, and through one another), a decommission
+running to its end while a node joins elsewhere, and cancelling a leave
+from LEAVING and MID_LEAVE; `internal/db/cancel_test.go` checks cancelling a dead joiner from
 JOINING and MID_JOIN (removenode refuses it; another node joins after),
 and a replica catching up when a write names a table it has not heard
 of; `internal/db/fence_test.go` checks the fence, the barrier's

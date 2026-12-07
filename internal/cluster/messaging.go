@@ -92,7 +92,9 @@ type Messaging struct {
 	addr     string
 	ln       net.Listener
 	handlers [numVerbs]Handler
-	opts     MessagingOptions
+	// streamHandler serves stream connections (nil: refused).
+	streamHandler atomic.Pointer[StreamHandler]
+	opts          MessagingOptions
 	// blocked, in tests, fails the verbs it reports, sent and received,
 	// as if the node were cut off for them.
 	blocked atomic.Pointer[func(Verb) bool]
@@ -196,6 +198,11 @@ const (
 	classLarge
 	numClasses
 )
+
+// classStream marks a connection that carries raw bytes (file streaming)
+// rather than frames: after the handshake it belongs to the stream
+// handler, which may write files to it with sendfile.
+const classStream = 0x10
 
 func classOf(v Verb, size int) int {
 	switch {
@@ -423,6 +430,50 @@ func (m *Messaging) endpointBudget(peers map[string]*budget, addr string, blocki
 	return b
 }
 
+// StreamHandler serves an inbound stream connection from a node: r reads
+// what it sends (buffered), c writes to it unbuffered, so that files can be
+// written with sendfile. The connection is closed when it returns.
+type StreamHandler func(from string, c net.Conn, r io.Reader)
+
+// HandleStream sets the handler of stream connections.
+func (m *Messaging) HandleStream(h StreamHandler) { m.streamHandler.Store(&h) }
+
+// StreamConn is an outbound stream connection (see OpenStream).
+type StreamConn struct {
+	net.Conn
+	m *Messaging
+}
+
+// Close closes the connection.
+func (s *StreamConn) Close() error {
+	s.m.mu.Lock()
+	delete(s.m.inbound, s.Conn)
+	s.m.mu.Unlock()
+	return s.Conn.Close()
+}
+
+// OpenStream opens a stream connection to a node, for raw bytes: a
+// connection of its own, so a file never delays messages, and one the
+// peer can write files to without copying them through user space.
+// It is closed when ctx ends.
+func (m *Messaging) OpenStream(ctx context.Context, to string) (*StreamConn, error) {
+	c, err := m.dial(to, classStream)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		c.Close()
+		return nil, errors.New("cluster: messaging closed")
+	}
+	m.inbound[c] = struct{}{} // closed with the messaging
+	m.mu.Unlock()
+	sc := &StreamConn{Conn: c, m: m}
+	context.AfterFunc(ctx, func() { sc.Close() })
+	return sc, nil
+}
+
 // Start accepts connections.
 func (m *Messaging) Start() {
 	m.wg.Add(1)
@@ -632,7 +683,7 @@ func (m *Messaging) serve(c net.Conn) {
 	}()
 	r := bufio.NewReaderSize(c, 64<<10)
 	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
-	version, minVersion, _, from, err := readHello(r)
+	version, minVersion, class, from, err := readHello(r)
 	if err != nil {
 		return
 	}
@@ -653,6 +704,12 @@ func (m *Messaging) serve(c net.Conn) {
 	m.mu.Lock()
 	m.peerVer[from] = v
 	m.mu.Unlock()
+	if class == classStream {
+		if h := m.streamHandler.Load(); h != nil {
+			(*h)(from, c, r)
+		}
+		return
+	}
 
 	own := newBudget(m.opts.QueueCapacity)
 	endpoint := m.endpointBudget(m.inEndpoint, from, true)

@@ -193,9 +193,11 @@ func (p *proxy) pendingIn(pl *placement, k *Keyspace, token int64, current []*cl
 }
 
 // leaveTargetsDown lists the nodes that would take over this node's ranges
-// in future and are down.
-func (p *proxy) leaveTargetsDown(future *cluster.Ring) []string {
+// in s (where this node is leaving) and are down.
+func (p *proxy) leaveTargetsDown(s *Schema) []string {
 	cur := p.ring.Load()
+	future := cluster.NewFutureRing(nodeList(s))
+	mine := movedBy(s, p.d.local.HostID)
 	down := map[string]bool{}
 	for _, t := range p.d.userTables() {
 		k := p.d.schema.Load().Keyspaces[t.Keyspace]
@@ -203,7 +205,7 @@ func (p *proxy) leaveTargetsDown(future *cluster.Ring) []string {
 			continue
 		}
 		for _, r := range cur.Ranges() {
-			if !containsAddr(cur.Replicas(k.Replication, r[1]), p.self) {
+			if !containsAddr(cur.Replicas(k.Replication, r[1]), p.self) || !mine(k.Name, r[0], r[1]) {
 				continue
 			}
 			for _, n := range future.Replicas(k.Replication, r[1]) {
@@ -231,23 +233,64 @@ func (d *DB) Decommission() error {
 	if slices.Contains(p.cmsMembers(), p.self) {
 		return errors.New("db: a member of the cluster metadata service cannot be decommissioned")
 	}
-	// Like StorageService.decommission, refuse to leave fewer nodes than a
-	// keyspace's replication factor.
-	remaining := map[string]int{}
-	for _, n := range p.ring.Load().Nodes() {
-		if n.Addr != p.self {
-			remaining[n.DataCenter]++
+	cur := d.schema.Load()
+	if cur.Nodes[d.local.HostID].Status == cluster.StatusNormal {
+		// A new leave (an earlier one may have been cancelled: what it
+		// streamed then misses the writes since).
+		if err := d.progress().clear("decommission"); err != nil {
+			return err
 		}
 	}
-	for _, k := range d.schema.Load().Keyspaces {
+	leaving := cur.clone()
+	if n := leaving.Nodes[d.local.HostID]; n.Status == cluster.StatusNormal {
+		n.Status = cluster.StatusLeaving
+	}
+	if err := movementConflict(leaving, d.local.HostID); err != nil {
+		return err
+	}
+	// Like StorageService.decommission, refuse to leave fewer nodes than a
+	// keyspace's replication factor (counting the other nodes leaving).
+	if err := leavesReplication(leaving); err != nil {
+		return err
+	}
+	// Every node taking over a range must be up to receive it: leaving
+	// without streaming to one would leave it without the range's data
+	// (and, with one replica, lose it). StorageService.unbootstrap fails
+	// the same way.
+	if down := p.leaveTargetsDown(leaving); len(down) > 0 {
+		return fmt.Errorf("db: nodes taking over this node's ranges are down: %s; bring them up (or remove them) first", strings.Join(down, ", "))
+	}
+	if d.schema.Load().Nodes[d.local.HostID].Status != cluster.StatusMidLeave {
+		if err := p.unbootstrap(); err != nil {
+			return err
+		}
+	}
+	// FinishLeave once no read uses the placements before MidLeave.
+	if err := p.progressBarrier(d.local.HostID); err != nil {
+		return err
+	}
+	p.replayHints()
+	if err := p.setStatus("FINISH_LEAVE", cluster.StatusLeft); err != nil {
+		return err
+	}
+	return d.progress().clear("decommission")
+}
+
+// leavesReplication checks that the nodes that remain once the leaving
+// nodes of s have left are at least each keyspace's replication factor
+// (per data center under NetworkTopologyStrategy).
+func leavesReplication(s *Schema) error {
+	remaining := map[string]int{}
+	left := 0
+	for _, n := range cluster.NewFutureRing(nodeList(s)).Nodes() {
+		remaining[n.DataCenter]++
+		left++
+	}
+	for _, k := range s.Keyspaces {
 		if k.virtual {
 			continue
 		}
 		total, perDC := cluster.ReplicationFactor(k.Replication)
-		left := 0
-		for _, c := range remaining {
-			left += c
-		}
 		if len(perDC) == 0 && left < total {
 			return fmt.Errorf("db: not enough live nodes to maintain replication factor %d of keyspace %s; reduce it first", total, k.Name)
 		}
@@ -257,33 +300,26 @@ func (d *DB) Decommission() error {
 			}
 		}
 	}
-	// Every node taking over a range must be up to receive it: leaving
-	// without streaming to one would leave it without the range's data
-	// (and, with one replica, lose it). StorageService.unbootstrap fails
-	// the same way.
-	states := nodeList(d.schema.Load())
-	for i := range states {
-		if states[i].Addr == p.self {
-			states[i].Status = cluster.StatusLeaving
+	return nil
+}
+
+// movedBy returns whether the movement of a node in s moves part of a
+// range (start, end] of a keyspace (see movementRanges): a movement
+// streams only its own ranges, not those another one in progress moves.
+func movedBy(s *Schema, hostID string) func(ks string, start, end int64) bool {
+	byNode, _ := movementRanges(s)
+	mine := byNode[hostID]
+	return func(ks string, start, end int64) bool {
+		if byNode == nil {
+			return true // too many movements to tell: everything
 		}
-	}
-	if down := p.leaveTargetsDown(cluster.NewFutureRing(states)); len(down) > 0 {
-		return fmt.Errorf("db: nodes taking over this node's ranges are down: %s; bring them up (or remove them) first", strings.Join(down, ", "))
-	}
-	if d.schema.Load().Nodes[d.local.HostID].Status != cluster.StatusMidLeave {
-		if err := p.unbootstrap(); err != nil {
-			return err
+		for tok := range mine[ks] {
+			if containsToken(start, end, tok) {
+				return true
+			}
 		}
+		return false
 	}
-	// FinishLeave once no read uses the placements before MidLeave.
-	if err := p.progressBarrier(); err != nil {
-		return err
-	}
-	p.replayHints()
-	if err := p.setStatus("FINISH_LEAVE", cluster.StatusLeft); err != nil {
-		return err
-	}
-	return d.progress().clear("decommission")
 }
 
 // unbootstrap starts this node's leave (PrepareLeave), streams its ranges
@@ -294,7 +330,7 @@ func (p *proxy) unbootstrap() error {
 	if err := p.startMovement("PREPARE_LEAVE", d.local.HostID, cluster.StatusLeaving); err != nil {
 		return err
 	}
-	if err := p.progressBarrier(); err != nil {
+	if err := p.progressBarrier(d.local.HostID); err != nil {
 		return err
 	}
 	cur := p.ring.Load()
@@ -310,10 +346,11 @@ func (p *proxy) unbootstrap() error {
 	if !applied(p.self) {
 		return errors.New("db: decommission: the Accord sync point did not apply here before streaming; retry")
 	}
+	mine := movedBy(d.schema.Load(), d.local.HostID)
 	for _, t := range d.userTables() {
 		k := d.schema.Load().Keyspaces[t.Keyspace]
 		for _, r := range cur.Ranges() {
-			if !containsAddr(cur.Replicas(k.Replication, r[1]), p.self) {
+			if !containsAddr(cur.Replicas(k.Replication, r[1]), p.self) || !mine(k.Name, r[0], r[1]) {
 				continue
 			}
 			for _, n := range future.Replicas(k.Replication, r[1]) {
@@ -347,9 +384,16 @@ func (p *proxy) unbootstrap() error {
 
 const repairDepth = 10
 
+// treeRequest is a VerbRepair request: a Merkle tree of a table's range
+// (of an incremental session's pending set if Session is set), or a step
+// of an incremental session (Op).
 type treeRequest struct {
 	Table       uint64
 	First, Last uint64
+	Op          string            `json:",omitempty"` // prepare, finalize, fail
+	Session     string            `json:",omitempty"`
+	Tables      []repairTableSpec `json:",omitempty"` // prepare
+	RepairedAt  int64             `json:",omitempty"` // finalize
 }
 
 func (p *proxy) handleRepair(ctx context.Context, _ string, payload []byte) ([]byte, error) {
@@ -357,15 +401,30 @@ func (p *proxy) handleRepair(ctx context.Context, _ string, payload []byte) ([]b
 	if err := json.Unmarshal(payload, &r); err != nil {
 		return nil, err
 	}
-	lt, err := p.d.engine.Table(lsm.TableID(r.Table))
-	if err != nil {
-		return nil, err
+	if r.Op != "" {
+		return p.handleRepairStep(&r)
 	}
-	m, err := lt.MerkleTree(lsm.TokenRange{First: r.First, Last: r.Last}, repairDepth)
+	m, err := p.localTree(r.Session, lsm.TableID(r.Table), lsm.TokenRange{First: r.First, Last: r.Last})
 	if err != nil {
 		return nil, err
 	}
 	return json.Marshal(m.Leaves)
+}
+
+// localTree returns this node's tree of a table's range: of all its data,
+// or of an incremental session's pending set.
+func (p *proxy) localTree(session string, id lsm.TableID, tr lsm.TokenRange) (*lsm.MerkleTree, error) {
+	lt, err := p.d.engine.Table(id)
+	if err != nil {
+		return nil, err
+	}
+	if session == "" {
+		return lt.MerkleTree(tr, repairDepth)
+	}
+	if err := p.touchRepair(session); err != nil {
+		return nil, err
+	}
+	return lt.PendingMerkleTree(session, tr, repairDepth)
 }
 
 // RepairStats summarise a repair.
@@ -373,6 +432,10 @@ type RepairStats struct {
 	Ranges     int   `json:"ranges"`
 	Mismatches int   `json:"mismatches"`
 	Streamed   int64 `json:"streamed"` // bytes
+	// Of an incremental repair: the session, and the bytes of unrepaired
+	// data its replicas validated (their pending sets).
+	Session   string `json:"session,omitempty"`
+	Validated int64  `json:"validated,omitempty"`
 }
 
 // Repair synchronizes this node's ranges of a keyspace's tables (all user
@@ -559,14 +622,22 @@ func (d *DB) Cleanup(keyspace string) (int, error) {
 	return cleaned, nil
 }
 
-// CancelMovement gives up the join (or replacement) of a node gone for
-// good: its ranges stay with their owners and it is LEFT (TCM's
-// CancelInProgressSequence). From JOINING one commit does it: reads never
-// moved to the node. From MID_JOIN the steps are undone in turn, as they
-// were made: back to JOINING (reads return to the old owners; writes still
-// reach both), a progress barrier, then LEFT. A node being replaced stays
-// NORMAL, to be replaced again. A dead node that is leaving is removed
-// with RemoveNode, which finishes its leave.
+// CancelMovement gives up the range movement of a node (TCM's
+// CancelInProgressSequence).
+//
+// A join (or replacement) of a node gone for good: its ranges stay with
+// their owners and it is LEFT. From JOINING one commit does it: reads
+// never moved to the node. From MID_JOIN the steps are undone in turn, as
+// they were made: back to JOINING (reads return to the old owners; writes
+// still reach both), a progress barrier, then LEFT. A node being replaced
+// stays NORMAL, to be replaced again.
+//
+// A leave (a decommission, or a removenode), of a live or dead node, from
+// any node: the node stays. From LEAVING one commit makes it NORMAL again
+// (reads never left it); from MID_LEAVE it is first LEAVING again (reads
+// return to it, writes still reach the nodes that were to take over), and
+// NORMAL after a progress barrier. A decommission still running fails at
+// its next step; one started again streams everything again.
 func (d *DB) CancelMovement(target string) error {
 	p := d.proxy
 	if p == nil {
@@ -578,17 +649,21 @@ func (d *DB) CancelMovement(target string) error {
 			n = m
 		}
 	}
-	switch {
-	case n == nil:
+	if n == nil {
 		return fmt.Errorf("db: no node %s in the cluster", target)
+	}
+	switch n.Status {
+	case cluster.StatusLeaving, cluster.StatusMidLeave:
+		return p.cancelLeave(n)
+	case cluster.StatusJoining, cluster.StatusMidJoin:
+	default:
+		return fmt.Errorf("db: node %s is %s: no movement to cancel", target, n.Status)
+	}
+	switch {
 	case n.HostID == d.local.HostID:
 		return errors.New("db: a node cannot cancel its own join")
 	case p.g.IsAlive(n.Addr):
 		return fmt.Errorf("db: node %s is alive; stop it first", target)
-	case n.Status == cluster.StatusLeaving || n.Status == cluster.StatusMidLeave:
-		return fmt.Errorf("db: node %s is %s; remove it with removenode, which finishes its leave", target, n.Status)
-	case n.Status != cluster.StatusJoining && n.Status != cluster.StatusMidJoin:
-		return fmt.Errorf("db: node %s is %s: no movement to cancel", target, n.Status)
 	}
 	if n.Status == cluster.StatusMidJoin {
 		if err := p.setNodeStatus("CANCEL_MID_JOIN", n.HostID, cluster.StatusJoining); err != nil {
@@ -596,7 +671,7 @@ func (d *DB) CancelMovement(target string) error {
 		}
 		// LEFT once no read uses the placements of MID_JOIN, which read
 		// from the node: until then writes still reach it.
-		if err := p.progressBarrier(n.HostID); err != nil {
+		if err := p.progressBarrier(n.HostID, n.HostID); err != nil {
 			return err
 		}
 	}
@@ -610,6 +685,22 @@ func (d *DB) CancelMovement(target string) error {
 		return nil, true, nil
 	})
 	return err
+}
+
+// cancelLeave undoes the steps of a node's leave (see CancelMovement).
+func (p *proxy) cancelLeave(n *cluster.Node) error {
+	if n.Status == cluster.StatusMidLeave {
+		if err := p.setNodeStatus("CANCEL_MID_LEAVE", n.HostID, cluster.StatusLeaving); err != nil {
+			return err
+		}
+		// NORMAL once no read uses the placements of MID_LEAVE, which do
+		// not read from the node: until then writes still reach the nodes
+		// that were to take over.
+		if err := p.progressBarrier(n.HostID); err != nil {
+			return err
+		}
+	}
+	return p.setNodeStatus("CANCEL_LEAVE", n.HostID, cluster.StatusNormal)
 }
 
 // RemoveNode removes a dead node from the cluster (nodetool removenode):
@@ -641,13 +732,19 @@ func (d *DB) RemoveNode(target string) error {
 		return fmt.Errorf("db: node %s is %s; cancel its join instead", target, dead.Status)
 	}
 	op := "removenode-" + dead.HostID
+	if dead.Status == cluster.StatusNormal {
+		// A new removal (an earlier one may have been cancelled).
+		if err := d.progress().clear(op); err != nil {
+			return err
+		}
+	}
 	if dead.Status != cluster.StatusMidLeave {
 		if err := p.removeRanges(dead, op); err != nil {
 			return err
 		}
 	}
 	// FinishRemove once no read uses the placements before MidRemove.
-	if err := p.progressBarrier(); err != nil {
+	if err := p.progressBarrier(dead.HostID); err != nil {
 		return err
 	}
 	if err := p.setNodeStatus("FINISH_REMOVE", dead.HostID, cluster.StatusLeft); err != nil {
@@ -664,7 +761,7 @@ func (p *proxy) removeRanges(dead *cluster.Node, op string) error {
 	if err := p.startMovement("PREPARE_REMOVE", dead.HostID, cluster.StatusLeaving); err != nil {
 		return err
 	}
-	if err := p.progressBarrier(); err != nil {
+	if err := p.progressBarrier(dead.HostID); err != nil {
 		return err
 	}
 	cur := p.ring.Load()
@@ -677,11 +774,12 @@ func (p *proxy) removeRanges(dead *cluster.Node, op string) error {
 	if err != nil {
 		return fmt.Errorf("db: %s: %w", op, err)
 	}
+	mine := movedBy(d.schema.Load(), dead.HostID)
 	for _, t := range d.userTables() {
 		k := d.schema.Load().Keyspaces[t.Keyspace]
 		for _, r := range cur.Ranges() {
 			reps := cur.Replicas(k.Replication, r[1])
-			if !containsAddr(reps, dead.Addr) {
+			if !containsAddr(reps, dead.Addr) || !mine(k.Name, r[0], r[1]) {
 				continue
 			}
 			var src *cluster.Node
@@ -719,11 +817,14 @@ func (p *proxy) removeRanges(dead *cluster.Node, op string) error {
 
 // ReconfigureCMS sets the members of the cluster metadata service (TCM's
 // nodetool cms reconfigure): they must be normal, live nodes. As TCM's
-// PrepareCMSReconfiguration and AdvanceCMSReconfiguration, it moves one
+// PrepareCMSReconfiguration and AdvanceCMSReconfiguration, the target is
+// first committed to the metadata (CMSTarget), then the service moves one
 // member at a time, additions first, each its own epoch: a node is brought
 // up to date with the log before it joins, and every majority of the
-// members before a step shares a node with every majority after it. An
-// interrupted reconfiguration is continued by running it again.
+// members before a step shares a node with every majority after it. The
+// step that reaches the target clears it. An interrupted reconfiguration
+// is recorded, so any node can finish it (ResumeCMSReconfiguration) or
+// give it up (CancelCMSReconfiguration); another one is refused meanwhile.
 func (d *DB) ReconfigureCMS(members []string) error {
 	p := d.proxy
 	if p == nil {
@@ -732,17 +833,8 @@ func (d *DB) ReconfigureCMS(members []string) error {
 	if len(members) == 0 {
 		return errors.New("db: the metadata service needs at least one member")
 	}
-	s := d.schema.Load()
-	for _, m := range members {
-		ok := false
-		for _, n := range s.Nodes {
-			if n.Addr == m && n.Status == cluster.StatusNormal && p.up(n) {
-				ok = true
-			}
-		}
-		if !ok {
-			return fmt.Errorf("db: %s is not a live normal node", m)
-		}
+	if err := d.checkCMSMembers(members); err != nil {
+		return err
 	}
 	members = slices.Clone(members)
 	slices.Sort(members)
@@ -750,6 +842,95 @@ func (d *DB) ReconfigureCMS(members []string) error {
 	// This node may itself be behind the log: catch up first, so that new
 	// members are brought up to the service's epoch, not a stale one.
 	p.cms.CatchUpFromMembers()
+	_, err := d.change("PREPARE_CMS_RECONFIGURATION", func(n *Schema) (message.Message, bool, error) {
+		if len(n.CMSTarget) > 0 {
+			if slices.Equal(n.CMSTarget, members) {
+				return nil, false, nil // resumed
+			}
+			return nil, false, fmt.Errorf("db: a reconfiguration of the metadata service to %s is in progress; resume or cancel it first", strings.Join(n.CMSTarget, ", "))
+		}
+		have := slices.Clone(p.membersOf(n))
+		slices.Sort(have)
+		if slices.Equal(have, members) {
+			return nil, false, nil
+		}
+		n.CMSTarget = members
+		n.logDetail = "target " + strings.Join(members, ",")
+		return nil, true, nil
+	})
+	if err != nil {
+		return err
+	}
+	return d.advanceCMS()
+}
+
+// ResumeCMSReconfiguration finishes the reconfiguration of the metadata
+// service recorded in the metadata, from any node (TCM's nodetool cms
+// reconfigure --resume). Nothing is in progress: nothing to do.
+func (d *DB) ResumeCMSReconfiguration() error {
+	p := d.proxy
+	if p == nil {
+		return errors.New("db: not a cluster node")
+	}
+	p.cms.CatchUpFromMembers()
+	if t := d.schema.Load().CMSTarget; len(t) > 0 {
+		if err := d.checkCMSMembers(t); err != nil {
+			return fmt.Errorf("%w; cancel the reconfiguration to %s instead", err, strings.Join(t, ", "))
+		}
+	}
+	return d.advanceCMS()
+}
+
+// CancelCMSReconfiguration gives up the reconfiguration of the metadata
+// service in progress (TCM's nodetool cms reconfigure --cancel): the
+// members stay those of the last step, each step being complete in itself.
+func (d *DB) CancelCMSReconfiguration() error {
+	p := d.proxy
+	if p == nil {
+		return errors.New("db: not a cluster node")
+	}
+	p.cms.CatchUpFromMembers()
+	_, err := d.change("CANCEL_CMS_RECONFIGURATION", func(n *Schema) (message.Message, bool, error) {
+		if len(n.CMSTarget) == 0 {
+			return nil, false, nil
+		}
+		n.logDetail = "target " + strings.Join(n.CMSTarget, ",") + " cancelled"
+		n.CMSTarget = nil
+		return nil, true, nil
+	})
+	return err
+}
+
+// checkCMSMembers checks that members are live normal nodes.
+func (d *DB) checkCMSMembers(members []string) error {
+	s := d.schema.Load()
+	for _, m := range members {
+		ok := false
+		for _, n := range s.Nodes {
+			if n.Addr == m && n.Status == cluster.StatusNormal && d.proxy.up(n) {
+				ok = true
+			}
+		}
+		if !ok {
+			return fmt.Errorf("db: %s is not a live normal node", m)
+		}
+	}
+	return nil
+}
+
+// membersOf returns the metadata service's members recorded in s (the
+// initial ones before any).
+func (p *proxy) membersOf(s *Schema) []string {
+	if len(s.CMS) == 0 {
+		return p.initialCMS
+	}
+	return s.CMS
+}
+
+// advanceCMS takes the steps of the reconfiguration recorded in the
+// metadata until its target is reached (AdvanceCMSReconfiguration).
+func (d *DB) advanceCMS() error {
+	p := d.proxy
 	upToDate := func(m string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -763,45 +944,67 @@ func (d *DB) ReconfigureCMS(members []string) error {
 		return nil
 	}
 	for {
-		cur := slices.Clone(p.cmsMembers())
-		slices.Sort(cur)
-		step, next, ok := cmsStep(cur, members)
-		if !ok {
+		s := d.schema.Load()
+		target := s.CMSTarget
+		if len(target) == 0 {
 			return nil
 		}
-		switch step[0] {
-		case '+':
-			if err := upToDate(step[1:]); err != nil {
-				return err
-			}
-		case '-':
-			// The members that remain must know the log up to here (the
-			// additions included) before one leaves: otherwise one could be
-			// left alone, believing the old members still serve.
-			for _, m := range next {
-				if err := upToDate(m); err != nil {
+		cur := slices.Clone(p.membersOf(s))
+		slices.Sort(cur)
+		step, next, ok := cmsStep(cur, target)
+		if ok {
+			switch step[0] {
+			case '+':
+				if err := upToDate(step[1:]); err != nil {
 					return err
+				}
+			case '-':
+				// The members that remain must know the log up to here (the
+				// additions included) before one leaves: otherwise one could
+				// be left alone, believing the old members still serve.
+				for _, m := range next {
+					if err := upToDate(m); err != nil {
+						return err
+					}
 				}
 			}
 		}
 		_, err := d.change("RECONFIGURE_CMS", func(n *Schema) (message.Message, bool, error) {
-			have := slices.Clone(n.CMS)
-			if len(have) == 0 {
-				have = slices.Clone(p.initialCMS)
-			}
+			have := slices.Clone(p.membersOf(n))
 			slices.Sort(have)
-			if !slices.Equal(have, cur) {
-				return nil, false, errors.New("db: the metadata service was reconfigured concurrently")
+			if !slices.Equal(n.CMSTarget, target) || !slices.Equal(have, cur) {
+				return nil, false, errCMSConcurrent
+			}
+			if !ok { // the target was reached by a step that did not clear it
+				n.CMSTarget = nil
+				n.logDetail = "done"
+				return nil, true, nil
 			}
 			n.CMS = next
+			if slices.Equal(next, target) {
+				n.CMSTarget = nil
+			}
 			n.logDetail = step
 			return nil, true, nil
 		})
+		if errors.Is(err, errCMSConcurrent) {
+			// Another node advanced it (resuming it too) or cancelled it:
+			// carry on from what is recorded now.
+			p.cms.CatchUpFromMembers()
+			if s2 := d.schema.Load(); s2.Epoch == s.Epoch {
+				return err
+			}
+			continue
+		}
 		if err != nil {
 			return err
 		}
 	}
 }
+
+// errCMSConcurrent is a step of a reconfiguration of the metadata service
+// planned on members another step changed.
+var errCMSConcurrent = errors.New("db: the metadata service was reconfigured concurrently")
 
 // cmsStep returns the next step from the members cur to want ("+addr" or
 // "-addr") and the members after it, or false when there is none.
@@ -821,34 +1024,175 @@ func cmsStep(cur, want []string) (string, []string, bool) {
 	return "", nil, false
 }
 
-// errRangeMovement refuses to start a range movement while another one is
-// in progress (TCM's locked ranges, here for the whole ring: one movement
-// at a time, so the placements of two never overlap).
-var errRangeMovement = errors.New("db: another node is joining, leaving or being replaced or removed; retry once it is done")
+// errRangeMovement refuses to start a range movement that would move
+// ranges another one in progress moves (TCM's locked ranges).
+var errRangeMovement = errors.New("db: a range movement in progress moves some of the same ranges; retry once it is done")
 
-// movingOther returns a node other than the ones given that is in a range
-// movement, or nil.
-func movingOther(s *Schema, except ...string) *cluster.Node {
+// maxMovements bounds the range movements in progress together.
+const maxMovements = 4
+
+// movementStates are a moving node's membership of the ring before and
+// after its movement: before a join no node (or the node replaced), after
+// it the node; before a leave the node, after it none.
+func movementStates(s *Schema, n *cluster.Node) (before, after []cluster.Node) {
+	normal := func(m *cluster.Node) cluster.Node {
+		c := *m
+		c.Status = cluster.StatusNormal
+		return c
+	}
+	switch n.Status {
+	case cluster.StatusJoining, cluster.StatusMidJoin:
+		if r := s.Nodes[n.Replaces]; n.Replaces != "" && r != nil {
+			before = []cluster.Node{normal(r)}
+		}
+		after = []cluster.Node{normal(n)}
+	case cluster.StatusLeaving, cluster.StatusMidLeave:
+		before = []cluster.Node{normal(n)}
+	}
+	return before, after
+}
+
+// movementRanges returns, per keyspace, the ranges (by their end token, in
+// the ring of every token involved) whose replicas each moving node of s
+// can change: whatever the steps of the other movements, the replicas of
+// a range must depend on one movement at most, so that every range sees
+// the placements of a single movement at every step (TCM's locked ranges,
+// which TCM gets from the placement deltas of each movement instead). The
+// rings are those of every combination of before and after states of the
+// movements: a leave can make a range's replicas reach a node another
+// movement adds, for instance. ok is false with more movements than
+// maxMovements.
+func movementRanges(s *Schema) (byNode map[string]map[string]map[int64]bool, ok bool) {
+	var moving []*cluster.Node
+	replaced := map[string]bool{}
 	for _, n := range s.Nodes {
-		if cluster.Moving(n.Status) && !slices.Contains(except, n.HostID) {
-			return n
+		if cluster.Moving(n.Status) {
+			moving = append(moving, n)
+			if n.Replaces != "" {
+				replaced[n.Replaces] = true
+			}
+		}
+	}
+	slices.SortFunc(moving, func(a, b *cluster.Node) int { return strings.Compare(a.HostID, b.HostID) })
+	if len(moving) > maxMovements {
+		return nil, false
+	}
+	var base []cluster.Node
+	for _, n := range s.Nodes {
+		if n.Status == cluster.StatusNormal && !replaced[n.HostID] {
+			base = append(base, *n)
+		}
+	}
+	states := make([][2][]cluster.Node, len(moving))
+	var tokens []int64
+	for _, n := range base {
+		tokens = append(tokens, n.Tokens...)
+	}
+	for i, n := range moving {
+		b, a := movementStates(s, n)
+		states[i] = [2][]cluster.Node{b, a}
+		for _, m := range append(slices.Clone(b), a...) {
+			tokens = append(tokens, m.Tokens...)
+		}
+	}
+	slices.Sort(tokens)
+	tokens = slices.Compact(tokens)
+	byNode = map[string]map[string]map[int64]bool{}
+	for _, n := range moving {
+		byNode[n.HostID] = map[string]map[int64]bool{}
+	}
+	if len(moving) == 0 || len(tokens) == 0 {
+		return byNode, true
+	}
+	// The ring of each combination of states (bit i: movement i after).
+	rings := make([]*cluster.Ring, 1<<len(moving))
+	for combo := range rings {
+		nodes := slices.Clone(base)
+		for i := range moving {
+			nodes = append(nodes, states[i][combo>>i&1]...)
+		}
+		rings[combo] = cluster.NewRing(nodes)
+	}
+	hosts := func(ns []*cluster.Node) string {
+		ids := make([]string, len(ns))
+		for i, n := range ns {
+			ids[i] = n.HostID
+		}
+		slices.Sort(ids)
+		return strings.Join(ids, ",")
+	}
+	for name, k := range s.Keyspaces {
+		if k.virtual || len(k.Replication) == 0 {
+			continue
+		}
+		for _, tok := range tokens {
+			reps := make([]string, len(rings))
+			for combo, r := range rings {
+				reps[combo] = hosts(r.Replicas(k.Replication, tok))
+			}
+			for i, n := range moving {
+				for combo := range rings {
+					if combo>>i&1 == 0 && reps[combo] != reps[combo|1<<i] {
+						m := byNode[n.HostID]
+						if m[name] == nil {
+							m[name] = map[int64]bool{}
+						}
+						m[name][tok] = true
+						break
+					}
+				}
+			}
+		}
+	}
+	return byNode, true
+}
+
+// movementConflict returns errRangeMovement if, in next, the movement of
+// node hostID moves a range another movement in progress moves too.
+func movementConflict(next *Schema, hostID string) error {
+	byNode, ok := movementRanges(next)
+	if !ok {
+		return fmt.Errorf("%w (more than %d movements at once)", errRangeMovement, maxMovements)
+	}
+	mine := byNode[hostID]
+	for id, theirs := range byNode {
+		if id == hostID {
+			continue
+		}
+		for ks, toks := range mine {
+			for tok := range toks {
+				if theirs[ks][tok] {
+					o := next.Nodes[id]
+					return fmt.Errorf("%w (%s %s is %s; both move the range ending at %d of %s)", errRangeMovement, o.HostID, o.Addr, o.Status, tok, ks)
+				}
+			}
 		}
 	}
 	return nil
 }
 
 // startMovement commits the first step of a range movement of a node
-// (PrepareJoin's, PrepareLeave's, ...): refused while another node moves.
+// (PrepareLeave's, PrepareRemove's): refused if another movement moves
+// some of the same ranges.
 func (p *proxy) startMovement(kind, hostID, status string) error {
 	_, err := p.d.change(kind, func(next *Schema) (message.Message, bool, error) {
 		n := next.Nodes[hostID]
 		if n == nil || n.Status == status {
 			return nil, false, nil
 		}
-		if o := movingOther(next, hostID); o != nil {
-			return nil, false, fmt.Errorf("%w (%s %s is %s)", errRangeMovement, o.HostID, o.Addr, o.Status)
+		if n.Status != cluster.StatusNormal {
+			return nil, false, fmt.Errorf("db: node %s %s is %s", n.HostID, n.Addr, n.Status)
 		}
 		n.Status = status
+		if err := movementConflict(next, hostID); err != nil {
+			return nil, false, err
+		}
+		if kind == "PREPARE_LEAVE" {
+			// Checked again here: two leaves may have started meanwhile.
+			if err := leavesReplication(next); err != nil {
+				return nil, false, err
+			}
+		}
 		next.logDetail = fmt.Sprintf("%s %s %s", n.HostID, n.Addr, status)
 		return nil, true, nil
 	})
@@ -869,12 +1213,16 @@ func (p *proxy) startMovement(kind, hostID, status string) error {
 // A node that does not answer is waited for, unless enough others did: a
 // node cut off or paused, not only a crashed one, may come back.
 //
+// The ranges are those the movement of mover moves (see movementRanges):
+// a step of one movement changes the placements of no other range, and
+// does not wait for the replicas of ranges other movements move.
+//
 // abandoned are nodes a cancelled movement gives up (gone for good): they
 // are not waited for, and a group needs at most its other hosts.
-func (p *proxy) progressBarrier(abandoned ...string) error {
+func (p *proxy) progressBarrier(mover string, abandoned ...string) error {
 	s := p.d.schema.Load()
 	epoch := s.Epoch
-	groups := barrierGroups(s, abandoned...)
+	groups := barrierGroups(s, mover, abandoned...)
 	if len(groups) == 0 {
 		return nil
 	}
@@ -972,8 +1320,13 @@ type barrierGroup struct {
 	need  int
 }
 
-// barrierGroups lists the groups of the ranges whose owners change.
-func barrierGroups(s *Schema, abandoned ...string) []barrierGroup {
+// barrierGroups lists the groups of the ranges whose owners change, of
+// those the movement of mover moves ("": every movement's).
+func barrierGroups(s *Schema, mover string, abandoned ...string) []barrierGroup {
+	mine := func(string, int64, int64) bool { return true }
+	if mover != "" {
+		mine = movedBy(s, mover)
+	}
 	nodes := nodeList(s)
 	old, future := cluster.NewOldRing(nodes), cluster.NewFutureRing(nodes)
 	var toks []int64
@@ -991,9 +1344,9 @@ func barrierGroups(s *Schema, abandoned ...string) []barrierGroup {
 			continue
 		}
 		total, perDC := cluster.ReplicationFactor(k.Replication)
-		for _, tok := range toks {
+		for i, tok := range toks {
 			o, f := old.Replicas(k.Replication, tok), future.Replicas(k.Replication, tok)
-			if sameHosts(o, f) {
+			if sameHosts(o, f) || !mine(k.Name, toks[(i+len(toks)-1)%len(toks)], tok) {
 				continue
 			}
 			for _, set := range [][]*cluster.Node{o, f} {

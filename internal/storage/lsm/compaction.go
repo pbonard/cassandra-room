@@ -84,6 +84,11 @@ type TableOptions struct {
 	// Purging (M5). GCGraceSeconds is gc_grace_seconds: zero uses the
 	// default, 864000 (10 days); negative means 0.
 	GCGraceSeconds int64
+	// OnlyPurgeRepairedTombstones is only_purge_repaired_tombstones:
+	// deletions are purged only from repaired sstables (see PrepareRepair),
+	// so data a replica has not repaired yet keeps its deletions until
+	// every replica has them.
+	OnlyPurgeRepairedTombstones bool
 	// UncheckedTombstoneCompaction is unchecked_tombstone_compaction: skip
 	// the overlap check before compacting an sstable for its tombstones.
 	UncheckedTombstoneCompaction bool
@@ -831,12 +836,20 @@ type compactionPick struct {
 	// unreffed holds inputs whose reference the compaction dropped when it
 	// released them early. Guarded by Engine.mu.
 	unreffed map[*fileMeta]bool
+	// repair is the repair status of the output: that of the inputs' set,
+	// which cannot change while they compact.
+	repair repairStatus
 }
 
 // nextCompactionLocked chooses the next compaction for the table: fully
 // expired sstables first (checked every ExpiredCheckInterval), then UCS's
 // pick (in each time window, with windows), then an sstable worth
 // compacting for its tombstones.
+//
+// The repaired, the unrepaired and each pending repair set compact apart
+// (Cassandra's CompactionStrategyManager holds a strategy for each): the
+// pickers run on each set in turn, and the output keeps the set's status.
+// Fully expired sstables are dropped from any set.
 func (t *Table) nextCompactionLocked() *compactionPick {
 	now := t.e.opts.Now()
 	if t.o().ExpiredCheckInterval < 0 || now.Sub(t.lastExpiredCheck) >= t.o().ExpiredCheckInterval {
@@ -845,6 +858,24 @@ func (t *Table) nextCompactionLocked() *compactionPick {
 			return &compactionPick{inputs: expired, dropOnly: true}
 		}
 	}
+	sets := t.repairSetsLocked()
+	if len(sets) > 1 {
+		all := t.files
+		defer func() { t.files = all }()
+	}
+	for _, set := range sets {
+		t.files = set
+		if p := t.nextInSetLocked(now); p != nil {
+			p.repair = statusOfSet(p.inputs)
+			return p
+		}
+	}
+	return nil
+}
+
+// nextInSetLocked chooses the next compaction among t.files, for
+// nextCompactionLocked.
+func (t *Table) nextInSetLocked(now time.Time) *compactionPick {
 	if inputs := t.pickCompactionLocked(); len(inputs) >= 2 {
 		return &compactionPick{inputs: inputs}
 	}
@@ -969,7 +1000,7 @@ func (t *Table) fullyExpiredLocked(nowSec int64) []*fileMeta {
 	var expired []*fileMeta
 	aggressive := t.o().TimeWindow > 0 && t.o().UnsafeAggressiveExpiration
 	for _, c := range t.files {
-		if c.compacting || !expiredBy(c) {
+		if c.compacting || !expiredBy(c) || !t.purgesLocked(c) {
 			continue
 		}
 		if aggressive {
@@ -1081,7 +1112,7 @@ func (t *Table) worthDroppingTombstonesLocked(f *fileMeta, nowSec, gcBefore int6
 // old enough, and enough droppable tombstones.
 func (t *Table) tombstoneCandidateLocked(f *fileMeta, nowSec, gcBefore int64) bool {
 	o := t.o()
-	if !f.stats.valid {
+	if !f.stats.valid || !t.purgesLocked(f) {
 		return false
 	}
 	if nowSec < f.stats.created+int64(max(o.TombstoneCompactionInterval, 0)/time.Second) || f.stats.created >= nowSec {
@@ -1170,7 +1201,7 @@ func (e *Engine) maybeScheduleCompactionsLocked() {
 				return
 			}
 			t := e.mu.tables[id]
-			if t.majorPending {
+			if t.majorPending || t.repairPause > 0 {
 				continue
 			}
 			p := t.nextCompactionLocked()
@@ -1259,14 +1290,26 @@ func (t *Table) majorCompaction(keep func(key []byte) bool, dirty func(smallest,
 		e.mu.Unlock()
 		return nil
 	}
-	for _, f := range files {
-		f.compacting = true
-		f.refs.Add(1)
+	// Each repair set compacts on its own. Every input is marked first, so
+	// no repair step changes a set meanwhile.
+	all := t.files
+	t.files = files
+	sets := t.repairSetsLocked()
+	t.files = all
+	var picks []*compactionPick
+	for _, set := range sets {
+		for _, f := range set {
+			f.compacting = true
+			f.refs.Add(1)
+		}
+		picks = append(picks, &compactionPick{inputs: set, keep: keep, repair: statusOfSet(set)})
+		e.mu.compactions++
+		e.compactWG.Add(1)
 	}
-	e.mu.compactions++
-	e.compactWG.Add(1)
 	e.mu.Unlock()
-	e.runCompaction(t, &compactionPick{inputs: files, keep: keep})
+	for _, p := range picks {
+		e.runCompaction(t, p)
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.checkUsableLocked()
@@ -1568,6 +1611,9 @@ func (c *compaction) installLocked(final bool) error {
 		e.mu.Unlock()
 		return errCompactionAborted
 	}
+	for _, f := range out {
+		f.repair = c.p.repair
+	}
 	te := &tableEdit{id: t.id, added: out}
 	for _, i := range release {
 		te.deleted = append(te.deleted, c.inputs[i].num)
@@ -1687,6 +1733,9 @@ func (c *compaction) compactShard(s int) error {
 
 	nowSec := e.opts.Now().Unix()
 	gcBefore := t.o().gcBefore(nowSec)
+	if t.o().OnlyPurgeRepairedTombstones && !c.p.repair.repaired() {
+		gcBefore = math.MinInt64 // only_purge_repaired_tombstones
+	}
 	purger, _ := e.merger.(Purger)
 	purge := false
 	if purger != nil {

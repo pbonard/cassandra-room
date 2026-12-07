@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/prometheus/client_golang/prometheus"
 	"io"
 	"math"
 	"math/rand/v2"
@@ -88,9 +89,18 @@ type proxy struct {
 	// testNoGossipCatchUp stops catching up with nodes that gossip a
 	// newer epoch (tests).
 	testNoGossipCatchUp atomic.Bool
+	// testNoStreamConn, in tests, streams files in messages only.
+	testNoStreamConn atomic.Bool
+	// streamed counts the bytes of streamed files, by direction and how
+	// (sendfile, splice, copy, messages).
+	streamed *prometheus.CounterVec
 	// streamUsed is when each outbound stream session was last used.
 	streamMu   sync.Mutex
 	streamUsed map[string]time.Time
+	// repairUsed is when each incremental repair session this node takes
+	// part in was last used (see increpair.go).
+	repairMu   sync.Mutex
+	repairUsed map[string]time.Time
 	d          *DB
 	m          *cluster.Messaging
 	g          *cluster.Gossiper
@@ -198,6 +208,7 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 		}
 	}
 	d.cleanStreaming()
+	d.releasePendingRepairs()
 	if len(d.local.Tokens) == 0 {
 		d.local.Tokens = cluster.RandomTokens(o.NumTokens)
 		d.ddlMu.Lock()
@@ -213,7 +224,7 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 	if err != nil {
 		return err
 	}
-	p := &proxy{d: d, m: m, opts: *o, self: m.Addr(), stopCh: make(chan struct{}), started: time.Now()}
+	p := &proxy{d: d, m: m, opts: *o, self: m.Addr(), stopCh: make(chan struct{}), started: time.Now(), streamed: d.metrics.streamed}
 	if o.PreferLocal {
 		m.SetDialAddress(p.dialAddress)
 	}
@@ -225,6 +236,7 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 	m.Handle(cluster.VerbRepair, p.handleRepair)
 	m.Handle(cluster.VerbStreamPush, p.handleStreamPush)
 	m.Handle(cluster.VerbStreamFile, p.handleStreamFile)
+	m.HandleStream(p.serveStream)
 	m.Handle(cluster.VerbCounterMutation, p.handleCounterMutation)
 	p.g = cluster.NewGossiper(m, cluster.EndpointState{HostID: d.local.HostID, Epoch: d.schema.Load().Epoch}, o.Seeds)
 	if o.Membership != nil {
@@ -274,7 +286,7 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 		p.place.Store(pl)
 		// Requests planned before this node restarted are refused.
 		p.placeKey = placementKey(s)
-		p.fence.advance(s.Epoch)
+		p.fence.start(s.Epoch)
 	}
 	m.Start()
 	// A restarted node also contacts the peers it knew: seeds' addresses
@@ -351,7 +363,7 @@ func (p *proxy) join() error {
 	case cluster.StatusJoining:
 		// PrepareJoin committed: once every node knows it, writes reach
 		// this node too, and the streaming below misses none.
-		if err := p.progressBarrier(); err != nil {
+		if err := p.progressBarrier(me.HostID); err != nil {
 			return err
 		}
 		if err := p.bootstrap(); err != nil {
@@ -365,7 +377,7 @@ func (p *proxy) join() error {
 	case cluster.StatusMidJoin:
 		// FinishJoin once no read uses the placements before MidJoin:
 		// writes then stop reaching the nodes that no longer own.
-		if err := p.progressBarrier(); err != nil {
+		if err := p.progressBarrier(me.HostID); err != nil {
 			return err
 		}
 		if err := p.setNodeStatus("FINISH_JOIN", me.HostID, cluster.StatusNormal); err != nil {
@@ -422,13 +434,18 @@ func (p *proxy) registerOnce(me *cluster.Node) error {
 				next.CMS = slices.Clone(next.CMS)
 				next.CMS[i] = n.Addr // still a member of the metadata service
 			}
-		}
-		if n.Status == cluster.StatusJoining && (cur == nil || cur.Status == cluster.StatusLeft) {
-			if o := movingOther(next, me.HostID); o != nil {
-				return nil, false, fmt.Errorf("%w (%s %s is %s)", errRangeMovement, o.HostID, o.Addr, o.Status)
+			if i := slices.Index(next.CMSTarget, cur.Addr); i >= 0 && cur.Addr != n.Addr {
+				next.CMSTarget = slices.Clone(next.CMSTarget)
+				next.CMSTarget[i] = n.Addr
+				slices.Sort(next.CMSTarget)
 			}
 		}
 		next.Nodes[me.HostID] = &n
+		if n.Status == cluster.StatusJoining && (cur == nil || cur.Status == cluster.StatusLeft) {
+			if err := movementConflict(next, me.HostID); err != nil {
+				return nil, false, err
+			}
+		}
 		next.logDetail = fmt.Sprintf("%s %s as %s", n.HostID, n.Addr, n.Status)
 		return nil, true, nil
 	})
@@ -472,7 +489,7 @@ func (p *proxy) replace(me *cluster.Node, target string) error {
 		}
 	}
 	// FinishReplace once no read uses the placements before MidReplace.
-	if err := p.progressBarrier(); err != nil {
+	if err := p.progressBarrier(me.HostID); err != nil {
 		return err
 	}
 	_, err := d.change("FINISH_REPLACE", func(next *Schema) (message.Message, bool, error) {
@@ -520,7 +537,7 @@ func (p *proxy) prepareReplace(me, old *cluster.Node, target string) error {
 	if err != nil {
 		return err
 	}
-	if err := p.progressBarrier(); err != nil {
+	if err := p.progressBarrier(me.HostID); err != nil {
 		return err
 	}
 	if err := p.bootstrap(); err != nil {
@@ -538,13 +555,13 @@ func (p *proxy) prepareReplaceOnce(me, old *cluster.Node, target string) error {
 		if c := next.Nodes[me.HostID]; c != nil && c.Status == cluster.StatusJoining && c.Replaces == o.HostID {
 			return nil, false, nil // resumed
 		}
-		if m := movingOther(next, me.HostID); m != nil {
-			return nil, false, fmt.Errorf("%w (%s %s is %s)", errRangeMovement, m.HostID, m.Addr, m.Status)
-		}
 		n := *me
 		n.Tokens, n.Status, n.Replaces = slices.Clone(o.Tokens), cluster.StatusJoining, o.HostID
 		n.Ordinal = cluster.NextOrdinal(next.Nodes)
 		next.Nodes[me.HostID] = &n
+		if err := movementConflict(next, me.HostID); err != nil {
+			return nil, false, err
+		}
 		next.logDetail = fmt.Sprintf("%s %s replaces %s %s", n.HostID, n.Addr, o.HostID, o.Addr)
 		return nil, true, nil
 	})
@@ -556,13 +573,32 @@ func (p *proxy) setStatus(kind, status string) error {
 	return p.setNodeStatus(kind, p.d.local.HostID, status)
 }
 
+// stepFrom lists the states a step to a state is taken from: the step
+// before it, or the one after it when a movement is cancelled.
+var stepFrom = map[string][]string{
+	cluster.StatusMidJoin:  {cluster.StatusJoining},
+	cluster.StatusNormal:   {cluster.StatusMidJoin, cluster.StatusLeaving},
+	cluster.StatusJoining:  {cluster.StatusMidJoin},
+	cluster.StatusLeaving:  {cluster.StatusNormal, cluster.StatusMidLeave},
+	cluster.StatusMidLeave: {cluster.StatusLeaving},
+	cluster.StatusLeft:     {cluster.StatusMidLeave, cluster.StatusJoining},
+}
+
+// errMovementChanged is a step of a movement that is no longer where the
+// step expects it (cancelled meanwhile, for instance).
+var errMovementChanged = errors.New("db: the range movement changed (cancelled?)")
+
 // setNodeStatus commits a change of a node's state (FinishJoin,
-// PrepareLeave, FinishLeave, and their removenode forms).
+// PrepareLeave, FinishLeave, and their removenode forms), from a state it
+// follows (see stepFrom): a movement cancelled meanwhile fails the step.
 func (p *proxy) setNodeStatus(kind, hostID, status string) error {
 	_, err := p.d.change(kind, func(next *Schema) (message.Message, bool, error) {
 		n := next.Nodes[hostID]
 		if n == nil || n.Status == status {
 			return nil, false, nil
+		}
+		if from, ok := stepFrom[status]; ok && !slices.Contains(from, n.Status) {
+			return nil, false, fmt.Errorf("%w: %s %s is %s, not %s", errMovementChanged, n.HostID, n.Addr, n.Status, strings.Join(from, " or "))
 		}
 		n.Status = status
 		next.logDetail = fmt.Sprintf("%s %s %s", n.HostID, n.Addr, status)
@@ -632,13 +668,18 @@ func (p *proxy) metadataChanged(s *Schema) {
 	pl := placementOf(s)
 	p.moving.Store(pl.moving)
 	p.ring.Store(pl.ring)
-	p.place.Store(pl)
+	old := p.place.Swap(pl)
 	// Placements changed: requests planned before are refused from now on
-	// (this node's own, planned again with the placements just stored).
+	// for the ranges they changed (this node's own, planned again with the
+	// placements just stored).
 	p.placeMu.Lock()
 	if key := placementKey(s); key != p.placeKey {
 		p.placeKey = key
-		p.fence.advance(s.Epoch)
+		var changed map[string][][2]int64
+		if old != nil {
+			changed = changedRanges(old, pl)
+		}
+		p.fence.advance(s.Epoch, changed)
 	}
 	p.placeMu.Unlock()
 	p.setOwnedRanges(s)
@@ -917,16 +958,20 @@ func (p *proxy) handleMutation(ctx context.Context, from string, payload []byte)
 	if d := p.testMutationDelay.Load(); d > 0 {
 		time.Sleep(time.Duration(d))
 	}
-	payload, epoch, done, err := p.admit(from, payload)
+	payload, epoch, err := p.fencedEpoch(from, payload)
 	if err != nil {
 		return nil, err
 	}
-	defer done()
 	ws, err := decodeWrites(payload)
 	if err != nil {
 		return nil, err
 	}
 	p.knownTables(from, epoch, writeTables(ws)...)
+	done, err := p.fence.enter(epoch, p.writeSpans(ws)...)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	return nil, p.d.applyLocal(ws)
 }
 
@@ -1024,7 +1069,7 @@ func (p *proxy) applyOnce(m *mutation, cl primitive.ConsistencyLevel, pl *placem
 			var err error
 			if sg.via == p.self {
 				var done func()
-				if done, err = p.fence.enter(pl.epoch); err == nil {
+				if done, err = p.fence.enter(pl.epoch, p.writeSpans(sg.ws)...); err == nil {
 					err = p.d.applyLocal(sg.ws)
 					done()
 				}
@@ -1459,11 +1504,10 @@ func readValue(v []byte, nowSec int64) ([]byte, error) {
 }
 
 func (p *proxy) handleReadRow(ctx context.Context, from string, payload []byte) ([]byte, error) {
-	payload, epoch, done, err := p.admit(from, payload)
+	payload, epoch, err := p.fencedEpoch(from, payload)
 	if err != nil {
 		return nil, err
 	}
-	defer done()
 	id, parts, rest, err := decodeParts(payload, 1)
 	if err != nil {
 		return nil, err
@@ -1473,6 +1517,11 @@ func (p *proxy) handleReadRow(ctx context.Context, from string, payload []byte) 
 		return nil, err
 	}
 	p.knownTables(from, epoch, id)
+	done, err := p.fence.enter(epoch, p.keySpan(id, parts[0]))
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	lt, err := p.d.engine.Table(id)
 	if err != nil {
 		return nil, err
@@ -1854,7 +1903,7 @@ func (p *proxy) repair(epoch int64, addrs []string, ws []write) (behind string, 
 		go func() {
 			defer wg.Done()
 			if a == p.self {
-				done, err := p.fence.enter(epoch)
+				done, err := p.fence.enter(epoch, p.writeSpans(ws)...)
 				if err == nil {
 					err = p.d.applyLocal(ws)
 					done()
@@ -1892,11 +1941,10 @@ func (s *distSource) readRepair() bool {
 const rangePage = 512
 
 func (p *proxy) handleReadRange(ctx context.Context, from string, payload []byte) ([]byte, error) {
-	payload, epoch, done, err := p.admit(from, payload)
+	payload, epoch, err := p.fencedEpoch(from, payload)
 	if err != nil {
 		return nil, err
 	}
-	defer done()
 	id, parts, rest, err := decodeParts(payload, 2)
 	if err != nil {
 		return nil, err
@@ -1906,6 +1954,11 @@ func (p *proxy) handleReadRange(ctx context.Context, from string, payload []byte
 		return nil, err
 	}
 	p.knownTables(from, epoch, id)
+	done, err := p.fence.enter(epoch, p.rangeSpan(id, parts[0], parts[1]))
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	lt, err := p.d.engine.Table(id)
 	if err != nil {
 		return nil, err
@@ -1952,11 +2005,10 @@ func (p *proxy) handleReadRange(ctx context.Context, from string, payload []byte
 
 // handleReadRangeReverse serves a page of a key range from its end down.
 func (p *proxy) handleReadRangeReverse(ctx context.Context, from string, payload []byte) ([]byte, error) {
-	payload, epoch, done, err := p.admit(from, payload)
+	payload, epoch, err := p.fencedEpoch(from, payload)
 	if err != nil {
 		return nil, err
 	}
-	defer done()
 	id, parts, rest, err := decodeParts(payload, 2)
 	if err != nil {
 		return nil, err
@@ -1966,6 +2018,11 @@ func (p *proxy) handleReadRangeReverse(ctx context.Context, from string, payload
 		return nil, err
 	}
 	p.knownTables(from, epoch, id)
+	done, err := p.fence.enter(epoch, p.rangeSpan(id, parts[0], parts[1]))
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	lt, err := p.d.engine.Table(id)
 	if err != nil {
 		return nil, err
@@ -2540,16 +2597,16 @@ func (p *proxy) handleCounterMutation(ctx context.Context, from string, payload 
 		return nil, err
 	}
 	p.noteEpoch(from, r.Epoch)
-	done, err := p.fence.enter(r.Epoch)
-	if err != nil {
-		return nil, err
-	}
-	defer done()
 	ws, err := decodeWrites(r.Writes)
 	if err != nil {
 		return nil, err
 	}
 	p.knownTables(from, r.Epoch, writeTables(ws)...)
+	done, err := p.fence.enter(r.Epoch, p.writeSpans(ws)...)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	if err := p.d.applyCounterDeltas(ws, primitive.ConsistencyLevel(r.CL)); err != nil {
 		return encodeMessage(ErrorMessage(err))
 	}

@@ -15,8 +15,10 @@
 //	POST   /api/v1/cancel?node=<address or host id>  give up the join of a
 //	                               node gone for good
 //	POST   /api/v1/cms?members=a,b reconfigure the metadata service
-//	POST   /api/v1/repair          {"keyspace","table","start","end"}: a range
-//	                               (start, end] when given, else everything
+//	POST   /api/v1/repair          {"keyspace","table","start","end","incremental"}:
+//	                               a range (start, end] when given, else
+//	                               everything; incremental: only unrepaired data
+//	GET    /api/v1/repair?keyspace= repaired, unrepaired and pending bytes
 //	POST   /api/v1/snapshots       {"name","keyspaces"}: the snapshot's files
 //	DELETE /api/v1/snapshots/{name}
 //	POST   /api/v1/import          {"keyspace","table","files"}
@@ -72,9 +74,21 @@ func Handler(d *db.DB, serving func() bool) http.Handler {
 		h.done(w, d.CancelMovement(r.URL.Query().Get("node")))
 	})
 	mux.HandleFunc("POST /api/v1/cms", func(w http.ResponseWriter, r *http.Request) {
-		h.done(w, d.ReconfigureCMS(splitList(r.URL.Query().Get("members"))))
+		q := r.URL.Query()
+		switch {
+		case q.Has("resume"):
+			h.done(w, d.ResumeCMSReconfiguration())
+		case q.Has("cancel"):
+			h.done(w, d.CancelCMSReconfiguration())
+		default:
+			h.done(w, d.ReconfigureCMS(splitList(q.Get("members"))))
+		}
 	})
+	mux.HandleFunc("GET /api/v1/cms", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, d.CMSState()) })
 	mux.HandleFunc("POST /api/v1/repair", h.repair)
+	mux.HandleFunc("GET /api/v1/repair", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, d.RepairStatus(r.URL.Query().Get("keyspace")))
+	})
 	mux.HandleFunc("POST /api/v1/snapshots", h.snapshot)
 	mux.HandleFunc("DELETE /api/v1/snapshots/{name}", func(w http.ResponseWriter, r *http.Request) {
 		h.done(w, d.ClearSnapshot(r.PathValue("name")))
@@ -162,6 +176,8 @@ type RepairRequest struct {
 	Table    string `json:"table,omitempty"`
 	Start    string `json:"start,omitempty"`
 	End      string `json:"end,omitempty"`
+	// Incremental repairs only the data no repair has covered yet.
+	Incremental bool `json:"incremental,omitempty"`
 }
 
 func (h *handler) repair(w http.ResponseWriter, r *http.Request) {
@@ -177,7 +193,11 @@ func (h *handler) repair(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, errors.New("a table repair needs a range"))
 			return
 		}
-		st, err = h.d.Repair(req.Keyspace)
+		if req.Incremental {
+			st, err = h.d.RepairIncremental(req.Keyspace)
+		} else {
+			st, err = h.d.Repair(req.Keyspace)
+		}
 	} else {
 		start, err1 := strconv.ParseInt(req.Start, 10, 64)
 		end, err2 := strconv.ParseInt(req.End, 10, 64)
@@ -185,7 +205,11 @@ func (h *handler) repair(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, fmt.Errorf("bad range: %w", err))
 			return
 		}
-		st, err = h.d.RepairRange(req.Keyspace, req.Table, start, end)
+		if req.Incremental {
+			st, err = h.d.RepairRangeIncremental(req.Keyspace, req.Table, start, end)
+		} else {
+			st, err = h.d.RepairRange(req.Keyspace, req.Table, start, end)
+		}
 	}
 	h.result(w, st, err)
 }

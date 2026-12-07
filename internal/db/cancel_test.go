@@ -57,7 +57,7 @@ func TestClusterCancelJoin(t *testing.T) {
 			err := c.nodes[0].RemoveNode(dead.HostID)
 			require.ErrorContains(t, err, "cancel its join")
 			require.Equal(t, status, c.nodes[0].schema.Load().Nodes[dead.HostID].Status, "removenode left it alone")
-			require.ErrorContains(t, c.nodes[0].CancelMovement(c.addrs[1]), "alive")
+			require.ErrorContains(t, c.nodes[0].CancelMovement(c.addrs[1]), "no movement to cancel")
 
 			require.NoError(t, c.nodes[0].CancelMovement(dead.HostID))
 			require.Equal(t, cluster.StatusLeft, c.nodes[0].schema.Load().Nodes[dead.HostID].Status)

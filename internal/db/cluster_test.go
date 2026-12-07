@@ -29,6 +29,9 @@ type testCluster struct {
 	tweak func(*ClusterOptions)
 	t     testing.TB
 	fs    []vfs.FS
+	// dirs are the nodes' data directories on disk (vfs.Default), when
+	// set; otherwise each node has an in-memory file system.
+	dirs  []string
 	addrs []string
 	nodes []*DB
 }
@@ -44,6 +47,30 @@ func newTestCluster(t testing.TB, n int, dcs ...string) *testCluster {
 	c := &testCluster{t: t, dcs: dcs}
 	for i := 0; i < n; i++ {
 		c.fs = append(c.fs, vfs.NewMem())
+		c.addrs = append(c.addrs, freeAddr(t))
+		c.nodes = append(c.nodes, nil)
+	}
+	for i := range c.nodes {
+		c.start(i)
+	}
+	t.Cleanup(func() {
+		for _, d := range c.nodes {
+			if d != nil {
+				d.Close()
+			}
+		}
+	})
+	c.waitConverged()
+	return c
+}
+
+// newTestClusterOnDisk is newTestCluster with the nodes' data on disk, in
+// temporary directories.
+func newTestClusterOnDisk(t testing.TB, n int) *testCluster {
+	c := &testCluster{t: t}
+	for i := 0; i < n; i++ {
+		c.fs = append(c.fs, vfs.Default)
+		c.dirs = append(c.dirs, t.TempDir())
 		c.addrs = append(c.addrs, freeAddr(t))
 		c.nodes = append(c.nodes, nil)
 	}
@@ -90,7 +117,11 @@ func (c *testCluster) open(i int, replace string, hook func(op, unit string) err
 	if c.tweak != nil {
 		c.tweak(co)
 	}
-	return Open("db", Options{FS: o.FS, Address: o.Address, DataCenter: o.DataCenter, StreamHook: hook, Cluster: co})
+	dir := "db"
+	if c.dirs != nil {
+		dir = c.dirs[i]
+	}
+	return Open(dir, Options{FS: o.FS, Address: o.Address, DataCenter: o.DataCenter, StreamHook: hook, Cluster: co})
 }
 
 func (c *testCluster) stop(i int) {

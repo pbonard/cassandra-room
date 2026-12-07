@@ -25,6 +25,8 @@ type dbMetrics struct {
 	reg     *prometheus.Registry
 	latency *prometheus.HistogramVec
 	errors  *prometheus.CounterVec
+	// streamed counts streamed files' bytes.
+	streamed *prometheus.CounterVec
 }
 
 func newMetrics(d *DB) *dbMetrics {
@@ -35,7 +37,10 @@ func newMetrics(d *DB) *dbMetrics {
 	m.errors = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "client_request_errors_total",
 		Help: "Client requests that failed, by kind and error (timeout, unavailable, overloaded, invalid, unauthorized, other)."},
 		[]string{"request", "error"})
-	m.reg.MustRegister(m.latency, m.errors, &collector{d: d},
+	m.streamed = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "streaming_bytes_total",
+		Help: "Bytes of streamed sstable files, by direction (in, out) and how they moved: sendfile or splice (by the kernel), copy (through user space: TLS or another file system), messages (in chunks, without a stream connection)."},
+		[]string{"direction", "path"})
+	m.reg.MustRegister(m.latency, m.errors, m.streamed, &collector{d: d},
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }
@@ -106,6 +111,8 @@ var (
 	tableMemBytes = desc("table_memtable_bytes", "A table's memtables on this node.", "keyspace", "table")
 	tableSSTables = desc("table_sstables", "A table's sstables on this node.", "keyspace", "table")
 	tableRowsDesc = desc("table_estimated_rows", "A table's estimated rows (row fragments) on this node.", "keyspace", "table")
+	tableRepair   = desc("table_sstable_bytes", "A table's sstables on this node by repair set (repaired, unrepaired, pending).", "keyspace", "table", "set")
+	anticompacted = desc("anticompactions_total", "sstables split by incremental repair into a pending and an unrepaired part.")
 	flushes       = desc("flushes_total", "Memtable flushes.")
 	compactions   = desc("compactions_total", "Compactions.")
 	flushed       = desc("flushed_bytes_total", "Bytes written by flushes.")
@@ -143,10 +150,15 @@ func (c *collector) Collect(ch chan<- prometheus.Metric) {
 		gauge(ch, tableMemBytes, float64(s.MemtableBytes), t.Keyspace, t.Name)
 		gauge(ch, tableSSTables, float64(s.SSTables), t.Keyspace, t.Name)
 		gauge(ch, tableRowsDesc, float64(s.Rows), t.Keyspace, t.Name)
+		rs := lt.RepairState()
+		gauge(ch, tableRepair, float64(rs.RepairedBytes), t.Keyspace, t.Name, "repaired")
+		gauge(ch, tableRepair, float64(rs.UnrepairedBytes), t.Keyspace, t.Name, "unrepaired")
+		gauge(ch, tableRepair, float64(rs.PendingBytes), t.Keyspace, t.Name, "pending")
 	}
 	em := d.engine.Metrics()
 	counter(ch, flushes, float64(em.Flushes))
 	counter(ch, compactions, float64(em.Compactions))
+	counter(ch, anticompacted, float64(em.Anticompactions))
 	counter(ch, flushed, float64(em.BytesFlushed))
 	counter(ch, compacted, float64(em.BytesCompacted))
 	gauge(ch, writeAmp, em.WriteAmplification)

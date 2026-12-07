@@ -3,11 +3,13 @@ package db
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
-	"sort"
+	"strings"
 
 	"github.com/pbonard/cassandra-room/internal/cluster"
 )
@@ -30,11 +32,14 @@ var errDiverged = errors.New("db: metadata diverged from the log")
 // metadataDelta is the change of one epoch: the scalars of the metadata,
 // the elements of its collections that were added, changed (their new
 // encoding) or removed (null), the log entry describing the change, and a
-// hash of the resulting metadata.
+// hash of the resulting metadata (metaHash).
 type metadataDelta struct {
 	Epoch         int64
 	NextStorageID uint64
 	CMS           []string
+	// CMSTarget is the members an unfinished reconfiguration of the
+	// metadata service moves to.
+	CMSTarget []string `json:",omitempty"`
 	// Changes maps a collection (Keyspaces, Tables, Roles, Nodes) to the
 	// changed elements by key.
 	Changes map[string]map[string]json.RawMessage `json:",omitempty"`
@@ -52,11 +57,147 @@ type rawMetadata struct {
 	Roles         []json.RawMessage `json:",omitempty"`
 	Nodes         []json.RawMessage `json:",omitempty"`
 	CMS           []string          `json:",omitempty"`
+	CMSTarget     []string          `json:",omitempty"`
 	Log           []LogEntry        `json:",omitempty"`
 }
 
 func (r *rawMetadata) collections() map[string]*[]json.RawMessage {
 	return map[string]*[]json.RawMessage{"Keyspaces": &r.Keyspaces, "Tables": &r.Tables, "Roles": &r.Roles, "Nodes": &r.Nodes}
+}
+
+// The collections of the metadata, in the order of metaElems.
+const (
+	collKeyspaces = iota
+	collTables
+	collRoles
+	collNodes
+	numColls
+)
+
+var collNames = [numColls]string{"Keyspaces", "Tables", "Roles", "Nodes"}
+
+func collIndex(name string) int { return slices.Index(collNames[:], name) }
+
+// metaElems are a metadata snapshot's elements in their encoded form
+// (metadataBytes' elements), each with a digest, and per collection the
+// XOR of its elements' digests. A snapshot's hash (metaHash) and schema
+// version are computed from those sums, so an entry that changes a few
+// elements is checked by hashing those alone, never by encoding the whole
+// metadata again. A snapshot's elements are immutable: a change copies
+// the maps of the collections it changes.
+type metaElems struct {
+	coll [numColls]map[string]metaElem
+	sum  [numColls][sha256.Size]byte
+	// log is the XOR of the digests of the log's entries (the last
+	// maxLog), so that metadata with another history differs too.
+	log [sha256.Size]byte
+}
+
+func logDigest(e LogEntry) [sha256.Size]byte {
+	b, _ := json.Marshal(e)
+	return sha256.Sum256(b)
+}
+
+type metaElem struct {
+	raw json.RawMessage
+	sum [sha256.Size]byte
+}
+
+func elemDigest(c int, key string, raw []byte) [sha256.Size]byte {
+	h := sha256.New()
+	h.Write([]byte(collNames[c]))
+	h.Write([]byte{0})
+	h.Write([]byte(key))
+	h.Write([]byte{0})
+	h.Write(raw)
+	var out [sha256.Size]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func xorInto(dst *[sha256.Size]byte, src [sha256.Size]byte) {
+	for i := range dst {
+		dst[i] ^= src[i]
+	}
+}
+
+// buildElems encodes every element of s (once per snapshot planned or
+// loaded whole; entries applied from the log carry theirs).
+func buildElems(s *Schema) *metaElems {
+	e := &metaElems{}
+	for c := range e.coll {
+		e.coll[c] = map[string]metaElem{}
+	}
+	sf := s.file()
+	add := func(c int, key string, raw []byte) {
+		m := metaElem{raw: raw, sum: elemDigest(c, key, raw)}
+		e.coll[c][key] = m
+		xorInto(&e.sum[c], m.sum)
+	}
+	for _, k := range sf.Keyspaces {
+		b, _ := json.Marshal(k)
+		add(collKeyspaces, k.Name, b)
+	}
+	for _, b := range sf.Tables {
+		k, _ := elementKey("Tables", b)
+		add(collTables, k, b)
+	}
+	for _, r := range sf.Roles {
+		b, _ := json.Marshal(r)
+		add(collRoles, r.Name, b)
+	}
+	for _, n := range sf.Nodes {
+		b, _ := json.Marshal(n)
+		add(collNodes, n.HostID, b)
+	}
+	for _, l := range s.Log {
+		xorInto(&e.log, logDigest(l))
+	}
+	return e
+}
+
+// set changes (or, raw nil, removes) an element, copying the collection's
+// map first unless copied already (copied tracks that).
+func (e *metaElems) set(c int, key string, raw json.RawMessage, copied *[numColls]bool) {
+	if !copied[c] {
+		e.coll[c] = maps.Clone(e.coll[c])
+		if e.coll[c] == nil {
+			e.coll[c] = map[string]metaElem{}
+		}
+		copied[c] = true
+	}
+	if old, ok := e.coll[c][key]; ok {
+		xorInto(&e.sum[c], old.sum)
+		delete(e.coll[c], key)
+	}
+	if raw != nil {
+		m := metaElem{raw: raw, sum: elemDigest(c, key, raw)}
+		e.coll[c][key] = m
+		xorInto(&e.sum[c], m.sum)
+	}
+}
+
+// metaHash is the hash of a metadata snapshot an entry is checked
+// against: its scalars, its collections' sums and its log's.
+func metaHash(s *Schema) []byte {
+	h := sha256.New()
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], uint64(s.Epoch))
+	h.Write(b[:])
+	binary.BigEndian.PutUint64(b[:], s.NextStorageID)
+	h.Write(b[:])
+	for _, list := range [][]string{s.CMS, {"\x00target"}, s.CMSTarget} {
+		for _, m := range list {
+			h.Write([]byte(m))
+			h.Write([]byte{0})
+		}
+	}
+	el := s.elements()
+	for c := range el.sum {
+		h.Write(el.sum[c][:])
+	}
+	h.Write(el.log[:])
+	return h.Sum(nil)
 }
 
 // elementKey identifies an element of a collection.
@@ -74,57 +215,37 @@ func elementKey(collection string, b json.RawMessage) (string, error) {
 	return k.Name, nil
 }
 
-func keyed(collection string, list []json.RawMessage) (map[string]json.RawMessage, error) {
-	m := make(map[string]json.RawMessage, len(list))
-	for _, b := range list {
-		k, err := elementKey(collection, b)
-		if err != nil {
-			return nil, err
-		}
-		m[k] = b
-	}
-	return m, nil
-}
-
-func metadataHash(b []byte) []byte {
-	h := sha256.Sum256(b)
-	return h[:]
-}
-
 // diffMetadata returns the delta from the metadata prev (metadataBytes)
 // to next.
 func diffMetadata(prev []byte, next *Schema) ([]byte, error) {
-	nb := metadataBytes(next)
-	var a, b rawMetadata
+	var a rawMetadata
 	if err := json.Unmarshal(prev, &a); err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(nb, &b); err != nil {
-		return nil, err
+	d := metadataDelta{Epoch: next.Epoch, NextStorageID: next.NextStorageID, CMS: next.CMS, CMSTarget: next.CMSTarget, Hash: metaHash(next)}
+	if len(next.Log) > 0 {
+		d.Log = next.Log[len(next.Log)-1]
 	}
-	d := metadataDelta{Epoch: b.Epoch, NextStorageID: b.NextStorageID, CMS: b.CMS, Hash: metadataHash(nb)}
-	if len(b.Log) > 0 {
-		d.Log = b.Log[len(b.Log)-1]
-	}
-	ac, bc := a.collections(), b.collections()
-	for name := range ac {
-		am, err := keyed(name, *ac[name])
-		if err != nil {
-			return nil, err
-		}
-		bm, err := keyed(name, *bc[name])
-		if err != nil {
-			return nil, err
-		}
+	el := next.elements()
+	ac := a.collections()
+	for c, name := range collNames {
+		seen := map[string]bool{}
 		changes := map[string]json.RawMessage{}
-		for k, v := range bm {
-			if !bytes.Equal(am[k], v) {
-				changes[k] = v
+		for _, b := range *ac[name] {
+			k, err := elementKey(name, b)
+			if err != nil {
+				return nil, err
+			}
+			seen[k] = true
+			if m, ok := el.coll[c][k]; !ok {
+				changes[k] = json.RawMessage("null")
+			} else if !bytes.Equal(m.raw, b) {
+				changes[k] = m.raw
 			}
 		}
-		for k := range am {
-			if _, ok := bm[k]; !ok {
-				changes[k] = json.RawMessage("null")
+		for k, m := range el.coll[c] {
+			if !seen[k] {
+				changes[k] = m.raw
 			}
 		}
 		if len(changes) > 0 {
@@ -137,7 +258,10 @@ func diffMetadata(prev []byte, next *Schema) ([]byte, error) {
 	return json.Marshal(d)
 }
 
-// applyDelta applies an entry's delta to the metadata cur.
+// applyDelta applies an entry's delta to the metadata cur. Only the
+// elements the entry changes are decoded and hashed (and the tables of a
+// keyspace it changes, whose types may have changed): the rest of the
+// metadata is shared with cur, its digests included.
 func applyDelta(cur *Schema, value []byte) (*Schema, error) {
 	var d metadataDelta
 	if err := json.Unmarshal(value, &d); err != nil {
@@ -146,51 +270,115 @@ func applyDelta(cur *Schema, value []byte) (*Schema, error) {
 	if d.Epoch != cur.Epoch+1 {
 		return nil, fmt.Errorf("db: metadata entry for epoch %d applied at epoch %d", d.Epoch, cur.Epoch)
 	}
-	var r rawMetadata
-	if err := json.Unmarshal(metadataBytes(cur), &r); err != nil {
-		return nil, err
-	}
-	for name, list := range r.collections() {
-		changes := d.Changes[name]
-		if len(changes) == 0 {
-			continue
-		}
-		m, err := keyed(name, *list)
-		if err != nil {
-			return nil, err
+	next := cur.clone()
+	el := *cur.elements()
+	var copied [numColls]bool
+	for name, changes := range d.Changes {
+		c := collIndex(name)
+		if c < 0 {
+			return nil, fmt.Errorf("db: metadata entry changes unknown collection %s", name)
 		}
 		for k, v := range changes {
 			if bytes.Equal(v, []byte("null")) {
-				delete(m, k)
-			} else {
-				m[k] = v
+				v = nil
+			}
+			el.set(c, k, v, &copied)
+		}
+	}
+	// Decode the changed elements: keyspaces first, whose types the
+	// tables use.
+	changedKS := map[string]bool{}
+	for k, v := range d.Changes["Keyspaces"] {
+		if bytes.Equal(v, []byte("null")) {
+			delete(next.Keyspaces, k)
+			continue
+		}
+		var ks Keyspace
+		if err := json.Unmarshal(v, &ks); err != nil {
+			return nil, fmt.Errorf("db: metadata entry: keyspace %s: %w", k, err)
+		}
+		if err := ks.buildTypes(); err != nil {
+			return nil, fmt.Errorf("db: metadata entry: keyspace %s: %w", k, err)
+		}
+		ks.Tables = map[string]*Table{}
+		if old := next.Keyspaces[k]; old != nil {
+			ks.Tables = old.Tables // copied by clone
+		}
+		next.Keyspaces[k] = &ks
+		changedKS[k] = true
+	}
+	decodeTable := func(key string, raw []byte) error {
+		ksName, name, _ := strings.Cut(key, "\x00")
+		k := next.Keyspaces[ksName]
+		if k == nil {
+			return fmt.Errorf("db: metadata entry: table %s.%s without keyspace", ksName, name)
+		}
+		if raw == nil {
+			delete(k.Tables, name)
+			return nil
+		}
+		t, err := unmarshalTable(raw, k.resolve)
+		if err != nil {
+			return fmt.Errorf("db: metadata entry: table %s.%s: %w", ksName, name, err)
+		}
+		k.Tables[name] = t
+		return nil
+	}
+	for k, v := range d.Changes["Tables"] {
+		if ksName, _, _ := strings.Cut(k, "\x00"); changedKS[ksName] {
+			continue // below
+		}
+		if bytes.Equal(v, []byte("null")) {
+			v = nil
+		}
+		if err := decodeTable(k, v); err != nil {
+			return nil, err
+		}
+	}
+	for ksName := range changedKS {
+		k := next.Keyspaces[ksName]
+		k.Tables = map[string]*Table{}
+		for key, m := range el.coll[collTables] {
+			if strings.HasPrefix(key, ksName+"\x00") {
+				if err := decodeTable(key, m.raw); err != nil {
+					return nil, err
+				}
 			}
 		}
-		keys := make([]string, 0, len(m))
-		for k := range m {
-			keys = append(keys, k)
+	}
+	for k, v := range d.Changes["Roles"] {
+		if bytes.Equal(v, []byte("null")) {
+			delete(next.Roles, k)
+			continue
 		}
-		sort.Strings(keys)
-		out := make([]json.RawMessage, 0, len(keys))
-		for _, k := range keys {
-			out = append(out, m[k])
+		var r Role
+		if err := json.Unmarshal(v, &r); err != nil {
+			return nil, fmt.Errorf("db: metadata entry: role %s: %w", k, err)
 		}
-		*list = out
+		next.Roles[k] = &r
 	}
-	r.Epoch, r.NextStorageID, r.CMS = d.Epoch, d.NextStorageID, d.CMS
-	r.Log = append(r.Log, d.Log)
-	if len(r.Log) > maxLog {
-		r.Log = r.Log[len(r.Log)-maxLog:]
+	for k, v := range d.Changes["Nodes"] {
+		if bytes.Equal(v, []byte("null")) {
+			delete(next.Nodes, k)
+			continue
+		}
+		var n cluster.Node
+		if err := json.Unmarshal(v, &n); err != nil {
+			return nil, fmt.Errorf("db: metadata entry: node %s: %w", k, err)
+		}
+		next.Nodes[k] = &n
 	}
-	b, err := json.Marshal(r)
-	if err != nil {
-		return nil, err
+	next.Epoch, next.NextStorageID, next.CMS, next.CMSTarget = d.Epoch, d.NextStorageID, d.CMS, d.CMSTarget
+	next.Log = append(next.Log, d.Log)
+	xorInto(&el.log, logDigest(d.Log))
+	if n := len(next.Log); n > maxLog {
+		for _, l := range next.Log[:n-maxLog] {
+			xorInto(&el.log, logDigest(l))
+		}
+		next.Log = slices.Clone(next.Log[n-maxLog:])
 	}
-	next, _, err := parseSchemaFile(b)
-	if err != nil {
-		return nil, err
-	}
-	if !bytes.Equal(metadataHash(metadataBytes(next)), d.Hash) {
+	next.finishWith(&el)
+	if !bytes.Equal(metaHash(next), d.Hash) {
 		return nil, fmt.Errorf("%w at epoch %d", errDiverged, d.Epoch)
 	}
 	return next, nil

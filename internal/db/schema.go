@@ -199,12 +199,18 @@ type Schema struct {
 	Nodes map[string]*cluster.Node
 	// CMS lists the members of the cluster metadata service (addresses).
 	CMS []string
+	// CMSTarget is the members a reconfiguration of the metadata service
+	// in progress moves to (TCM's in-progress sequence for the CMS): any
+	// node can finish it, or cancel it.
+	CMSTarget []string
 	// Log is the latest changes (TCM's metadata log), whose ids also make
 	// commits idempotent.
 	Log       []LogEntry
 	logDetail string // describes the change being planned, for Log
 	Version   [16]byte
 	byStorage map[lsm.TableID]*Table
+	// elems are the elements encoded, with their digests (see metalog.go).
+	elems *metaElems
 	// storage holds every storage table in use: tables' and indexes'.
 	storage map[lsm.TableID]bool
 }
@@ -236,7 +242,7 @@ func (s *Schema) table(ks, name string) (*Table, error) {
 func (s *Schema) clone() *Schema {
 	out := &Schema{Keyspaces: make(map[string]*Keyspace, len(s.Keyspaces)), Epoch: s.Epoch,
 		NextStorageID: s.NextStorageID, Roles: cloneRoles(s.Roles), Nodes: map[string]*cluster.Node{},
-		CMS: slices.Clone(s.CMS), Log: slices.Clone(s.Log)}
+		CMS: slices.Clone(s.CMS), CMSTarget: slices.Clone(s.CMSTarget), Log: slices.Clone(s.Log)}
 	for id, n := range s.Nodes {
 		c := *n
 		c.Tokens = slices.Clone(n.Tokens)
@@ -254,37 +260,41 @@ func (s *Schema) clone() *Schema {
 }
 
 // finish indexes the schema and computes its version, a digest of the user
-// keyspaces' definitions (as Cassandra's schema version).
-func (s *Schema) finish() {
+// keyspaces' definitions (as Cassandra's schema version), from the digests
+// of their encoded elements: those of a snapshot applied from a log entry
+// are carried over, and only its changed elements were hashed.
+func (s *Schema) finish() { s.finishWith(nil) }
+
+// finishWith is finish with the snapshot's elements already known (nil:
+// encode them).
+func (s *Schema) finishWith(el *metaElems) {
+	s.elems = el
 	s.byStorage = map[lsm.TableID]*Table{}
 	s.storage = map[lsm.TableID]bool{}
-	h := md5.New()
-	names := make([]string, 0, len(s.Keyspaces))
-	for n := range s.Keyspaces {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	for _, n := range names {
-		k := s.Keyspaces[n]
-		b, _ := json.Marshal(k)
-		h.Write(b)
-		tnames := make([]string, 0, len(k.Tables))
-		for tn, t := range k.Tables {
-			tnames = append(tnames, tn)
+	for _, k := range s.Keyspaces {
+		for _, t := range k.Tables {
 			if t.virtual == nil {
 				s.byStorage[t.Storage] = t
 				s.storage[t.Storage] = true
 			}
 		}
-		sort.Strings(tnames)
-		for _, tn := range tnames {
-			b, _ := marshalTable(k.Tables[tn])
-			h.Write(b)
-		}
 	}
+	el = s.elements()
+	h := md5.New()
+	h.Write(el.sum[collKeyspaces][:])
+	h.Write(el.sum[collTables][:])
 	copy(s.Version[:], h.Sum(nil))
 	s.Version[6] = s.Version[6]&0x0f | 0x30 // name-based UUID (v3)
 	s.Version[8] = s.Version[8]&0x3f | 0x80
+}
+
+// elements returns the snapshot's encoded elements, encoding them on
+// first use (finish does, before the snapshot is shared).
+func (s *Schema) elements() *metaElems {
+	if s.elems == nil {
+		s.elems = buildElems(s)
+	}
+	return s.elems
 }
 
 var nameRE = regexp.MustCompile(`^\w+$`)
@@ -792,6 +802,8 @@ func compactionOptions(m map[string]string, gcGrace int) (lsm.TableOptions, erro
 			o.TombstoneThreshold, err = strconv.ParseFloat(v, 64)
 		case "unchecked_tombstone_compaction":
 			o.UncheckedTombstoneCompaction = strings.EqualFold(v, "true")
+		case "only_purge_repaired_tombstones":
+			o.OnlyPurgeRepairedTombstones = strings.EqualFold(v, "true")
 		case "tombstone_compaction_interval":
 			var secs int
 			secs, err = strconv.Atoi(v)
