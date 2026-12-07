@@ -451,10 +451,15 @@ func (s *StreamConn) Close() error {
 	if s.stop != nil {
 		s.stop()
 	}
-	s.m.mu.Lock()
-	delete(s.m.inbound, s.Conn)
-	s.m.mu.Unlock()
-	return s.Conn.Close()
+	return s.m.closeStream(s.Conn)
+}
+
+// closeStream closes a stream connection and forgets it.
+func (m *Messaging) closeStream(c net.Conn) error {
+	m.mu.Lock()
+	delete(m.inbound, c)
+	m.mu.Unlock()
+	return c.Close()
 }
 
 // OpenStream opens a stream connection to a node, for raw bytes: a
@@ -475,11 +480,9 @@ func (m *Messaging) OpenStream(ctx context.Context, to string) (*StreamConn, err
 	m.inbound[c] = struct{}{} // closed with the messaging
 	m.mu.Unlock()
 	sc := &StreamConn{Conn: c, m: m}
-	sc.stop = context.AfterFunc(ctx, func() {
-		s := *sc
-		s.stop = nil // already running: nothing to detach
-		s.Close()
-	})
+	// The callback may run before AfterFunc returns (ctx already done), so
+	// it must not read sc.stop: it closes the connection itself.
+	sc.stop = context.AfterFunc(ctx, func() { _ = m.closeStream(c) })
 	return sc, nil
 }
 
