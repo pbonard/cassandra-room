@@ -290,7 +290,8 @@ container to set per-pod flags.
   by affected ranges does; the rest of the ring is served whatever the
   coordinator's epoch. A restarted replica does not know what changed
   before it started, and refuses every request planned before its epoch
-  then. The
+  then. So does a replica that catches up from a snapshot, skipping
+  epochs: placements may have changed and changed back in between. The
   coordinator, refused, catches up with the log from that replica and
   plans the request again (up to 3 times; refused replicas get no hints,
   and counter deltas are only sent again to the leader that refused them,
@@ -355,8 +356,10 @@ container to set per-pod flags.
      to the coordinator, then from the coordinator to every replica. Only
      those streams change a pending set, so afterwards every replica's set
      holds the same data.
-  3. **Finalize.** Every replica marks its pending set repaired at the
-     session's start.
+  3. **Finalize.** Every replica first promises that it still holds the
+     session. Then every replica marks its pending set repaired at the
+     session's start. A finalize that fails is retried before the session
+     fails.
 
   If any step fails, the session fails: the pending sets go back to
   unrepaired data, for a later session. A replica also releases the

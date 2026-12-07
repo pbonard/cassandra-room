@@ -442,10 +442,15 @@ func (m *Messaging) HandleStream(h StreamHandler) { m.streamHandler.Store(&h) }
 type StreamConn struct {
 	net.Conn
 	m *Messaging
+	// stop detaches the close on the opening context's end.
+	stop func() bool
 }
 
 // Close closes the connection.
 func (s *StreamConn) Close() error {
+	if s.stop != nil {
+		s.stop()
+	}
 	s.m.mu.Lock()
 	delete(s.m.inbound, s.Conn)
 	s.m.mu.Unlock()
@@ -470,7 +475,11 @@ func (m *Messaging) OpenStream(ctx context.Context, to string) (*StreamConn, err
 	m.inbound[c] = struct{}{} // closed with the messaging
 	m.mu.Unlock()
 	sc := &StreamConn{Conn: c, m: m}
-	context.AfterFunc(ctx, func() { sc.Close() })
+	sc.stop = context.AfterFunc(ctx, func() {
+		s := *sc
+		s.stop = nil // already running: nothing to detach
+		s.Close()
+	})
 	return sc, nil
 }
 

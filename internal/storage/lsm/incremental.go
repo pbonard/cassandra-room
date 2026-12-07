@@ -209,6 +209,10 @@ func (t *Table) PrepareRepair(session string, ranges []TokenRange) (RepairPrepar
 		f.compacting = true
 		f.refs.Add(1)
 	}
+	// The anticompaction counts as a compaction, which Close waits for:
+	// it reads and writes sstables outside the lock.
+	e.mu.compactions++
+	e.compactWG.Add(1)
 	unpause()
 	e.mu.Unlock()
 	used := append(slices.Clone(whole), split...)
@@ -218,6 +222,8 @@ func (t *Table) PrepareRepair(session string, ranges []TokenRange) (RepairPrepar
 			f.compacting = false
 			f.unref()
 		}
+		e.mu.compactions--
+		e.compactWG.Done()
 		e.mu.cond.Broadcast()
 		e.maybeScheduleCompactionsLocked()
 		e.mu.Unlock()
@@ -252,7 +258,12 @@ func (t *Table) PrepareRepair(session string, ranges []TokenRange) (RepairPrepar
 	e.manifestMu.Lock()
 	defer e.manifestMu.Unlock()
 	e.mu.Lock()
-	if e.mu.closed || t.dropped.Load() {
+	if err := e.checkUsableLocked(); err != nil {
+		e.mu.Unlock()
+		discard()
+		return st, err
+	}
+	if t.dropped.Load() {
 		e.mu.Unlock()
 		discard()
 		return st, ErrUnknownTable
@@ -268,6 +279,8 @@ func (t *Table) PrepareRepair(session string, ranges []TokenRange) (RepairPrepar
 	e.mu.Unlock()
 	if err := manifest.write(&versionEdit{tables: []*tableEdit{te}, nextFileNum: nextFileNum}); err != nil {
 		discard()
+		// The manifest may end in a partial record: no edit may follow.
+		e.setBackgroundError(fmt.Errorf("lsm: manifest write failed: %w", err))
 		return st, err
 	}
 	e.mu.Lock()
@@ -425,13 +438,17 @@ func (t *Table) PendingMerkleTree(session string, r TokenRange, depth int) (*Mer
 	if err != nil {
 		return nil, err
 	}
+	part := map[uint64]bool{}
+	for _, f := range s.files {
+		part[f.num] = true
+	}
 	lower, upper := r.Bounds()
 	it, err := t.newIterFromState(s, 0, lower, upper)
 	if err != nil {
 		return nil, err
 	}
 	defer it.Close()
-	return t.merkleTree(it, r, depth, !t.o().OnlyPurgeRepairedTombstones)
+	return t.merkleTree(it, r, depth, !t.o().OnlyPurgeRepairedTombstones, part)
 }
 
 // ExportPending is ExportRange of the session's pending set: what an
@@ -503,6 +520,8 @@ func (t *Table) FinishRepair(session string, repairedAt int64) (int, error) {
 	// The edit is written with Engine.mu held: no file of the session can
 	// change meanwhile, and the write is short.
 	if err := e.mu.manifest.write(&versionEdit{tables: []*tableEdit{te}, nextFileNum: e.mu.nextFileNum}); err != nil {
+		err = fmt.Errorf("lsm: manifest write failed: %w", err)
+		e.setBackgroundErrorLocked(err)
 		return 0, err
 	}
 	for _, f := range files {

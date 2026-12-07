@@ -278,6 +278,14 @@ func (p *proxy) fetchFiles(ctx context.Context, from string, id lsm.TableID, lo,
 	if len(paths) > 0 {
 		if repair != "" {
 			err = lt.ImportPending(repair, d.fs, paths)
+			// The session may have ended (failed, or idled out) during the
+			// transfer, after its release: give back what arrived, which no
+			// one would release otherwise. A release removes the session
+			// before releasing its files, so one of the two sees them.
+			if err == nil && p.touchRepair(repair) != nil {
+				_, _ = lt.FinishRepair(repair, 0)
+				err = errUnknownRepairSession
+			}
 		} else {
 			err = lt.Import(d.fs, paths)
 		}

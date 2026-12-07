@@ -49,6 +49,9 @@ type Table struct {
 	// repairPause counts incremental repair steps that pause background
 	// compactions while they wait for those using their files.
 	repairPause int
+	// allFiles is every file of the table while nextCompactionLocked
+	// shows the pickers one repair set in files; nil otherwise.
+	allFiles []*fileMeta
 }
 
 // immMemTable is a memtable waiting to be flushed.

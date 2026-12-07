@@ -203,3 +203,65 @@ func TestNormalizeRanges(t *testing.T) {
 		require.Equal(t, want, inRanges(rs, tok), tok)
 	}
 }
+
+// TestPendingTreeKeepsShadowingDeletion checks that a pending set's tree
+// keeps a deletion past gc grace that shadows data of another set: purging
+// it would hide from repair a deletion another replica lacks.
+func TestPendingTreeKeepsShadowingDeletion(t *testing.T) {
+	var clock atomic.Int64
+	clock.Store(1_000_000)
+	o := TableOptions{GCGraceSeconds: 10}
+	e, tbl := purgeEngine(t, vfs.NewMem(), &clock, o)
+	defer e.Close()
+	k := tokKey(0x10, "k")
+	putCell(t, e, k, liveCell(50, "v1"))
+	_, err := tbl.PrepareRepair("s0", []TokenRange{FullRing})
+	require.NoError(t, err)
+	_, err = tbl.FinishRepair("s0", clock.Load())
+	require.NoError(t, err)
+	putCell(t, e, k, tombCell(100, clock.Load()))
+	clock.Add(100)
+	_, err = tbl.PrepareRepair("s1", []TokenRange{FullRing})
+	require.NoError(t, err)
+	m, err := tbl.PendingMerkleTree("s1", FullRing, 0)
+	require.NoError(t, err)
+	require.NotEqual(t, Hash{}, m.Root(), "the deletion is hashed")
+
+	// Without the shadowed data, it is purged, as compaction would.
+	e2, tbl2 := purgeEngine(t, vfs.NewMem(), &clock, o)
+	defer e2.Close()
+	putCell(t, e2, k, tombCell(100, clock.Load()-100))
+	_, err = tbl2.PrepareRepair("s1", []TokenRange{FullRing})
+	require.NoError(t, err)
+	m, err = tbl2.PendingMerkleTree("s1", FullRing, 0)
+	require.NoError(t, err)
+	require.Equal(t, Hash{}, m.Root())
+}
+
+// TestTombstoneCompactionSeesOtherSets checks that a single-sstable
+// tombstone compaction is not chosen when the deletions shadow data in
+// another repair set, which it could not purge (it would be rewritten in a
+// loop).
+func TestTombstoneCompactionSeesOtherSets(t *testing.T) {
+	var clock atomic.Int64
+	clock.Store(1_000_000)
+	o := TableOptions{GCGraceSeconds: 10, TombstoneCompactionInterval: -1}
+	e, tbl := purgeEngine(t, vfs.NewMem(), &clock, o)
+	defer e.Close()
+	for i := 0; i < 20; i++ {
+		putCell(t, e, tokKey(byte(0x10+i), "k"), liveCell(50, "v"))
+	}
+	_, err := tbl.PrepareRepair("s0", []TokenRange{FullRing})
+	require.NoError(t, err)
+	_, err = tbl.FinishRepair("s0", clock.Load())
+	require.NoError(t, err)
+	for i := 0; i < 20; i++ {
+		putCell(t, e, tokKey(byte(0x10+i), "k"), tombCell(100, clock.Load()))
+	}
+	require.NoError(t, tbl.Flush())
+	clock.Add(100)
+	e.mu.Lock()
+	p := tbl.nextCompactionLocked()
+	e.mu.Unlock()
+	require.Nil(t, p)
+}
