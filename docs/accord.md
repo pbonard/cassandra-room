@@ -732,7 +732,8 @@ once below the durability sync-point bound.
     it is sealed (if that fails, it stays active), since only the last
     segment may end torn. If the active segment, cut back, cannot be
     reopened (no file descriptors left), its writes fail rather than go to
-    the replaced file, and the next write reopens it. An
+    the replaced file, and the next use of it (a write, a load, sealing
+    it) reopens it; it is never sealed with its handle closed. An
     index in memory points each command at its latest record. A torn record
     at the end of the last segment (a crash mid-write) is cut off at
     startup; anywhere else it is corruption, and the node does not start.
