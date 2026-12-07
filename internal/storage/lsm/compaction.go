@@ -861,7 +861,8 @@ func (t *Table) nextCompactionLocked() *compactionPick {
 	sets := t.repairSetsLocked()
 	if len(sets) > 1 {
 		all := t.files
-		defer func() { t.files = all }()
+		t.allFiles = all
+		defer func() { t.files, t.allFiles = all, nil }()
 	}
 	for _, set := range sets {
 		t.files = set
@@ -924,9 +925,14 @@ func (t *Table) garbageCollectionJobLocked(nowSec int64) []*fileMeta {
 		want := false
 		for _, f := range levels[i].files {
 			if t.tombstoneCandidateLocked(f, nowSec, gcBefore) {
+				// Blocked by overlapping data of the same repair set, which
+				// compacting the levels together can meet; data of other
+				// sets never is.
 				if _, ok := t.worthDroppingTombstonesLocked(f, nowSec, gcBefore); !ok {
-					want = true
-					break
+					if _, inSet := t.worthDroppingAmongLocked(f, nowSec, gcBefore, t.files); !inSet {
+						want = true
+						break
+					}
 				}
 			}
 		}
@@ -1065,6 +1071,22 @@ func (t *Table) memtableMinTSLocked(lo, hi []byte) int64 {
 // estimates that share from index samples; the engine assumes keys spread
 // evenly over the sstable's token span).
 func (t *Table) worthDroppingTombstonesLocked(f *fileMeta, nowSec, gcBefore int64) (float64, bool) {
+	return t.worthDroppingAmongLocked(f, nowSec, gcBefore, t.everyFileLocked())
+}
+
+// everyFileLocked returns every sstable of the table, while the pickers see
+// only one repair set in t.files: data a deletion may shadow can be in
+// any set.
+func (t *Table) everyFileLocked() []*fileMeta {
+	if t.allFiles != nil {
+		return t.allFiles
+	}
+	return t.files
+}
+
+// worthDroppingAmongLocked is worthDroppingTombstonesLocked with the
+// overlapping sstables taken from files.
+func (t *Table) worthDroppingAmongLocked(f *fileMeta, nowSec, gcBefore int64, files []*fileMeta) (float64, bool) {
 	o := t.o()
 	if !f.stats.valid {
 		return 0, false
@@ -1084,7 +1106,7 @@ func (t *Table) worthDroppingTombstonesLocked(f *fileMeta, nowSec, gcBefore int6
 		return ratio, true
 	}
 	var overlaps []*fileMeta
-	for _, g := range t.files {
+	for _, g := range files {
 		if g != f && bytes.Compare(g.largest.UserKey, f.smallest.UserKey) >= 0 &&
 			bytes.Compare(g.smallest.UserKey, f.largest.UserKey) <= 0 {
 			overlaps = append(overlaps, g)

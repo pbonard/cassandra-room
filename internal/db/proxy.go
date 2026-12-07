@@ -673,7 +673,13 @@ func (p *proxy) metadataChanged(s *Schema) {
 	// for the ranges they changed (this node's own, planned again with the
 	// placements just stored).
 	p.placeMu.Lock()
-	if key := placementKey(s); key != p.placeKey {
+	if old != nil && s.Epoch > old.epoch+1 {
+		// Epochs were skipped (a catch-up from a snapshot): placements may
+		// have changed and changed back in between, which comparing the two
+		// ends cannot see, so every request planned before is refused.
+		p.placeKey = placementKey(s)
+		p.fence.start(s.Epoch)
+	} else if key := placementKey(s); key != p.placeKey {
 		p.placeKey = key
 		var changed map[string][][2]int64
 		if old != nil {

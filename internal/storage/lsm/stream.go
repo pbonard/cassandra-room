@@ -416,6 +416,7 @@ func (t *Table) installImported(metas []*fileMeta, discard func()) error {
 	edit := &versionEdit{tables: []*tableEdit{{id: t.id, added: metas}}, nextFileNum: nextFileNum}
 	if err := manifest.write(edit); err != nil {
 		discard()
+		e.setBackgroundError(fmt.Errorf("lsm: manifest write failed: %w", err))
 		return err
 	}
 	e.mu.Lock()

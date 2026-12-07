@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,6 +43,9 @@ import (
 // repairSessionIdle is how long a replica keeps an incremental session
 // that is not used before releasing its pending set.
 const repairSessionIdle = time.Hour
+
+// finalizeAttempts bounds the attempts to finalize a session on a replica.
+const finalizeAttempts = 3
 
 // repairTableSpec is a table and the ranges of a session on one replica.
 type repairTableSpec struct {
@@ -142,6 +146,13 @@ func (p *proxy) handleRepairStep(r *treeRequest) ([]byte, error) {
 				return nil, fmt.Errorf("db: anticompaction: %w", err)
 			}
 			res.Bytes += st.Bytes
+		}
+	case "promise":
+		// The session still holds its data here, and will be finalized:
+		// asked of every replica before any finalizes, so that a replica
+		// that lost the session fails it before any data is repaired.
+		if err := p.touchRepair(r.Session); err != nil {
+			return nil, err
 		}
 	case "finalize", "fail":
 		p.repairMu.Lock()
@@ -378,11 +389,34 @@ func (d *DB) incrementalRepair(keyspace, table string, segment []lsm.TokenRange)
 		}
 	}
 
-	// 3. Finalize everywhere.
+	// 3. Finalize everywhere, once every replica promises it still holds
+	// the session (Cassandra's two-phase finalize: propose, then commit).
+	// A commit that fails is retried: a replica left with the session
+	// failed would compare its unrepaired copy against data the others
+	// repaired, and stream all of it again.
 	for _, a := range participants {
-		if _, err := p.repairStep(a, treeRequest{Op: "finalize", Session: session, RepairedAt: started}); err != nil {
+		if _, err := p.repairStep(a, treeRequest{Op: "promise", Session: session}); err != nil {
 			return fail(err)
 		}
+	}
+	var finalizeErr []error
+	for _, a := range participants {
+		var err error
+		for attempt := 0; attempt < finalizeAttempts; attempt++ {
+			if attempt > 0 {
+				time.Sleep(time.Duration(attempt) * 200 * time.Millisecond)
+			}
+			if _, err = p.repairStep(a, treeRequest{Op: "finalize", Session: session, RepairedAt: started}); err == nil || strings.Contains(err.Error(), errUnknownRepairSession.Error()) {
+				break
+			}
+		}
+		if err != nil {
+			finalizeErr = append(finalizeErr, err)
+		}
+	}
+	if err := errors.Join(finalizeErr...); err != nil {
+		// The replicas that finalized stay repaired; the others release.
+		return fail(err)
 	}
 	return st, nil
 }

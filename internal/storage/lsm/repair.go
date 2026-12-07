@@ -78,12 +78,18 @@ func (t *Table) MerkleTree(r TokenRange, depth int) (*MerkleTree, error) {
 		return nil, err
 	}
 	defer it.Close()
-	return t.merkleTree(it, r, depth, true)
+	return t.merkleTree(it, r, depth, true, nil)
 }
 
 // merkleTree hashes the iterator's rows in r. Without purge, no deletion is
 // purged (only_purge_repaired_tombstones, for data not repaired).
-func (t *Table) merkleTree(it *Iterator, r TokenRange, depth int, purge bool) (*MerkleTree, error) {
+//
+// With part set, the iterator reads only those sstables (a pending set):
+// a deletion is then purged only if no other sstable or memtable of the
+// table holds data it may shadow, as a compaction of them would decide.
+// Otherwise the iterator reads everything, whose merge already dropped what
+// deletions shadow.
+func (t *Table) merkleTree(it *Iterator, r TokenRange, depth int, purge bool, part map[uint64]bool) (*MerkleTree, error) {
 	n := uint64(1) << depth
 	m := &MerkleTree{Range: r, Depth: depth, Leaves: make([]Hash, n)}
 	purger, _ := t.e.merger.(Purger)
@@ -92,7 +98,13 @@ func (t *Table) merkleTree(it *Iterator, r TokenRange, depth int, purge bool) (*
 	if !purge {
 		gcBefore = math.MinInt64
 	}
-	noOther := func(int64, int64) (int64, error) { return math.MaxInt64, nil }
+	maxPurgeable := func([]byte, int64, int64) (int64, error) { return math.MaxInt64, nil }
+	maxPurgeableRange := func([]byte, []byte, int64, int64) (int64, error) { return math.MaxInt64, nil }
+	if part != nil {
+		lookup := &purgeLookup{e: t.e, t: t, inputs: part}
+		defer lookup.close()
+		maxPurgeable, maxPurgeableRange = lookup.maxPurgeable, lookup.maxPurgeableRange
+	}
 	// The table's row filter too (rows shadowed by partition and range
 	// deletions, and those deletions once purgeable), as a validation
 	// compaction runs the compaction iterator: replicas that compacted
@@ -102,13 +114,16 @@ func (t *Table) merkleTree(it *Iterator, r TokenRange, depth int, purge bool) (*
 	if t.o().RowFilter != nil {
 		filter = t.o().RowFilter()
 		env = &FilterEnv{NowSec: nowSec, GCBefore: gcBefore,
-			MaxPurgeable: func([]byte, []byte, int64, int64) (int64, error) { return math.MaxInt64, nil }}
+			MaxPurgeable: maxPurgeableRange}
 	}
 	var buf, msg []byte
 	for ok := it.First(); ok; ok = it.Next() {
 		v := it.Value()
 		if purger != nil {
-			out, _, _, empty, _, err := purger.PurgeAndSummarize(buf[:0], v, nowSec, gcBefore, noOther, nil)
+			key := it.Key()
+			out, _, _, empty, _, err := purger.PurgeAndSummarize(buf[:0], v, nowSec, gcBefore, func(minTS, maxTS int64) (int64, error) {
+				return maxPurgeable(key, minTS, maxTS)
+			}, nil)
 			if err != nil {
 				return nil, err
 			}
