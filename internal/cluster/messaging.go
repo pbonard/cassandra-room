@@ -94,7 +94,7 @@ type Messaging struct {
 	handlers [numVerbs]Handler
 	// streamHandler serves stream connections (nil: refused).
 	streamHandler atomic.Pointer[StreamHandler]
-	opts     MessagingOptions
+	opts          MessagingOptions
 	// blocked, in tests, fails the verbs it reports, sent and received,
 	// as if the node were cut off for them.
 	blocked atomic.Pointer[func(Verb) bool]
