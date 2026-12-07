@@ -364,6 +364,8 @@ func TestSegmentJournalCorrupt(t *testing.T) {
 type faultFS struct {
 	vfs.FS
 	armed *bool
+	// noReopen, if set and true, fails opening a file for writing.
+	noReopen *bool
 }
 
 type faultFile struct {
@@ -377,6 +379,9 @@ func (fs faultFS) Create(name string, c vfs.DiskWriteCategory) (vfs.File, error)
 }
 
 func (fs faultFS) OpenReadWrite(name string, c vfs.DiskWriteCategory, opts ...vfs.OpenOption) (vfs.File, error) {
+	if fs.noReopen != nil && *fs.noReopen {
+		return nil, errors.New("too many open files")
+	}
 	f, err := fs.FS.OpenReadWrite(name, c, opts...)
 	return faultFile{f, fs.armed}, err
 }
@@ -411,7 +416,7 @@ func TestSegmentJournalFailedWrite(t *testing.T) {
 	for _, closeAfter := range []bool{true, false} {
 		mem := vfs.NewMem()
 		armed := false
-		fs := faultFS{mem, &armed}
+		fs := faultFS{mem, &armed, nil}
 		j, err := OpenSegmentJournal(fs, "j", 4<<10)
 		require.NoError(t, err)
 		r := rand.New(rand.NewPCG(13, 14))
@@ -444,4 +449,42 @@ func TestSegmentJournalFailedWrite(t *testing.T) {
 		checkJournal(t, j, want)
 		j.Close()
 	}
+}
+
+// TestSegmentJournalReopenFails: the active segment, cut back to its good
+// records before it is sealed, cannot be reopened (no file descriptors
+// left). Its writes then fail rather than go to the replaced file (gone
+// from the directory, so lost on restart), and once it can be reopened
+// the journal goes on: every acknowledged record survives.
+func TestSegmentJournalReopenFails(t *testing.T) {
+	mem := vfs.NewMem()
+	armed, noReopen := false, false
+	j, err := OpenSegmentJournal(faultFS{mem, &armed, &noReopen}, "j", 2<<10)
+	require.NoError(t, err)
+	r := rand.New(rand.NewPCG(15, 16))
+	want := model{}
+	add := func() error {
+		c := randCommand(r)
+		if err := j.Append(c); err != nil {
+			return err
+		}
+		want[c.ID] = c
+		return nil
+	}
+	require.NoError(t, add())
+	armed = true
+	require.Error(t, add()) // torn bytes past the good records
+	armed, noReopen = false, true
+	require.Error(t, j.CompactNow(), "the segment cannot be cut back and reopened")
+	require.Error(t, add(), "no write to the replaced file")
+	noReopen = false
+	for range 50 {
+		require.NoError(t, add())
+	}
+	checkJournal(t, j, want)
+	j.Close()
+	j, err = OpenSegmentJournal(mem, "j", 2<<10)
+	require.NoError(t, err)
+	defer j.Close()
+	checkJournal(t, j, want)
 }

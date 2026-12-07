@@ -685,8 +685,10 @@ once below the durability sync-point bound.
     store lock at a time (no lock order to get wrong), and the replies
     merged: refusals win; PreAccept takes the latest proposal and a fast
     vote only if every store voted fast; reads and dependencies are unions.
-    Handlers that wait (a read waiting for its dependencies, an Apply for
-    its writes) run in every store at once, so one store waiting on a
+    An ephemeral read of keys involves only those keys' stores (one, for
+    a single-partition read); a range read, every store. Handlers that wait
+    (a read waiting for its dependencies, an Apply for its writes) run in
+    every store concerned at once, so one store waiting on a
     stalled dependency does not hold up the others. A recovery or status
     reply reports the most advanced store's state; once decided, with the
     dependencies of every store holding the decision (Committed, Stable or
@@ -728,7 +730,9 @@ once below the durability sync-point bound.
     the file's: a write that fails part way (a full disk) leaves bytes the
     retry overwrites, and a segment is cut back to its good records before
     it is sealed (if that fails, it stays active), since only the last
-    segment may end torn. An
+    segment may end torn. If the active segment, cut back, cannot be
+    reopened (no file descriptors left), its writes fail rather than go to
+    the replaced file, and the next write reopens it. An
     index in memory points each command at its latest record. A torn record
     at the end of the last segment (a crash mid-write) is cut off at
     startup; anywhere else it is corruption, and the node does not start.

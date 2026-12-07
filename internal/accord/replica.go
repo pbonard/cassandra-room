@@ -1248,6 +1248,9 @@ func (s *store) ephemeralWait(ctx context.Context, r *ephemeralReq) *ephemeralRe
 			owned = append(owned, s.mine([]Key{k})...)
 		}
 	}
+	if len(owned) == 0 {
+		return nil // nothing to wait for in this store
+	}
 	start := s.n.cfg.Now()
 	fetched := map[TxnID]bool{}
 	s.mu.Lock()

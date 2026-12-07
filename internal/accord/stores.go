@@ -532,9 +532,25 @@ func (cs *commandStores) fastCommit(id TxnID, txn *Txn, deps Deps) bool {
 	return okAll
 }
 
+// ofKeys returns the stores of keys, or every store with ranges (a range
+// spans the stores, whose keys are spread by hash).
+func (cs *commandStores) ofKeys(keys []Key, ranges []Range) []*store {
+	if len(ranges) > 0 {
+		return cs.all
+	}
+	var out []*store
+	for _, k := range keys {
+		if s := cs.all[storeIndex(k, len(cs.all))]; !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	slices.SortFunc(out, func(a, b *store) int { return cmp.Compare(a.idx, b.idx) })
+	return out
+}
+
 func (cs *commandStores) ephemeralDeps(keys []Key, ranges []Range) *ephemeralReply {
 	out := &ephemeralReply{Outcome: ok, Deps: Deps{}, Epoch: cs.n.epoch()}
-	for _, s := range cs.all {
+	for _, s := range cs.ofKeys(keys, ranges) {
 		out.Deps = out.Deps.with(s.ephemeralDeps(keys, ranges).Deps)
 	}
 	return out
@@ -543,8 +559,11 @@ func (cs *commandStores) ephemeralDeps(keys []Key, ranges []Range) *ephemeralRep
 // ephemeralRead waits, in each store, until the dependencies on its keys
 // have applied, then reads.
 func (cs *commandStores) ephemeralRead(ctx context.Context, r *ephemeralReq) (*ephemeralReply, error) {
-	for _, s := range cs.all {
-		if rep := s.ephemeralWait(ctx, r); rep != nil {
+	// In every store at once: each fetches what it waits for once it has
+	// waited long enough.
+	reps, _ := each(cs.ofKeys(r.Keys, r.Ranges), func(s *store) (*ephemeralReply, error) { return s.ephemeralWait(ctx, r), nil })
+	for _, rep := range reps {
+		if rep != nil {
 			return rep, nil
 		}
 	}
