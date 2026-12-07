@@ -221,7 +221,7 @@ client certificates (`-admin-ca`):
 | `POST /api/v1/decommission` | leave the ring, in the background (`/node` shows LEAVING, MID_LEAVE, then LEFT) |
 | `POST /api/v1/cleanup?keyspace=`, `/removenode?node=`, `/cms?members=` | as nodetool |
 | `POST /api/v1/cms?resume`, `?cancel`; `GET /api/v1/cms` | finish or give up the reconfiguration of the metadata service in progress; its members and target |
-| `POST /api/v1/cancel?node=` | give up the join (or replacement) of a node gone for good |
+| `POST /api/v1/cancel?node=` | give up the join (or replacement) of a node gone for good, or the leave of any node |
 | `POST /api/v1/repair` | `{"keyspace","table","start","end"}`: a token range (start, end], wrapping allowed, or the whole keyspace |
 | `POST /api/v1/snapshots`, `DELETE /api/v1/snapshots/{name}` | snapshot user keyspaces (returns each table's files), clear |
 | `POST /api/v1/import` | `{"keyspace","table","files"}`: load sstables into a table on this node |
@@ -280,7 +280,16 @@ container to set per-pod flags.
   **Epoch fencing**: a coordinator tags each request to a replica
   (mutations, counter updates, row, digest and range reads, read repairs)
   with the epoch of the placements it planned it with. A replica refuses a
-  request planned before its own placements last changed; the
+  request planned before the placements of a range it touches last
+  changed, in its keyspace: each replica keeps, per keyspace, a ring of
+  the epochs at which each token range's read or write owners last
+  changed (on each change of placements it compares the old and new
+  owners range by range), so a movement, or a change of replication,
+  refuses only the requests of the ranges it changes, as TCM's fencing
+  by affected ranges does; the rest of the ring is served whatever the
+  coordinator's epoch. A restarted replica does not know what changed
+  before it started, and refuses every request planned before its epoch
+  then. The
   coordinator, refused, catches up with the log from that replica and
   plans the request again (up to 3 times; refused replicas get no hints,
   and counter deltas are only sent again to the leader that refused them,
@@ -305,11 +314,20 @@ container to set per-pod flags.
   at any step meets a quorum write at any neighbouring one (jumping from
   old reads to new ones in one step, as before, does not). A barrier
   takes a round trip, not a wait for request timeouts.
-- **One movement at a time** (TCM's locked ranges, for the whole ring):
-  starting a join, a replace, a decommission or a removenode is refused
-  while another node is in one of these states. A joining or replacing
-  node waits for it (up to 10 minutes); decommission and removenode
-  return the error.
+- **Locked ranges** (TCM's LockedRanges): movements run together when
+  they move disjoint ranges. Before a join, a replace, a decommission or
+  a removenode starts, every combination of the before and after states
+  of the movements in progress (at most 4 at once) is placed: the ranges
+  whose replicas, in some keyspace, can change with the new movement must
+  not be ones whose replicas can change with another (a leave can make a
+  range's replicas reach a node another movement adds, so the states are
+  combined, not checked one movement at a time). Each range then sees
+  the placements of one movement at every step. A movement streams only
+  its own ranges, and its progress barriers wait only for its ranges'
+  replicas. A joining or replacing node whose ranges are locked waits
+  (up to 10 minutes); decommission and removenode return the error.
+  Concurrent leaves also check together that enough nodes remain for
+  every replication factor.
 - **Bootstrap**: a new node catches up with the metadata, then commits its
   registration as JOINING (TCM's PrepareJoin: from that epoch writes also
   go to it), waits for the barrier, streams the ranges it will own from
@@ -336,13 +354,23 @@ container to set per-pod flags.
   died decommissioning. A node that died joining is refused: made
   LEAVING, it would be an owner reads go to, though it never had the
   data; its join is cancelled instead.
-- **Cancel** (`POST /api/v1/cancel?node=`, a dead node): gives up a join
-  or replacement, so that it no longer holds every other movement up
-  (TCM's CancelInProgressSequence). From JOINING one commit makes the node
-  LEFT: reads never moved to it. From MID_JOIN the steps are undone in
-  turn: back to JOINING (reads return to the old owners, writes still
-  reach both), a progress barrier that does not wait for the dead node,
-  then LEFT. A node being replaced stays NORMAL, to be replaced again.
+- **Cancel** (`POST /api/v1/cancel?node=`; TCM's
+  CancelInProgressSequence): gives up a movement, so that it no longer
+  holds its ranges.
+  - A join or replacement of a dead node: from JOINING one commit makes
+    the node LEFT (reads never moved to it). From MID_JOIN the steps are
+    undone in turn: back to JOINING (reads return to the old owners,
+    writes still reach both), a progress barrier that does not wait for
+    the dead node, then LEFT. A node being replaced stays NORMAL, to be
+    replaced again.
+  - A leave (decommission or removenode), of a live or dead node, from
+    any node including the leaving one: from LEAVING one commit makes it
+    NORMAL again (reads never left it); from MID_LEAVE it is LEAVING again
+    (reads return to it; it got every write meanwhile), then NORMAL after
+    a progress barrier. Each step checks the state it moves from, so a
+    decommission still running fails at its next step; a decommission or
+    removenode started again streams everything again (writes after the
+    cancel reached only the old owners).
 - **Replace** (`-replace-address` on a new node's first boot): the new
   node takes the dead node's tokens as JOINING with `Replaces` set (writes
   of those ranges reach it as a pending replica, the dead node counts as
@@ -375,12 +403,10 @@ container to set per-pod flags.
 
 - Metadata: the proposer still encodes the whole metadata to plan a
   change (once per change, on one node; the nodes applying it do not).
-- Range movements: the lock is the whole ring, not the ranges moved (TCM
-  locks only those, so movements of disjoint ranges run together); a
-  leave cannot be cancelled (a dead leaving node is removed instead).
-  Fencing is by the epoch the node's placements last changed at, for every
-  range (TCM refuses only requests for the ranges whose placements
-  changed).
+- Range movements: locked ranges are computed from the nodes' states
+  (every combination of the movements in progress), not from placement
+  deltas recorded with each movement as TCM does; hence the bound of 4
+  movements at once.
 - Repair is full repair only (no incremental repair).
 
 ## Tests
@@ -401,8 +427,11 @@ bootstrap streaming, repair of divergent replicas and decommission.
 intersect at every pair of neighbouring steps of a join, a leave and a
 replace, and fail to when a step is skipped;
 `internal/db/transitions_test.go` checks the steps' commits, that the
-barrier waits for the nodes, and that a second movement waits or is
-refused; `internal/db/cancel_test.go` checks cancelling a dead joiner from
+barrier waits for the nodes, and that a second movement of the same
+ranges waits or is refused; `internal/db/movement_test.go` checks which
+movements conflict (directly, and through one another), a decommission
+running to its end while a node joins elsewhere, and cancelling a leave
+from LEAVING and MID_LEAVE; `internal/db/cancel_test.go` checks cancelling a dead joiner from
 JOINING and MID_JOIN (removenode refuses it; another node joins after),
 and a replica catching up when a write names a table it has not heard
 of; `internal/db/fence_test.go` checks the fence, the barrier's
