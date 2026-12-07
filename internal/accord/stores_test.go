@@ -294,3 +294,32 @@ func TestCommandsCountsDepsOnce(t *testing.T) {
 	}
 	t.Fatal("not listed")
 }
+
+// TestEphemeralReadOneStore: a single-key ephemeral read (the read path of
+// single-partition SELECTs on 'full' tables) involves only its key's
+// store: it completes while every other store is held.
+func TestEphemeralReadOneStore(t *testing.T) {
+	c := newSimCluster(t, 3, 3, 1)
+	k := c.keys[0]
+	n := c.node(0)
+	for _, s := range n.s.all {
+		if s != n.st(k) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		n.s.ephemeralDeps([]Key{k}, nil)
+		_, err := n.s.ephemeralRead(ctx, &ephemeralReq{Keys: []Key{k}, Deps: Deps{}, Txn: appendTxn(t, k, 0)})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("the read waited for another store's lock")
+	}
+}

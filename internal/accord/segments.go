@@ -80,6 +80,9 @@ type segment struct {
 	// size is where the segment's good records end; written, how far a
 	// write may have reached (a failed write leaves bytes past size).
 	size, written int64
+	// broken: f is closed (reopening the active segment failed); the next
+	// write reopens it first.
+	broken bool
 	// live is the size of the records the index points to here.
 	live int64
 }
@@ -232,7 +235,10 @@ func (j *SegmentJournal) truncateSegment(s *segment, n int64, writable bool) err
 	if err := j.syncDir(); err != nil {
 		return err
 	}
-	s.f.Close()
+	// The new handle first. If it cannot be opened, a read-only segment
+	// keeps the old one: the replaced file reads the same up to n. A
+	// writable one does not: its writes would go to the replaced file,
+	// gone from the directory, and be lost on restart; it fails instead.
 	var f vfs.File
 	var err error
 	if writable {
@@ -241,8 +247,13 @@ func (j *SegmentJournal) truncateSegment(s *segment, n int64, writable bool) err
 		f, err = j.fs.Open(j.path(s.name))
 	}
 	if err != nil {
+		if writable {
+			s.f.Close()
+			s.broken = true
+		}
 		return err
 	}
+	s.f.Close()
 	s.f = f
 	return nil
 }
@@ -369,6 +380,13 @@ func (j *SegmentJournal) AppendBatch(recs []Record) error {
 	// (no space, an I/O error) may have left part of its batch, which the
 	// retry (the group commit retries until written) overwrites.
 	s := j.active
+	if s.broken {
+		f, err := j.fs.OpenReadWrite(j.path(s.name), vfs.WriteCategoryUnspecified)
+		if err != nil {
+			return err
+		}
+		s.f, s.broken = f, false
+	}
 	s.written = max(s.written, s.size+int64(len(buf)))
 	if _, err := s.f.WriteAt(buf, s.size); err != nil {
 		return err

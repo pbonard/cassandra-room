@@ -1044,6 +1044,7 @@ func (d *DB) prepareBatch(s *Schema, session string, st *cql.Batch, vs *vars) (*
 			if m.timestamp, err = vs.prepareTerm(st.Using.Timestamp, "[timestamp]", types.BigintType); err != nil {
 				return nil, err
 			}
+			m.nondet = m.nondet || vs.nondet // the batch's timestamp term too
 		}
 		if st.Using.TTL != nil {
 			return nil, invalidf("Global TTL on the BATCH statement is not supported.")
