@@ -477,7 +477,16 @@ func TestSegmentJournalReopenFails(t *testing.T) {
 	armed, noReopen = false, true
 	require.Error(t, j.CompactNow(), "the segment cannot be cut back and reopened")
 	require.Error(t, add(), "no write to the replaced file")
+	_, err = j.Load()
+	require.Error(t, err, "nor a read of the closed handle")
+	require.Error(t, j.CompactNow(), "nor sealed with its handle closed")
 	noReopen = false
+	// Each recovers on its own, with no write first.
+	got, err := j.Load()
+	require.NoError(t, err)
+	require.Len(t, got, len(want))
+	require.NoError(t, j.CompactNow())
+	checkJournal(t, j, want)
 	for range 50 {
 		require.NoError(t, add())
 	}

@@ -235,6 +235,8 @@ func (j *SegmentJournal) truncateSegment(s *segment, n int64, writable bool) err
 	if err := j.syncDir(); err != nil {
 		return err
 	}
+	// The file holds n bytes now, whatever happens to the handle.
+	s.written = n
 	// The new handle first. If it cannot be opened, a read-only segment
 	// keeps the old one: the replaced file reads the same up to n. A
 	// writable one does not: its writes would go to the replaced file,
@@ -380,12 +382,8 @@ func (j *SegmentJournal) AppendBatch(recs []Record) error {
 	// (no space, an I/O error) may have left part of its batch, which the
 	// retry (the group commit retries until written) overwrites.
 	s := j.active
-	if s.broken {
-		f, err := j.fs.OpenReadWrite(j.path(s.name), vfs.WriteCategoryUnspecified)
-		if err != nil {
-			return err
-		}
-		s.f, s.broken = f, false
+	if err := j.reopenLocked(s); err != nil {
+		return err
 	}
 	s.written = max(s.written, s.size+int64(len(buf)))
 	if _, err := s.f.WriteAt(buf, s.size); err != nil {
@@ -413,6 +411,10 @@ func (j *SegmentJournal) AppendBatch(recs []Record) error {
 // On failure the segment stays active.
 func (j *SegmentJournal) rollLocked() error {
 	s := j.active
+	// Not sealed with its handle closed: compactions read sealed segments.
+	if err := j.reopenLocked(s); err != nil {
+		return err
+	}
 	if s.written > s.size {
 		if err := j.truncateSegment(s, s.size, true); err != nil {
 			return err
@@ -602,6 +604,9 @@ func (j *SegmentJournal) Load() ([]*Command, error) {
 	if j.closed {
 		return nil, errStopped
 	}
+	if err := j.reopenLocked(j.active); err != nil {
+		return nil, err
+	}
 	out := make([]*Command, 0, len(j.index))
 	var buf []byte
 	for key, l := range j.index {
@@ -645,8 +650,24 @@ func (j *SegmentJournal) Close() error {
 	return nil
 }
 
+// reopenLocked reopens a segment whose handle was closed when cutting it
+// back (broken): every use of the active segment goes through it.
+func (j *SegmentJournal) reopenLocked(s *segment) error {
+	if !s.broken {
+		return nil
+	}
+	f, err := j.fs.OpenReadWrite(j.path(s.name), vfs.WriteCategoryUnspecified)
+	if err != nil {
+		return err
+	}
+	s.f, s.broken = f, false
+	return nil
+}
+
 func (j *SegmentJournal) closeFiles() {
 	for _, s := range j.segs {
-		s.f.Close()
+		if !s.broken {
+			s.f.Close()
+		}
 	}
 }
