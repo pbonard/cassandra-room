@@ -45,6 +45,9 @@ type vars struct {
 	table string
 	// refs are the LET rows of the transaction being prepared.
 	refs map[string]*txnRef
+	// nondet: a term calls a function whose value differs from node to
+	// node (uuid, now): only one node may evaluate the statement.
+	nondet bool
 }
 
 func newVars(markers []string) *vars {
@@ -313,6 +316,7 @@ func (vs *vars) prepareFunction(f *cql.FunctionCall, name string, typ *types.Typ
 		if err := noArgs(); err != nil {
 			return nil, err
 		}
+		vs.nondet = true // the clock sequence and node bits are random
 		if err := returns(types.TimeuuidType); err != nil {
 			return nil, err
 		}
@@ -321,6 +325,7 @@ func (vs *vars) prepareFunction(f *cql.FunctionCall, name string, typ *types.Typ
 		if err := noArgs(); err != nil {
 			return nil, err
 		}
+		vs.nondet = true
 		if err := returns(types.UUIDType); err != nil {
 			return nil, err
 		}

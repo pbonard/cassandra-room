@@ -1201,14 +1201,17 @@ func TestClusterAccordReplicaExecution(t *testing.T) {
 	}
 	// Once the cluster's epochs are synchronised, phases span one epoch
 	// and uncontended writes take the fast path.
-	require.Eventually(t, func() bool {
-		for i := 0; i < 3; i++ {
-			if stat(i, "synced_epoch") != stat(i, "epoch") {
-				return false
+	synced := func() {
+		require.Eventually(t, func() bool {
+			for i := 0; i < 3; i++ {
+				if stat(i, "synced_epoch") != stat(i, "epoch") {
+					return false
+				}
 			}
-		}
-		return true
-	}, 30*time.Second, 100*time.Millisecond, "epochs synchronised")
+			return true
+		}, 30*time.Second, 100*time.Millisecond, "epochs synchronised")
+	}
+	synced()
 	for i := 0; i < 20; i++ {
 		c.ok(i%3, quorum, "INSERT INTO ks.c (k, v) VALUES (?, ?)", i, 10*i)
 	}
@@ -1227,5 +1230,51 @@ func TestClusterAccordReplicaExecution(t *testing.T) {
 		for node := 0; node < 3; node++ {
 			require.Equal(t, []string{fmt.Sprint(10 * i)}, c.values(node, one, "SELECT v FROM ks.c WHERE k = ?", i))
 		}
+	}
+
+	// Writes each node would compute differently (a uuid(), now(), or a
+	// list operation reading the row) are executed by their coordinator
+	// only: every node, reading its own replica first, sees one value.
+	c.ok(0, quorum, "CREATE TABLE ks.u (k int PRIMARY KEY, id uuid, t timeuuid, l list<int>) WITH transactional_mode = 'full'")
+	synced()
+	c.ok(0, quorum, "INSERT INTO ks.u (k, l) VALUES (0, [1, 2, 3])")
+	before := int64(0)
+	for i := 0; i < 3; i++ {
+		before += stat(i, "replica_executed")
+	}
+	require.Greater(t, before, int64(0))
+	c.ok(1, quorum, "INSERT INTO ks.u (k, id) VALUES (100, 5fc03087-d265-11e7-b8c6-83e29cd24f4c)")
+	ctrl := int64(0)
+	for i := 0; i < 3; i++ {
+		ctrl += stat(i, "replica_executed")
+	}
+	require.Equal(t, before+1, ctrl, "a plain write to the table is replica-executed")
+	before = 0
+	for i := 0; i < 3; i++ {
+		before += stat(i, "replica_executed")
+	}
+	for i := 1; i <= 10; i++ {
+		c.ok(i%3, quorum, "INSERT INTO ks.u (k, id, t) VALUES (?, uuid(), now())", i)
+		c.ok(i%3, quorum, "UPDATE ks.u SET l[0] = ? WHERE k = 0", i)
+	}
+	after := int64(0)
+	for i := 0; i < 3; i++ {
+		after += stat(i, "replica_executed")
+	}
+	require.Equal(t, before, after, "not executed by the replicas")
+	for i := 1; i <= 10; i++ {
+		first := c.values(0, one, "SELECT id, t FROM ks.u WHERE k = ?", i)
+		require.Len(t, first, 1)
+		for node := 1; node < 3; node++ {
+			require.Equal(t, first, c.values(node, one, "SELECT id, t FROM ks.u WHERE k = ?", i))
+		}
+	}
+	// [10, 2, 3], as the protocol encodes a list.
+	list := binary.BigEndian.AppendUint32(nil, 3)
+	for _, v := range []uint32{10, 2, 3} {
+		list = binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(list, 4), v)
+	}
+	for node := 0; node < 3; node++ {
+		require.Equal(t, []string{string(list)}, c.values(node, one, "SELECT l FROM ks.u WHERE k = 0"))
 	}
 }

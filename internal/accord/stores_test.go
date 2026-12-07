@@ -164,3 +164,133 @@ func TestCommandStoresWaiterWoken(t *testing.T) {
 		return st == Applied
 	}, 5*time.Second, 10*time.Millisecond)
 }
+
+// TestCommandStoresMergeDecided: a transaction decided in two stores at
+// different stages (Stable in one, applied in the other) is reported with
+// both stores' dependencies, covering every key; one only Accepted in a
+// store contributes none to a decided report.
+func TestCommandStoresMergeDecided(t *testing.T) {
+	c := newSimCluster(t, 3, 3, 8)
+	a, b := keysInStores(t, c.keys, simCommandStores)
+	n := c.node(0)
+	id := TxnID{Timestamp: Timestamp{Epoch: 1, HLC: n.clock.Next(0), Node: "n1"}, Kind: Write}
+	dep := func(k Key) TxnID {
+		return TxnID{Timestamp: Timestamp{Epoch: 1, HLC: int64(k.Token) + 10, Node: "n2"}, Kind: Write}
+	}
+	set := func(k Key, st Status) {
+		s := n.st(k)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cmd := s.get(id)
+		cmd.Txn = transferTxn(t, a, b)
+		s.registerLocked(cmd, cmd.Txn.Keys)
+		cmd.Status, cmd.ExecuteAt = st, id.Timestamp
+		cmd.Deps, cmd.Scope = Deps{keyString(k): {dep(k)}}, []Key{k}
+	}
+	set(a, Applied)
+	set(b, Stable)
+	r := n.s.checkStatus(id, nil)
+	require.Equal(t, Applied, r.Status)
+	require.Nil(t, r.Scope, "both stores' dependencies: every key")
+	require.Equal(t, []TxnID{dep(a)}, r.Deps[keyString(a)])
+	require.Equal(t, []TxnID{dep(b)}, r.Deps[keyString(b)])
+
+	set(b, Accepted)
+	r = n.s.checkStatus(id, nil)
+	require.Equal(t, []Key{a}, r.Scope, "the accepted store's proposal is not decided")
+	require.Empty(t, r.Deps[keyString(b)])
+}
+
+// TestSyncPointStatusLeast: a sync point's dependencies are split between
+// the stores; it is reported in its least advanced store's state with
+// every store's part, never applied while one store's part is missing.
+func TestSyncPointStatusLeast(t *testing.T) {
+	c := newSimCluster(t, 3, 3, 8)
+	a, b := keysInStores(t, c.keys, simCommandStores)
+	n := c.node(0)
+	id := n.newTxnID(SyncPoint)
+	txn := &Txn{Kind: SyncPoint, Ranges: []Range{{Lo: -1 << 62, Hi: 1 << 62}}}
+	d := TxnID{Timestamp: Timestamp{Epoch: 1, HLC: 5, Node: "n2"}, Kind: Write}
+	for _, s := range n.s.all {
+		s.mu.Lock()
+		cmd := s.get(id)
+		cmd.Txn, cmd.ExecuteAt = txn, id.Timestamp
+		cmd.Status = Applied
+		switch s {
+		case n.st(a):
+			cmd.Deps = Deps{keyString(a): {d}}
+		case n.st(b):
+			cmd.Status, cmd.Deps = Accepted, Deps{keyString(b): {d}}
+		}
+		s.mu.Unlock()
+	}
+	r := n.s.checkStatus(id, nil)
+	require.Equal(t, Accepted, r.Status, "not applied while a store's part is not")
+	require.Len(t, r.Deps, 2, "every store's dependencies")
+	s := n.st(b)
+	s.mu.Lock()
+	delete(s.cmds, id)
+	s.mu.Unlock()
+	require.Equal(t, NotDefined, n.s.checkStatus(id, nil).Status, "a store without it: nothing to adopt")
+}
+
+// TestCommandStoresApplyConcurrently: an Apply over two stores, the first
+// of which waits on a dependency it does not know: the second store
+// records and applies its part meanwhile, not once the first is done (or
+// the request has timed out).
+func TestCommandStoresApplyConcurrently(t *testing.T) {
+	c := newSimCluster(t, 3, 3, 8)
+	a, b := keysInStores(t, c.keys, simCommandStores)
+	if storeIndex(a, simCommandStores) > storeIndex(b, simCommandStores) {
+		a, b = b, a // the waiting store first, as stores are handled in order
+	}
+	n := c.node(0)
+	unknown := TxnID{Timestamp: Timestamp{Epoch: 1, HLC: n.clock.Next(0), Node: "n2"}, Kind: Write}
+	id := TxnID{Timestamp: Timestamp{Epoch: 1, HLC: n.clock.Next(0), Node: "n1"}, Kind: Write}
+	txn := transferTxn(t, a, b)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan *applyReply, 1)
+	go func() {
+		rep, _ := n.s.apply(ctx, &applyReq{ID: id, ExecuteAt: id.Timestamp, Txn: txn, Deps: Deps{keyString(a): {unknown}},
+			Writes: Writes{keyString(a): []byte("1"), keyString(b): []byte("2")}})
+		done <- rep
+	}()
+	sb := n.st(b)
+	require.Eventually(t, func() bool {
+		sb.mu.Lock()
+		defer sb.mu.Unlock()
+		return sb.cmds[id] != nil && sb.cmds[id].Status == Applied
+	}, time.Second, 5*time.Millisecond, "b applied while a waits")
+	select {
+	case <-done:
+		t.Fatal("the request finished though a still waits")
+	default:
+	}
+	cancel()
+	require.Equal(t, notReady, (<-done).Outcome)
+}
+
+// TestCommandsCountsDepsOnce: a dependency a transaction holds in two
+// stores (it is on keys of both) is counted once.
+func TestCommandsCountsDepsOnce(t *testing.T) {
+	c := newSimCluster(t, 3, 3, 8)
+	a, b := keysInStores(t, c.keys, simCommandStores)
+	n := c.node(0)
+	id := TxnID{Timestamp: Timestamp{Epoch: 1, HLC: n.clock.Next(0), Node: "n1"}, Kind: Write}
+	dep := TxnID{Timestamp: Timestamp{Epoch: 1, HLC: 5, Node: "n2"}, Kind: Write}
+	for _, k := range []Key{a, b} {
+		s := n.st(k)
+		s.mu.Lock()
+		cmd := s.get(id)
+		cmd.Txn = transferTxn(t, a, b)
+		cmd.Status, cmd.ExecuteAt, cmd.Deps = Stable, id.Timestamp, Deps{keyString(k): {dep}}
+		s.mu.Unlock()
+	}
+	for _, ci := range n.Commands() {
+		if ci.ID == id {
+			require.Equal(t, 1, ci.Deps)
+			return
+		}
+	}
+	t.Fatal("not listed")
+}

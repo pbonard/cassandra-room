@@ -117,3 +117,19 @@ func TestReplicaExecutionHLCPreempted(t *testing.T) {
 	require.Equal(t, rejectedBallot, cr.Outcome)
 	require.Zero(t, c.command(1, id).UniqueHLC)
 }
+
+// TestReplicaExecutionBootstrapFloor: a replica whose data for the key was
+// streamed in with writes up to some HLC (its bootstrap point's) is not
+// Ready for a blind write with a lower TxnID HLC: writing there would lose
+// to the streamed cells, as the read path's write HLC floor avoids.
+func TestReplicaExecutionBootstrapFloor(t *testing.T) {
+	c := newSimCluster(t, 3, 3, 1)
+	k := c.keys[0]
+	n := c.node(1)
+	id := TxnID{Timestamp: Timestamp{Epoch: 1, HLC: n.clock.Next(0), Node: "n0"}, Kind: Write}
+	require.NoError(t, n.s.setBootstrapped(BootstrapPoints{{R: Range{Prefix: "k", Lo: k.Token, Hi: k.Token},
+		TS: Timestamp{Epoch: 1, HLC: 1, Node: "x"}, MaxHLC: id.HLC + 1_000}}))
+	r, err := n.s.preAccept(&preAcceptReq{ID: id, Txn: blindTxn(t, k, 1)})
+	require.NoError(t, err)
+	require.False(t, r.Ready)
+}

@@ -47,6 +47,25 @@ type modification struct {
 	// may be left unrestricted.
 	staticOnly bool
 	cond       *condition
+	// nondet: a term calls uuid() or now() (vars.nondet).
+	nondet bool
+}
+
+// replicaDeterministic reports whether every node evaluating the statement
+// computes the same mutations: no per-node function, and no operation that
+// reads the current row (each replica would read its own data). Only such
+// plain writes may be executed by each replica (accord's replica-side
+// execution).
+func (m *modification) replicaDeterministic() bool {
+	if m.nondet {
+		return false
+	}
+	for i := range m.ops {
+		if m.ops[i].readsBefore() {
+			return false
+		}
+	}
+	return true
 }
 
 type opKind uint8
@@ -281,6 +300,7 @@ func (d *DB) prepareModification(s *Schema, session string, raw cql.Statement, v
 		}
 	}
 	m.pkIndices = pkIndices(t, m.where, vs)
+	m.nondet = vs.nondet
 	return m, nil
 }
 

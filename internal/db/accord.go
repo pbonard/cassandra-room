@@ -92,6 +92,9 @@ type accordUpdate struct {
 	Paging []byte `json:",omitempty"`
 	// AggPartial asks a range read's sub-ranges for partial aggregates.
 	AggPartial bool `json:",omitempty"`
+	// blind: plain writes every node computes alike (not serialized:
+	// decides Txn.Blind).
+	blind bool
 	// SchemaEpoch and Tables pin the schema the transaction was made
 	// with: the metadata epoch, and a fingerprint of each table it uses
 	// (by storage id). A replica behind that epoch catches up first; one
@@ -617,8 +620,20 @@ type accordAgent struct{ d *DB }
 // (replica-side execution). Only with the schema the transaction was made
 // with: a replica without it fetches the outcome another computed.
 func (a accordAgent) ExecuteAtReplica(txn *accord.Txn, executeAt accord.Timestamp) (accord.Writes, []byte, bool, error) {
-	if _, changed, err := a.d.pinnedSchema(txn); err != nil || changed {
+	sc, changed, err := a.d.pinnedSchema(txn)
+	if err != nil || changed {
 		return nil, nil, false, err
+	}
+	// Not one each replica would compute differently (as prepared here: the
+	// coordinator only marks blind those that are not).
+	mods, _, err := a.d.accordMods(sc, txn)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	for _, bm := range mods {
+		if !bm.m.replicaDeterministic() {
+			return nil, nil, false, nil
+		}
 	}
 	w, res, err := a.Execute(txn, executeAt, nil)
 	return w, res, err == nil, err
@@ -832,8 +847,9 @@ func (p *proxy) accordCoordinate(u *accordUpdate, keys []accord.Key, kind accord
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*p.opts.WriteTimeout)
 	defer cancel()
-	// Plain writes read nothing: their replicas may execute them.
-	out, err := p.accord.Coordinate(ctx, &accord.Txn{Kind: kind, Keys: keys, Update: b, Blind: u.Mode == "write"})
+	// Plain writes that read nothing and compute the same mutations on any
+	// node: their replicas may execute them.
+	out, err := p.accord.Coordinate(ctx, &accord.Txn{Kind: kind, Keys: keys, Update: b, Blind: u.Mode == "write" && u.blind})
 	switch {
 	case errors.Is(err, accord.ErrTimeout), errors.Is(err, accord.ErrInvalidated):
 		if kind == accord.Read {
@@ -850,7 +866,7 @@ func (p *proxy) accordCoordinate(u *accordUpdate, keys []accord.Key, kind accord
 // Accord transaction (transactional_mode 'full' routes every write through
 // Accord, so writes are ordered with the transactions).
 func (p *proxy) accordWrite(mods []boundModification, batchCtx *execCtx) error {
-	u := &accordUpdate{Mode: "write", Now: batchCtx.now.UnixNano(), NowSec: batchCtx.nowSec}
+	u := &accordUpdate{Mode: "write", Now: batchCtx.now.UnixNano(), NowSec: batchCtx.nowSec, blind: true}
 	if !mods[0].m.t.accordManaged() {
 		// A logged batch on ordinary tables: Accord only makes it atomic;
 		// its cells take the client's timestamp, as any write's.
@@ -862,6 +878,7 @@ func (p *proxy) accordWrite(mods []boundModification, batchCtx *execCtx) error {
 	var keys []accord.Key
 	var last *stmtSource
 	for _, bm := range mods {
+		u.blind = u.blind && bm.m.replicaDeterministic()
 		if bm.m.timestamp != nil && bm.m.t.accordManaged() {
 			return invalidf("Custom timestamps are not supported on tables with transactional_mode 'full'")
 		}
