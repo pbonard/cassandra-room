@@ -222,13 +222,14 @@ client certificates (`-admin-ca`):
 | `POST /api/v1/cleanup?keyspace=`, `/removenode?node=`, `/cms?members=` | as nodetool |
 | `POST /api/v1/cms?resume`, `?cancel`; `GET /api/v1/cms` | finish or give up the reconfiguration of the metadata service in progress; its members and target |
 | `POST /api/v1/cancel?node=` | give up the join (or replacement) of a node gone for good, or the leave of any node |
-| `POST /api/v1/repair` | `{"keyspace","table","start","end"}`: a token range (start, end], wrapping allowed, or the whole keyspace |
+| `POST /api/v1/repair` | `{"keyspace","table","start","end","incremental"}`: a token range (start, end], wrapping allowed, or the whole keyspace; with `incremental`, only data no repair has covered |
+| `GET /api/v1/repair?keyspace=` | each table's repaired, unrepaired and pending bytes on this node, and its percent repaired |
 | `POST /api/v1/snapshots`, `DELETE /api/v1/snapshots/{name}` | snapshot user keyspaces (returns each table's files), clear |
 | `POST /api/v1/import` | `{"keyspace","table","files"}`: load sstables into a table on this node |
 | `POST /api/v1/load` | `{"keyspace","table","files","consistency"}`: write sstables' rows through the coordinator to their replicas in this cluster, whatever its topology (sstableloader); `ALL` by default |
 | `POST /api/v1/commitlog/archive` | close the commit log's segment, so every acknowledged write is archived; `{"files"}`: the archived segments (needs `-commitlog-archive-dir`) |
 | `POST /api/v1/commitlog/replay` | `{"files","tables","until"}`: replay archived segments on this node, leaving out what was written after `until` (microseconds); `tables` maps the storage ids a snapshot reported to `keyspace.table` |
-| `GET /metrics` | Prometheus metrics: client requests' latency (by kind and consistency level) and errors (timeouts, unavailables...), each table's size, sstables and memtables, flushes and compactions, hints, streamed bytes (by direction, and whether by `sendfile`/`splice`, copied or in messages), nodes up and down by data center, dropped and forwarded messages, thread pools, Accord's paths, recoveries and queues, native connections, the Go runtime and process |
+| `GET /metrics` | Prometheus metrics: client requests' latency (by kind and consistency level) and errors (timeouts, unavailables...), each table's size, sstables and memtables, its sstable bytes by repair set (repaired, unrepaired, pending), flushes, compactions and anticompactions, hints, streamed bytes (by direction, and whether by `sendfile`/`splice`, copied or in messages), nodes up and down by data center, dropped and forwarded messages, thread pools, Accord's paths, recoveries and queues, native connections, the Go runtime and process |
 
 A restore is a truncate (new, empty storage on every node) followed by each
 node importing its own snapshot files. Into a cluster of another topology
@@ -343,6 +344,27 @@ container to set per-pod flags.
 - **Repair** (`POST /api/v1/repair`): for each range this node
   replicates, each replica builds a Merkle tree (the engine's, over purged
   rows); differing leaves are streamed both ways.
+- **Incremental repair** (`"incremental": true`; Cassandra 4's
+  consistent incremental repair, `internal/db/increpair.go`). Every
+  replica of the coordinator's ranges must be up. A session runs in three
+  steps:
+  1. **Prepare.** Every replica anticompacts the unrepaired data of the
+     ranges it shares with the coordinator into the session's pending set.
+  2. **Validate and stream.** Trees of the pending sets alone are compared.
+     Differing ranges stream between pending sets: first from every replica
+     to the coordinator, then from the coordinator to every replica. Only
+     those streams change a pending set, so afterwards every replica's set
+     holds the same data.
+  3. **Finalize.** Every replica marks its pending set repaired at the
+     session's start.
+
+  If any step fails, the session fails: the pending sets go back to
+  unrepaired data, for a later session. A replica also releases the
+  sessions it holds when it restarts, and those unused for an hour. Later
+  sessions validate and stream only data written since; repaired data is
+  never compared again. The response reports the session and the bytes
+  validated. The table option `only_purge_repaired_tombstones` (in
+  `compaction`) keeps deletions until they are repaired.
 - **Cleanup** (`POST /api/v1/cleanup?keyspace=`): rewrites the tables without the rows of ranges this node no longer replicates, as
   nodetool cleanup does after nodes join; refused while nodes are joining
   or leaving.
@@ -407,7 +429,13 @@ container to set per-pod flags.
   (every combination of the movements in progress), not from placement
   deltas recorded with each movement as TCM does; hence the bound of 4
   movements at once.
-- Repair is full repair only (no incremental repair).
+- Incremental repair:
+  - Sessions are not recorded: a coordinator that dies leaves its replicas
+    holding pending sets until they restart or the session idles out.
+  - It is refused while a replica is down: there is no `--force` that
+    repairs with the live replicas only.
+  - Previews (`nodetool repair --preview`) and the check that repaired
+    sets agree are not done.
 
 ## Tests
 
@@ -423,6 +451,13 @@ clusters: schema propagation, replication at RF 3, QUORUM with a node down
 and ALL unavailable, metadata catch-up and hint replay after restart, read repair of a divergent
 replica, counters and LWT from every coordinator,
 bootstrap streaming, repair of divergent replicas and decommission.
+`internal/db/increpair_test.go` runs incremental repairs:
+- Diverged replicas end up equal and wholly repaired.
+- A session with nothing new validates nothing, and the next one validates
+  only new data.
+- A session needs every replica up.
+- A failed session gives its data back.
+- A restarted replica releases the sessions it held.
 `internal/cluster/placements_test.go` checks that quorum reads and writes
 intersect at every pair of neighbouring steps of a join, a leave and a
 replace, and fail to when a step is skipped;

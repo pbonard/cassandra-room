@@ -46,6 +46,9 @@ type Table struct {
 	recentWindows map[int64]bool
 	// majorPending pauses background compactions while Compact waits.
 	majorPending bool
+	// repairPause counts incremental repair steps that pause background
+	// compactions while they wait for those using their files.
+	repairPause int
 }
 
 // immMemTable is a memtable waiting to be flushed.

@@ -59,6 +59,9 @@ type streamRequest struct {
 	Name    string `json:",omitempty"`
 	Offset  int64  `json:",omitempty"`
 	From    string `json:",omitempty"`
+	// Repair names an incremental repair session: the source sends its
+	// pending set, and the receiver adds the files to its own.
+	Repair string `json:",omitempty"`
 }
 
 type streamFile struct {
@@ -101,7 +104,14 @@ func (p *proxy) handleStreamFile(ctx context.Context, _ string, payload []byte) 
 		if len(hi) == 0 {
 			hi = nil
 		}
-		paths, err := lt.ExportRange(r.Lo, hi, d.fs, dir)
+		var paths []string
+		if r.Repair != "" {
+			if err = p.touchRepair(r.Repair); err == nil {
+				paths, err = lt.ExportPending(r.Repair, r.Lo, hi, d.fs, dir)
+			}
+		} else {
+			paths, err = lt.ExportRange(r.Lo, hi, d.fs, dir)
+		}
 		if err != nil {
 			_ = d.fs.RemoveAll(dir)
 			return nil, err
@@ -183,7 +193,7 @@ func (p *proxy) handleStreamPush(ctx context.Context, _ string, payload []byte) 
 	if err := json.Unmarshal(payload, &r); err != nil {
 		return nil, err
 	}
-	n, err := p.fetchFiles(ctx, r.From, lsm.TableID(r.Table), r.Lo, r.Hi)
+	n, err := p.fetchFiles(ctx, r.From, lsm.TableID(r.Table), r.Lo, r.Hi, r.Repair)
 	if err != nil {
 		return nil, err
 	}
@@ -191,8 +201,9 @@ func (p *proxy) handleStreamPush(ctx context.Context, _ string, payload []byte) 
 }
 
 // fetchFiles pulls a key range of a table from a node as files and
-// imports them; it returns the bytes received.
-func (p *proxy) fetchFiles(ctx context.Context, from string, id lsm.TableID, lo, hi []byte) (int64, error) {
+// imports them (into the pending set of the incremental repair session
+// repair, if set); it returns the bytes received.
+func (p *proxy) fetchFiles(ctx context.Context, from string, id lsm.TableID, lo, hi []byte, repair string) (int64, error) {
 	d := p.d
 	t := d.schema.Load().byStorage[id]
 	if t == nil {
@@ -212,7 +223,12 @@ func (p *proxy) fetchFiles(ctx context.Context, from string, id lsm.TableID, lo,
 		defer cancel()
 		return p.m.Request(rctx, from, cluster.VerbStreamFile, b)
 	}
-	b, err := request(streamRequest{Op: "prepare", Lo: lo, Hi: hi}, 5*time.Minute)
+	if repair != "" {
+		if err := p.touchRepair(repair); err != nil {
+			return 0, err
+		}
+	}
+	b, err := request(streamRequest{Op: "prepare", Lo: lo, Hi: hi, Repair: repair}, 5*time.Minute)
 	if err != nil {
 		return 0, fmt.Errorf("db: preparing a stream from %s: %w", from, err)
 	}
@@ -260,7 +276,12 @@ func (p *proxy) fetchFiles(ctx context.Context, from string, id lsm.TableID, lo,
 		total += sf.Size
 	}
 	if len(paths) > 0 {
-		if err := lt.Import(d.fs, paths); err != nil {
+		if repair != "" {
+			err = lt.ImportPending(repair, d.fs, paths)
+		} else {
+			err = lt.Import(d.fs, paths)
+		}
+		if err != nil {
 			return total, err
 		}
 	}
@@ -490,12 +511,18 @@ func receiveFile(fs vfs.FS, path string, sf streamFile, chunk func(off int64) ([
 // streamBetween copies a key range of a table from one node to another:
 // the receiver pulls it.
 func (p *proxy) streamBetween(from, to string, id lsm.TableID, lo, hi []byte) (int64, error) {
+	return p.streamRepair(from, to, id, lo, hi, "")
+}
+
+// streamRepair is streamBetween of the pending sets of an incremental
+// repair session (none if empty).
+func (p *proxy) streamRepair(from, to string, id lsm.TableID, lo, hi []byte, session string) (int64, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
 	defer cancel()
 	if to == p.self {
-		return p.fetchFiles(ctx, from, id, lo, hi)
+		return p.fetchFiles(ctx, from, id, lo, hi, session)
 	}
-	b, _ := json.Marshal(streamRequest{Table: uint64(id), Lo: lo, Hi: hi, From: from})
+	b, _ := json.Marshal(streamRequest{Table: uint64(id), Lo: lo, Hi: hi, From: from, Repair: session})
 	out, err := p.m.Request(ctx, to, cluster.VerbStreamPush, b)
 	if err != nil {
 		return 0, err

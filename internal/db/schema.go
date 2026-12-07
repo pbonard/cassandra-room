@@ -802,6 +802,8 @@ func compactionOptions(m map[string]string, gcGrace int) (lsm.TableOptions, erro
 			o.TombstoneThreshold, err = strconv.ParseFloat(v, 64)
 		case "unchecked_tombstone_compaction":
 			o.UncheckedTombstoneCompaction = strings.EqualFold(v, "true")
+		case "only_purge_repaired_tombstones":
+			o.OnlyPurgeRepairedTombstones = strings.EqualFold(v, "true")
 		case "tombstone_compaction_interval":
 			var secs int
 			secs, err = strconv.Atoi(v)

@@ -97,6 +97,10 @@ type proxy struct {
 	// streamUsed is when each outbound stream session was last used.
 	streamMu   sync.Mutex
 	streamUsed map[string]time.Time
+	// repairUsed is when each incremental repair session this node takes
+	// part in was last used (see increpair.go).
+	repairMu   sync.Mutex
+	repairUsed map[string]time.Time
 	d          *DB
 	m          *cluster.Messaging
 	g          *cluster.Gossiper
@@ -204,6 +208,7 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 		}
 	}
 	d.cleanStreaming()
+	d.releasePendingRepairs()
 	if len(d.local.Tokens) == 0 {
 		d.local.Tokens = cluster.RandomTokens(o.NumTokens)
 		d.ddlMu.Lock()

@@ -384,9 +384,16 @@ func (p *proxy) unbootstrap() error {
 
 const repairDepth = 10
 
+// treeRequest is a VerbRepair request: a Merkle tree of a table's range
+// (of an incremental session's pending set if Session is set), or a step
+// of an incremental session (Op).
 type treeRequest struct {
 	Table       uint64
 	First, Last uint64
+	Op          string            `json:",omitempty"` // prepare, finalize, fail
+	Session     string            `json:",omitempty"`
+	Tables      []repairTableSpec `json:",omitempty"` // prepare
+	RepairedAt  int64             `json:",omitempty"` // finalize
 }
 
 func (p *proxy) handleRepair(ctx context.Context, _ string, payload []byte) ([]byte, error) {
@@ -394,15 +401,30 @@ func (p *proxy) handleRepair(ctx context.Context, _ string, payload []byte) ([]b
 	if err := json.Unmarshal(payload, &r); err != nil {
 		return nil, err
 	}
-	lt, err := p.d.engine.Table(lsm.TableID(r.Table))
-	if err != nil {
-		return nil, err
+	if r.Op != "" {
+		return p.handleRepairStep(&r)
 	}
-	m, err := lt.MerkleTree(lsm.TokenRange{First: r.First, Last: r.Last}, repairDepth)
+	m, err := p.localTree(r.Session, lsm.TableID(r.Table), lsm.TokenRange{First: r.First, Last: r.Last})
 	if err != nil {
 		return nil, err
 	}
 	return json.Marshal(m.Leaves)
+}
+
+// localTree returns this node's tree of a table's range: of all its data,
+// or of an incremental session's pending set.
+func (p *proxy) localTree(session string, id lsm.TableID, tr lsm.TokenRange) (*lsm.MerkleTree, error) {
+	lt, err := p.d.engine.Table(id)
+	if err != nil {
+		return nil, err
+	}
+	if session == "" {
+		return lt.MerkleTree(tr, repairDepth)
+	}
+	if err := p.touchRepair(session); err != nil {
+		return nil, err
+	}
+	return lt.PendingMerkleTree(session, tr, repairDepth)
 }
 
 // RepairStats summarise a repair.
@@ -410,6 +432,10 @@ type RepairStats struct {
 	Ranges     int   `json:"ranges"`
 	Mismatches int   `json:"mismatches"`
 	Streamed   int64 `json:"streamed"` // bytes
+	// Of an incremental repair: the session, and the bytes of unrepaired
+	// data its replicas validated (their pending sets).
+	Session   string `json:"session,omitempty"`
+	Validated int64  `json:"validated,omitempty"`
 }
 
 // Repair synchronizes this node's ranges of a keyspace's tables (all user

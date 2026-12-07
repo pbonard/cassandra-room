@@ -282,8 +282,32 @@ cluster layer (choosing ranges, peers and transfers) is out of scope.
   `TokenRange.Bounds` turns one into key bounds for `ExportRange`.
   `TestRepair` runs a full repair between two diverged engines: after
   streaming the differing ranges both ways their trees and rows are equal.
-- *Not done:* incremental repair (repaired/unrepaired sstable sets and
-  `repairedAt`), and with it `only_purge_repaired_tombstones`.
+- **Incremental repair (`incremental.go`):** Cassandra 4's consistent
+  incremental repair. Every sstable has a repair status in the manifest
+  (tag 13: `repairedAt` and the pending session, for a file just added or
+  one already there): unrepaired, repaired at a time, or pending in a
+  session.
+  - `PrepareRepair(session, ranges)` is the anticompaction:
+    - It flushes, pauses new compactions of the table, and waits for the
+      ones using unrepaired sstables of the ranges.
+    - It moves those sstables into the session's pending set, in one
+      manifest edit. An sstable wholly inside the ranges is only marked.
+      One across a bound is split into a pending part and an unrepaired
+      part, each row keeping its sequence number.
+    - Writes after the prepare go to new, unrepaired sstables, so a pending
+      set changes only through repair streams.
+  - `PendingMerkleTree` hashes the pending set alone. `ExportPending` and
+    `ImportPending` stream between pending sets.
+  - `FinishRepair(session, repairedAt)` makes the set repaired (finalize).
+    With 0 it makes it unrepaired again (a failed session). It waits for
+    the compactions of the set.
+  - The repaired, unrepaired and each pending set compact apart, as
+    Cassandra's `CompactionStrategyManager` holds a strategy per set:
+    - The pickers run on each set in turn.
+    - Major compactions and cleanup compact each set on its own.
+    - Output is repaired at the oldest time of its inputs. Fully expired
+      sstables are dropped from any set.
+  - `TestPrepareRepairAnticompacts`, `TestPendingTreesAndStreaming`.
 
 ## 8. Compaction: UCS per table (M3, M4)
 
@@ -640,8 +664,13 @@ differences it found were fixed or are listed.) Cell reconciliation
   reuse sequence numbers the table counted as flushed, and a WAL replay
   after a second crash skipped those writes, losing acknowledged data
   (`TestRecoveredSeqAfterPurge`; found by the model test).
-- *Not done:* repair-aware purging (`only_purge_repaired_tombstones`) needs
-  repaired-state tracking (section 11).
+- **`only_purge_repaired_tombstones`** (`OnlyPurgeRepairedTombstones`):
+  - Compactions of sstables that are not repaired purge no deletion.
+  - Such sstables are neither dropped as fully expired nor compacted for
+    their tombstones, since that would purge nothing.
+  - Trees of pending sets purge nothing either.
+  - So a deletion stays until every replica has it
+    (`TestOnlyPurgeRepairedTombstones`).
 
 ## 10. Testing and benchmarks
 

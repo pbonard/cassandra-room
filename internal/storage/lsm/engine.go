@@ -92,6 +92,7 @@ type Engine struct {
 		tombstoneCompactions         atomic.Int64
 		earlyReleases                atomic.Int64
 		expiredDropped               atomic.Int64
+		anticompactions              atomic.Int64
 	}
 
 	// The periodic WAL syncer (WALSyncPeriod).
@@ -686,6 +687,9 @@ type Metrics struct {
 	// droppable tombstones; ExpiredSSTablesDropped counts fully expired
 	// sstables deleted without being rewritten.
 	TombstoneCompactions, ExpiredSSTablesDropped int64
+	// Anticompactions counts sstables split by incremental repair into a
+	// pending and an unrepaired part.
+	Anticompactions int64
 	// EarlyReleasedInputs counts compaction inputs released before their
 	// compaction finished (FragmentSize).
 	EarlyReleasedInputs int64
@@ -706,6 +710,7 @@ func (e *Engine) Metrics() Metrics {
 		TombstoneCompactions:   e.metrics.tombstoneCompactions.Load(),
 		ExpiredSSTablesDropped: e.metrics.expiredDropped.Load(),
 		EarlyReleasedInputs:    e.metrics.earlyReleases.Load(),
+		Anticompactions:        e.metrics.anticompactions.Load(),
 	}
 	if m.BytesFlushed > 0 {
 		m.WriteAmplification = float64(m.BytesFlushed+m.BytesCompacted) / float64(m.BytesFlushed)

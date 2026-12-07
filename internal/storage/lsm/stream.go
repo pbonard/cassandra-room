@@ -35,11 +35,17 @@ func (t *Table) ExportRange(lower, upper []byte, fs vfs.FS, dir string) ([]strin
 	if t.dropped.Load() {
 		return nil, ErrUnknownTable
 	}
-	e := t.e
 	s := t.acquireState()
 	defer s.release()
-	files := slices.Clone(s.files)
-	slices.SortFunc(files, func(a, b *fileMeta) int { return bytes.Compare(a.smallest.UserKey, b.smallest.UserKey) })
+	return t.exportFiles(s.files, lower, upper, fs, dir)
+}
+
+// exportFiles writes the files' data in [lower, upper) to dir, for
+// ExportRange.
+func (t *Table) exportFiles(files []*fileMeta, lower, upper []byte, fs vfs.FS, dir string) ([]string, error) {
+	e := t.e
+	files = slices.Clone(files)
+	sortByStart(files)
 
 	var paths []string
 	fail := func(err error) ([]string, error) {
@@ -240,6 +246,11 @@ const maxLinkableSeq = 1 << 48
 // timestamp, like any other fragment, so importing the same data twice
 // changes nothing.
 func (t *Table) Import(fs vfs.FS, paths []string) error {
+	return t.importAs(fs, paths, repairStatus{})
+}
+
+// importAs imports files into the given repair set.
+func (t *Table) importAs(fs vfs.FS, paths []string, status repairStatus) error {
 	e := t.e
 	created := e.opts.Now().Unix()
 	var ext []*externalTable
@@ -305,6 +316,9 @@ func (t *Table) Import(fs vfs.FS, paths []string) error {
 	metas = append(metas, rewritten...)
 	if len(metas) == 0 {
 		return nil
+	}
+	for _, m := range metas {
+		m.repair = status
 	}
 	if err := syncDir(e.fs, t.dir); err != nil {
 		discard()

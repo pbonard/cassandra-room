@@ -70,6 +70,26 @@ type fileMeta struct {
 	// mode): the number of its first file, recorded in the manifest. Zero
 	// means the file's own number.
 	run uint64
+	// repair is the file's repair status (Cassandra's repairedAt and
+	// pendingRepair): unrepaired, repaired, or held by an incremental
+	// repair session. Recorded in the manifest; guarded by Engine.mu.
+	repair repairStatus
+}
+
+// repairStatus is the repair status of an sstable. The zero value is
+// unrepaired.
+type repairStatus struct {
+	// repairedAt is when the data was last repaired (Unix seconds), 0 if
+	// it was not.
+	repairedAt int64
+	// pending names the incremental repair session holding the file.
+	pending string
+}
+
+// repairMark sets the repair status of a file of the table.
+type repairMark struct {
+	num    uint64
+	status repairStatus
 }
 
 // unref drops a reference. The last one closes the file, and deletes it if
@@ -87,11 +107,14 @@ func (f *fileMeta) unref() {
 }
 
 // tableEdit is the part of a version edit that concerns one table. Fields
-// apply in this order: created, added, deleted, flushedSeq, dropped.
+// apply in this order: created, added, repair, deleted, flushedSeq,
+// dropped.
 type tableEdit struct {
-	id         TableID
-	created    bool
-	added      []*fileMeta
+	id      TableID
+	created bool
+	added   []*fileMeta
+	// repair sets the repair status of files, existing or just added.
+	repair     []repairMark
 	deleted    []uint64
 	flushedSeq uint64 // 0 = unchanged
 	dropped    bool
@@ -118,6 +141,7 @@ const (
 	tagFileStats2  = 10 // table, num, fileStats without minValueExpiry; follows the file's tagAddFile
 	tagFileRun     = 11 // table, num, run; follows the file's tagAddFile
 	tagFileStats3  = 12 // table, num, fileStats; follows the file's tagAddFile
+	tagFileRepair  = 13 // table, num, repairedAt, pending session; a file added or existing
 )
 
 var errCorruptManifest = errors.New("lsm: corrupt manifest")
@@ -154,6 +178,12 @@ func (e *versionEdit) encode() []byte {
 			if f.run != 0 && f.run != f.num {
 				put(tagFileRun, id, f.num, f.run)
 			}
+			if f.repair != (repairStatus{}) {
+				b = appendRepairMark(b, id, repairMark{f.num, f.repair})
+			}
+		}
+		for _, m := range t.repair {
+			b = appendRepairMark(b, id, m)
 		}
 		for _, num := range t.deleted {
 			put(tagDeleteFile, id, num)
@@ -166,6 +196,15 @@ func (e *versionEdit) encode() []byte {
 		}
 	}
 	return b
+}
+
+func appendRepairMark(b []byte, id uint64, m repairMark) []byte {
+	b = binary.AppendUvarint(b, tagFileRepair)
+	b = binary.AppendUvarint(b, id)
+	b = binary.AppendUvarint(b, m.num)
+	b = binary.AppendVarint(b, m.status.repairedAt)
+	b = binary.AppendUvarint(b, uint64(len(m.status.pending)))
+	return append(b, m.status.pending...)
 }
 
 func appendInternalKey(b []byte, k pebble.InternalKey) []byte {
@@ -250,6 +289,19 @@ func decodeVersionEdit(b []byte) (*versionEdit, error) {
 			f.smallest = readKey()
 			f.largest = readKey()
 			t.added = append(t.added, f)
+		case tagFileRepair:
+			t := tableEditFor(TableID(readNum()))
+			m := repairMark{num: readNum()}
+			m.status.repairedAt = readVarint()
+			n := readNum()
+			if err == nil && n > uint64(len(b)) {
+				err = errCorruptManifest
+			}
+			if err == nil {
+				m.status.pending = string(b[:n])
+				b = b[n:]
+				t.repair = append(t.repair, m)
+			}
 		case tagFileRun:
 			t := tableEditFor(TableID(readNum()))
 			num, run := readNum(), readNum()
@@ -333,6 +385,13 @@ func (s *manifestState) apply(e *versionEdit) error {
 		}
 		for _, f := range te.added {
 			t.files[f.num] = f
+		}
+		for _, m := range te.repair {
+			f, ok := t.files[m.num]
+			if !ok {
+				return fmt.Errorf("%w: repair status of unknown file %d", errCorruptManifest, m.num)
+			}
+			f.repair = m.status
 		}
 		for _, num := range te.deleted {
 			delete(t.files, num)
