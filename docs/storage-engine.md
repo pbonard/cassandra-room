@@ -298,6 +298,10 @@ cluster layer (choosing ranges, peers and transfers) is out of scope.
       set changes only through repair streams.
   - `PendingMerkleTree` hashes the pending set alone. `ExportPending` and
     `ImportPending` stream between pending sets.
+  - `SetMerkleTree` hashes the repaired or the unrepaired set alone (the
+    latter after a flush), for previews; deletions in unrepaired data are
+    kept in the hash under `OnlyPurgeRepairedTombstones`, as in
+    compaction.
   - `FinishRepair(session, repairedAt)` makes the set repaired (finalize).
     With 0 it makes it unrepaired again (a failed session). It waits for
     the compactions of the set.

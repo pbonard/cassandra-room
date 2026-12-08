@@ -97,14 +97,14 @@ type proxy struct {
 	// streamUsed is when each outbound stream session was last used.
 	streamMu   sync.Mutex
 	streamUsed map[string]time.Time
-	// repairUsed is when each incremental repair session this node takes
-	// part in was last used (see increpair.go).
-	repairMu   sync.Mutex
-	repairUsed map[string]time.Time
-	d          *DB
-	m          *cluster.Messaging
-	g          *cluster.Gossiper
-	cms        *cluster.CMS
+	// repairSessions are the incremental repair sessions this node takes
+	// part in, persisted (see increpair.go).
+	repairMu       sync.Mutex
+	repairSessions map[string]*repairSession
+	d              *DB
+	m              *cluster.Messaging
+	g              *cluster.Gossiper
+	cms            *cluster.CMS
 	// accord runs Accord transactions (transactional_mode tables).
 	accord *accord.Node
 	// accordJournal is closed after the node stops.
@@ -208,7 +208,6 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 		}
 	}
 	d.cleanStreaming()
-	d.releasePendingRepairs()
 	if len(d.local.Tokens) == 0 {
 		d.local.Tokens = cluster.RandomTokens(o.NumTokens)
 		d.ddlMu.Lock()
@@ -227,6 +226,10 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 	p := &proxy{d: d, m: m, opts: *o, self: m.Addr(), stopCh: make(chan struct{}), started: time.Now(), streamed: d.metrics.streamed}
 	if o.PreferLocal {
 		m.SetDialAddress(p.dialAddress)
+	}
+	if err := p.loadRepairSessions(); err != nil {
+		m.Close()
+		return err
 	}
 	m.Handle(cluster.VerbMutation, p.handleMutation)
 	m.Handle(cluster.VerbReadRow, p.handleReadRow)
@@ -308,8 +311,9 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 		p.stop()
 		return err
 	}
-	p.wg.Add(1)
+	p.wg.Add(2)
 	go p.background()
+	go p.repairJanitor()
 	return nil
 }
 
@@ -328,8 +332,10 @@ func (p *proxy) up(n *cluster.Node) bool {
 }
 
 // cmsMembers returns the metadata service's members.
-func (p *proxy) cmsMembers() []string {
-	s := p.d.schema.Load()
+func (p *proxy) cmsMembers() []string { return p.cmsMembersOf(p.d.schema.Load()) }
+
+// cmsMembersOf is cmsMembers of the metadata s.
+func (p *proxy) cmsMembersOf(s *Schema) []string {
 	m := s.CMS
 	if len(m) == 0 {
 		return p.initialCMS

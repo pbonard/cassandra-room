@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -388,14 +390,19 @@ func applyDelta(cur *Schema, value []byte) (*Schema, error) {
 // (cluster.Store).
 type metaStore struct{ p *proxy }
 
-func (m metaStore) Current() (int64, []byte, []string) {
+func (m metaStore) Current() (int64, []string) {
 	s := m.p.d.schema.Load()
-	return s.Epoch, metadataBytes(s), m.p.cmsMembers()
+	return s.Epoch, m.p.cmsMembersOf(s)
 }
 
-func (m metaStore) Contains(meta []byte, id string) (bool, error) {
-	_, ok, err := metadataInfo(meta, id)
-	return ok, err
+func (m metaStore) Metadata() (int64, []byte) {
+	s := m.p.d.schema.Load()
+	return s.Epoch, metadataBytes(s)
+}
+
+func (m metaStore) Contains(id string) (bool, error) {
+	s := m.p.d.schema.Load()
+	return slices.ContainsFunc(s.Log, func(e LogEntry) bool { return e.ID == id }), nil
 }
 
 func (m metaStore) Append(e cluster.Entry) error {
@@ -513,6 +520,154 @@ func (d *DB) replayMetadataLog() error {
 		if err := d.appendLocked(e); err != nil {
 			return fmt.Errorf("db: replaying the metadata log at epoch %d: %w", e.Epoch, err)
 		}
+	}
+	return nil
+}
+
+// diffSchemas returns the delta from the metadata prev to next, a clone of
+// prev a plan changed: the proposer's side of a change. Only what the plan
+// changed is encoded. An element is reused from prev's encoding when it is
+// unchanged: a table still the same object (changes replace tables, never
+// modify them: clone shares them), a keyspace, role or node equal to
+// prev's. next gets the elements, for its hash.
+func diffSchemas(prev, next *Schema) ([]byte, error) {
+	pe := prev.elements()
+	el := &metaElems{log: pe.log}
+	d := metadataDelta{Epoch: next.Epoch, NextStorageID: next.NextStorageID, CMS: next.CMS, CMSTarget: next.CMSTarget}
+	changed := map[string]map[string]json.RawMessage{}
+	put := func(c int, key string, reuse bool, encode func() ([]byte, error)) error {
+		if el.coll[c] == nil {
+			el.coll[c] = make(map[string]metaElem, len(pe.coll[c]))
+		}
+		if old, ok := pe.coll[c][key]; ok && reuse {
+			el.coll[c][key] = old
+			xorInto(&el.sum[c], old.sum)
+			return nil
+		}
+		raw, err := encode()
+		if err != nil {
+			return err
+		}
+		m := metaElem{raw: raw, sum: elemDigest(c, key, raw)}
+		el.coll[c][key] = m
+		xorInto(&el.sum[c], m.sum)
+		if old, ok := pe.coll[c][key]; !ok || !bytes.Equal(old.raw, raw) {
+			name := collNames[c]
+			if changed[name] == nil {
+				changed[name] = map[string]json.RawMessage{}
+			}
+			changed[name][key] = raw
+		}
+		return nil
+	}
+	for name, k := range next.Keyspaces {
+		if k.virtual {
+			continue
+		}
+		pk := prev.Keyspaces[name]
+		same := pk != nil && !pk.virtual && keyspaceDefEqual(pk, k)
+		if err := put(collKeyspaces, name, same, func() ([]byte, error) { return json.Marshal(k) }); err != nil {
+			return nil, err
+		}
+		for tn, t := range k.Tables {
+			same := pk != nil && pk.Tables[tn] == t
+			if err := put(collTables, name+"\x00"+tn, same, func() ([]byte, error) { return marshalTable(t) }); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for name, r := range next.Roles {
+		pr := prev.Roles[name]
+		same := pr != nil && reflect.DeepEqual(pr, r)
+		if err := put(collRoles, name, same, func() ([]byte, error) { return json.Marshal(r) }); err != nil {
+			return nil, err
+		}
+	}
+	for id, n := range next.Nodes {
+		pn := prev.Nodes[id]
+		same := pn != nil && reflect.DeepEqual(pn, n)
+		if err := put(collNodes, id, same, func() ([]byte, error) { return json.Marshal(n) }); err != nil {
+			return nil, err
+		}
+	}
+	// Removed elements.
+	for c := range pe.coll {
+		if el.coll[c] == nil {
+			el.coll[c] = map[string]metaElem{}
+		}
+		for k := range pe.coll[c] {
+			if _, ok := el.coll[c][k]; !ok {
+				name := collNames[c]
+				if changed[name] == nil {
+					changed[name] = map[string]json.RawMessage{}
+				}
+				changed[name][k] = json.RawMessage("null")
+			}
+		}
+	}
+	// The log: entries appended since prev, and those trimmed.
+	var last int64
+	if n := len(prev.Log); n > 0 {
+		last = prev.Log[n-1].Epoch
+	}
+	first := int64(math.MaxInt64)
+	if len(next.Log) > 0 {
+		first = next.Log[0].Epoch
+	}
+	for _, l := range next.Log {
+		if l.Epoch > last {
+			xorInto(&el.log, logDigest(l))
+		}
+	}
+	for _, l := range prev.Log {
+		if l.Epoch < first {
+			xorInto(&el.log, logDigest(l))
+		}
+	}
+	if len(next.Log) > 0 {
+		d.Log = next.Log[len(next.Log)-1]
+	}
+	if testCheckPlannedElems {
+		if err := checkElems(el, buildElems(next)); err != nil {
+			return nil, err
+		}
+	}
+	next.elems = el
+	d.Hash = metaHash(next)
+	if len(changed) > 0 {
+		d.Changes = changed
+	}
+	return json.Marshal(d)
+}
+
+// keyspaceDefEqual reports whether two keyspaces encode the same (their
+// tables aside).
+func keyspaceDefEqual(a, b *Keyspace) bool {
+	return a.Name == b.Name && maps.Equal(a.Replication, b.Replication) &&
+		a.DurableWrites == b.DurableWrites && reflect.DeepEqual(a.UserTypes, b.UserTypes)
+}
+
+// testCheckPlannedElems, in tests, checks every planned change against the
+// whole metadata encoded.
+var testCheckPlannedElems bool
+
+// checkElems reports how planned elements differ from those encoded.
+func checkElems(planned, full *metaElems) error {
+	for c := range full.coll {
+		if len(planned.coll[c]) != len(full.coll[c]) {
+			return fmt.Errorf("db: planned %s: %d elements, not %d", collNames[c], len(planned.coll[c]), len(full.coll[c]))
+		}
+		for k, m := range full.coll[c] {
+			if p, ok := planned.coll[c][k]; !ok || !bytes.Equal(p.raw, m.raw) {
+				return fmt.Errorf("db: planned %s %q differs from its encoding", collNames[c], k)
+			}
+		}
+		if planned.sum[c] != full.sum[c] {
+			return fmt.Errorf("db: planned %s sum differs", collNames[c])
+		}
+	}
+	if planned.log != full.log {
+		return errors.New("db: planned log digest differs")
 	}
 	return nil
 }

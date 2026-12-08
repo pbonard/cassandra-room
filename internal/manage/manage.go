@@ -178,6 +178,12 @@ type RepairRequest struct {
 	End      string `json:"end,omitempty"`
 	// Incremental repairs only the data no repair has covered yet.
 	Incremental bool `json:"incremental,omitempty"`
+	// Force runs an incremental repair with the replicas that are up; the
+	// data is then not marked repaired if one is down.
+	Force bool `json:"force,omitempty"`
+	// Preview compares the replicas' trees and streams nothing:
+	// "unrepaired", "repaired" or "all".
+	Preview string `json:"preview,omitempty"`
 }
 
 func (h *handler) repair(w http.ResponseWriter, r *http.Request) {
@@ -188,6 +194,28 @@ func (h *handler) repair(w http.ResponseWriter, r *http.Request) {
 	}
 	var st db.RepairStats
 	var err error
+	if req.Force || req.Preview != "" {
+		o := db.RepairOptions{Keyspace: req.Keyspace, Table: req.Table, Force: req.Force, Preview: req.Preview}
+		if req.Start != "" || req.End != "" {
+			start, err1 := strconv.ParseInt(req.Start, 10, 64)
+			end, err2 := strconv.ParseInt(req.End, 10, 64)
+			if err := errors.Join(err1, err2); err != nil {
+				writeError(w, http.StatusBadRequest, fmt.Errorf("bad range: %w", err))
+				return
+			}
+			o.Ranged, o.Start, o.End = true, start, end
+		} else if req.Table != "" {
+			writeError(w, http.StatusBadRequest, errors.New("a table repair needs a range"))
+			return
+		}
+		if req.Force && req.Preview == "" && !req.Incremental {
+			writeError(w, http.StatusBadRequest, errors.New("force applies to incremental repairs and previews"))
+			return
+		}
+		st, err = h.d.RepairIncrementalWith(o)
+		h.result(w, st, err)
+		return
+	}
 	if req.Start == "" && req.End == "" {
 		if req.Table != "" {
 			writeError(w, http.StatusBadRequest, errors.New("a table repair needs a range"))

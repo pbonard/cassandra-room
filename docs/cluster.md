@@ -101,8 +101,9 @@ is a linearized log of epochs**.
   CEP-21): the schema, the roles and the node directory (address, host id,
   native address, DC, rack, tokens, status) form the metadata, with an
   epoch. Every change (DDL, role changes, a node registering, joining or
-  leaving) is a transformation: the proposer plans it on a copy of the
-  current metadata and the **Cluster Metadata Service** chooses the entry
+  leaving) is a transformation: the proposer plans it on a copy of its
+  in-memory metadata at the slot's epoch (if that metadata is behind, it
+  catches up and plans again) and the **Cluster Metadata Service** chooses the entry
   of the next epoch by single-decree Paxos among its members (the seeds at
   first). The acceptors of epoch N+1 are the members recorded at epoch N,
   read together with it. Concurrent changes are serialized: a proposer
@@ -124,7 +125,11 @@ is a linearized log of epochs**.
   digests and of the retained log entries', so unchanged elements are
   neither encoded again nor decoded, and still count (one that differs
   from the proposer's is detected). The schema version is derived from
-  the same sums.
+  the same sums. The proposer builds the entry the same way: the
+  elements the change did not touch keep their encodings and digests
+  (tables the copy shares by pointer, keyspaces, roles and nodes that are
+  equal), so planning a change encodes only what it changes, not the
+  whole metadata.
   Each node logs an entry durably (`metadata-log.json`) before installing
   it and replays logged entries at startup, so a crash in between loses
   nothing. Installing creates storage for new tables and drops storage of
@@ -222,7 +227,7 @@ client certificates (`-admin-ca`):
 | `POST /api/v1/cleanup?keyspace=`, `/removenode?node=`, `/cms?members=` | as nodetool |
 | `POST /api/v1/cms?resume`, `?cancel`; `GET /api/v1/cms` | finish or give up the reconfiguration of the metadata service in progress; its members and target |
 | `POST /api/v1/cancel?node=` | give up the join (or replacement) of a node gone for good, or the leave of any node |
-| `POST /api/v1/repair` | `{"keyspace","table","start","end","incremental"}`: a token range (start, end], wrapping allowed, or the whole keyspace; with `incremental`, only data no repair has covered |
+| `POST /api/v1/repair` | `{"keyspace","table","start","end","incremental","force","preview"}`: a token range (start, end], wrapping allowed, or the whole keyspace; with `incremental`, only data no repair has covered; `force` repairs incrementally with the live replicas without marking data repaired; `preview` (`unrepaired`, `repaired`, `all`) only compares |
 | `GET /api/v1/repair?keyspace=` | each table's repaired, unrepaired and pending bytes on this node, and its percent repaired |
 | `POST /api/v1/snapshots`, `DELETE /api/v1/snapshots/{name}` | snapshot user keyspaces (returns each table's files), clear |
 | `POST /api/v1/import` | `{"keyspace","table","files"}`: load sstables into a table on this node |
@@ -318,12 +323,27 @@ container to set per-pod flags.
   takes a round trip, not a wait for request timeouts.
 - **Locked ranges** (TCM's LockedRanges): movements run together when
   they move disjoint ranges. Before a join, a replace, a decommission or
-  a removenode starts, every combination of the before and after states
-  of the movements in progress (at most 4 at once) is placed: the ranges
-  whose replicas, in some keyspace, can change with the new movement must
-  not be ones whose replicas can change with another (a leave can make a
-  range's replicas reach a node another movement adds, so the states are
-  combined, not checked one movement at a time). Each range then sees
+  a removenode starts, each movement's footprint is computed: the ranges
+  whose replicas, in some keyspace, can change at any step of any
+  combination of the movements in progress. A range's replicas are found
+  by walking the ring clockwise from its end until the replication is
+  met; the walk over the nodes certain to own their tokens throughout
+  (normal, not moving) goes at least as far as the walk at any
+  combination of steps, since movements only add nodes to it, and its
+  racks are counted over every node involved, so NTS's rack rule never
+  stops it short. A movement changes a range's replicas only if one of
+  its tokens lies within that walk. That bound alone overstates the
+  ranges (with NetworkTopologyStrategy, a node in the walk may be one the
+  rack rule skips), so the walk is then run over the bound's tokens for
+  each combination of the steps of the movements found in it, and a
+  movement keeps the range only if switching its own step changes the
+  replicas in one of them: the footprints are exact. Past 8 movements in
+  one range's walk, all of them keep it (safe, rarely reached). The
+  footprint of the new movement must not meet another's (a leave can
+  make a range's replicas reach a node another movement adds, which the
+  combinations cover); there is no limit on the number of movements at
+  once. A property test checks the footprints against every combination
+  of steps, both ways. Each range then sees
   the placements of one movement at every step. A movement streams only
   its own ranges, and its progress barriers wait only for its ranges'
   replicas. A joining or replacing node whose ranges are locked waits
@@ -347,26 +367,47 @@ container to set per-pod flags.
   rows); differing leaves are streamed both ways.
 - **Incremental repair** (`"incremental": true`; Cassandra 4's
   consistent incremental repair, `internal/db/increpair.go`). Every
-  replica of the coordinator's ranges must be up. A session runs in three
-  steps:
-  1. **Prepare.** Every replica anticompacts the unrepaired data of the
-     ranges it shares with the coordinator into the session's pending set.
+  replica of the coordinator's ranges must be up, unless forced. A session
+  runs in three steps:
+  1. **Prepare.** Every replica records the session, then anticompacts
+     the unrepaired data of the ranges it shares with the coordinator
+     into the session's pending set.
   2. **Validate and stream.** Trees of the pending sets alone are compared.
      Differing ranges stream between pending sets: first from every replica
      to the coordinator, then from the coordinator to every replica. Only
      those streams change a pending set, so afterwards every replica's set
      holds the same data.
   3. **Finalize.** Every replica first promises that it still holds the
-     session. Then every replica marks its pending set repaired at the
-     session's start. A finalize that fails is retried before the session
-     fails.
+     session. Once all have, the session is decided: every replica marks
+     its pending set repaired at the session's start. A replica the
+     finalize does not reach stays promised, and finalizes later (below).
 
-  If any step fails, the session fails: the pending sets go back to
-  unrepaired data, for a later session. A replica also releases the
-  sessions it holds when it restarts, and those unused for an hour. Later
-  sessions validate and stream only data written since; repaired data is
-  never compared again. The response reports the session and the bytes
-  validated. The table option `only_purge_repaired_tombstones` (in
+  If a step before the promises fails, the session fails: the pending
+  sets go back to unrepaired data, for a later session. Each replica
+  persists its sessions' states (`repair-sessions.json`) before acting on
+  them, so sessions survive restarts and the loss of their coordinator.
+  At startup a replica fails the sessions it had only prepared and keeps
+  the promised ones. A janitor, every minute, fails prepared sessions
+  whose coordinator has been down for a minute or that idle for an hour,
+  and resolves promised sessions left unfinalized by asking the other
+  participants (Cassandra's LocalSessions): one finalized finalizes it,
+  one failed or that lost the session fails it, all promised finalizes it
+  (the coordinator had decided so), and otherwise it waits. Ended sessions
+  are remembered for a day to answer those questions. Later sessions
+  validate and stream only data written since; repaired data is never
+  compared again. The response reports the session, the bytes validated,
+  whether the data was marked repaired, and the replicas the finalize did
+  not reach.
+  - **Force** (`"force": true`, nodetool repair `--force`): the replicas
+    that are down are left out and reported. The live replicas
+    synchronize, but the session then fails instead of finalizing, so
+    nothing is marked repaired: the replicas left out may lack the data.
+  - **Preview** (`"preview": "unrepaired" | "repaired" | "all"`, nodetool
+    repair `--preview`, `--validate`): the live replicas' trees of their
+    unrepaired data (flushed first), their repaired data, or all of it are
+    compared and nothing is streamed; the response counts the ranges that
+    differ. Repaired data should always agree: its differences count in
+    `cassandra_room_repaired_data_mismatches_total`. The table option `only_purge_repaired_tombstones` (in
   `compaction`) keeps deletions until they are repaired.
 - **Cleanup** (`POST /api/v1/cleanup?keyspace=`): rewrites the tables without the rows of ranges this node no longer replicates, as
   nodetool cleanup does after nodes join; refused while nodes are joining
@@ -426,19 +467,13 @@ container to set per-pod flags.
 
 ## Not done
 
-- Metadata: the proposer still encodes the whole metadata to plan a
-  change (once per change, on one node; the nodes applying it do not).
-- Range movements: locked ranges are computed from the nodes' states
-  (every combination of the movements in progress), not from placement
-  deltas recorded with each movement as TCM does; hence the bound of 4
-  movements at once.
-- Incremental repair:
-  - Sessions are not recorded: a coordinator that dies leaves its replicas
-    holding pending sets until they restart or the session idles out.
-  - It is refused while a replica is down: there is no `--force` that
-    repairs with the live replicas only.
-  - Previews (`nodetool repair --preview`) and the check that repaired
-    sets agree are not done.
+- Range movements: footprints are computed from the nodes' states when a
+  movement starts, not recorded with each movement as TCM's placement
+  deltas are; with more than 8 movements in one range's replica walk,
+  they fall back to an upper bound.
+- Incremental repair: a participant that loses its disk loses its
+  sessions' records; its peers then fail a session still promised, even
+  if another participant finalized it (the data is repaired again later).
 
 ## Tests
 
@@ -458,16 +493,25 @@ bootstrap streaming, repair of divergent replicas and decommission.
 - Diverged replicas end up equal and wholly repaired.
 - A session with nothing new validates nothing, and the next one validates
   only new data.
-- A session needs every replica up.
+- A session needs every replica up, unless forced: a forced session
+  synchronizes the live replicas without marking their data repaired.
 - A failed session gives its data back.
-- A restarted replica releases the sessions it held.
+- A restarted replica releases the sessions it had only prepared, and
+  keeps the promised ones, which it then finalizes from a peer that
+  finalized; all-promised sessions finalize, and a prepared session left
+  by its coordinator fails, failing the promised ones with it.
+- Previews compare the unrepaired, repaired or all data without
+  streaming, and catch repaired data that differs.
 `internal/cluster/placements_test.go` checks that quorum reads and writes
 intersect at every pair of neighbouring steps of a join, a leave and a
 replace, and fail to when a step is skipped;
 `internal/db/transitions_test.go` checks the steps' commits, that the
 barrier waits for the nodes, and that a second movement of the same
 ranges waits or is refused; `internal/db/movement_test.go` checks which
-movements conflict (directly, and through one another), a decommission
+movements conflict (directly, and through one another), that the
+footprints equal those of every combination of steps on random rings,
+that a join the rack rule skips does not conflict with a leave whose
+walk crosses it, a decommission
 running to its end while a node joins elsewhere, and cancelling a leave
 from LEAVING and MID_LEAVE; `internal/db/cancel_test.go` checks cancelling a dead joiner from
 JOINING and MID_JOIN (removenode refuses it; another node joins after),

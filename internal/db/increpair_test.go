@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/datastax/go-cassandra-native-protocol/message"
+	"github.com/pbonard/cassandra-room/internal/storage/lsm"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -167,4 +169,197 @@ func TestClusterIncrementalRepairFailure(t *testing.T) {
 	for n := range c.nodes {
 		require.Equal(t, 100.0, kvStatus(t, c.nodes[n]).PercentRepaired, "node %d", n)
 	}
+}
+
+// TestClusterIncrementalRepairForce repairs with a replica down: the live
+// replicas synchronize, but the data is not marked repaired.
+func TestClusterIncrementalRepairForce(t *testing.T) {
+	c := newTestCluster(t, 3)
+	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
+	c.ok(0, quorum, "CREATE TABLE ks.kv (k int PRIMARY KEY, v text)")
+	time.Sleep(200 * time.Millisecond)
+	for i := 0; i < 50; i++ {
+		c.ok(0, all, "INSERT INTO ks.kv (k, v) VALUES (?, ?)", i, fmt.Sprint("v", i))
+	}
+	c.writeOnly(1, "UPDATE ks.kv SET v = 'one' WHERE k = 1")
+	c.stop(2)
+	require.Eventually(t, func() bool { return !c.nodes[0].proxy.g.IsAlive(c.addrs[2]) }, 10*time.Second, 20*time.Millisecond)
+
+	_, err := c.nodes[0].RepairIncremental("ks")
+	require.ErrorContains(t, err, "needs every replica up")
+	st, err := c.nodes[0].RepairIncrementalWith(RepairOptions{Keyspace: "ks", Force: true})
+	require.NoError(t, err)
+	require.Equal(t, []string{c.addrs[2]}, st.Skipped)
+	require.False(t, st.Repaired)
+	require.Positive(t, st.Mismatches)
+	for _, n := range []int{0, 1} {
+		require.Equal(t, "one", c.localValue(n, "SELECT v FROM ks.kv WHERE k = 1"), "node %d", n)
+		s := kvStatus(t, c.nodes[n])
+		require.Zero(t, s.PendingBytes, "node %d", n)
+		require.Zero(t, s.RepairedBytes, "node %d: not promoted", n)
+	}
+}
+
+// TestClusterRepairPreview compares replicas without streaming: their
+// unrepaired data, their repaired data, or all of it.
+func TestClusterRepairPreview(t *testing.T) {
+	c := newTestCluster(t, 3)
+	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
+	c.ok(0, quorum, "CREATE TABLE ks.kv (k int PRIMARY KEY, v text)")
+	time.Sleep(200 * time.Millisecond)
+	for i := 0; i < 50; i++ {
+		c.ok(0, all, "INSERT INTO ks.kv (k, v) VALUES (?, ?)", i, fmt.Sprint("v", i))
+	}
+	c.writeOnly(1, "UPDATE ks.kv SET v = 'one' WHERE k = 1")
+	preview := func(kind string) RepairStats {
+		t.Helper()
+		st, err := c.nodes[0].RepairIncrementalWith(RepairOptions{Keyspace: "ks", Preview: kind})
+		require.NoError(t, err)
+		require.Equal(t, kind, st.Preview)
+		require.Zero(t, st.Streamed)
+		require.Empty(t, st.Session)
+		return st
+	}
+	require.Positive(t, preview(PreviewUnrepaired).Mismatches)
+	require.Positive(t, preview(PreviewAll).Mismatches)
+	require.Zero(t, preview(PreviewRepaired).Mismatches)
+	require.Equal(t, "v1", c.localValue(0, "SELECT v FROM ks.kv WHERE k = 1"), "a preview streams nothing")
+
+	_, err := c.nodes[0].RepairIncremental("ks")
+	require.NoError(t, err)
+	require.Zero(t, preview(PreviewUnrepaired).Mismatches)
+	require.Zero(t, preview(PreviewRepaired).Mismatches)
+	require.Zero(t, preview(PreviewAll).Mismatches)
+
+	// Repaired data only one replica has: the repaired sets disagree.
+	c.writeOnly(2, "UPDATE ks.kv SET v = 'two' WHERE k = 2")
+	lt, err := c.nodes[2].engine.Table(c.nodes[2].schema.Load().Keyspaces["ks"].Tables["kv"].Storage)
+	require.NoError(t, err)
+	_, err = lt.PrepareRepair("0abc", []lsm.TokenRange{lsm.FullRing})
+	require.NoError(t, err)
+	_, err = lt.FinishRepair("0abc", time.Now().Unix())
+	require.NoError(t, err)
+	before := repairedMismatches(c.nodes[0])
+	require.Positive(t, preview(PreviewRepaired).Mismatches)
+	require.Zero(t, preview(PreviewUnrepaired).Mismatches)
+	require.Greater(t, repairedMismatches(c.nodes[0]), before)
+
+	_, err = c.nodes[0].RepairIncrementalWith(RepairOptions{Keyspace: "ks", Preview: "bogus"})
+	require.Error(t, err)
+}
+
+// TestClusterIncrementalRepairSessionsSurvive loses the coordinator of
+// sessions at each step: the participants persist their sessions across
+// restarts and settle them from each other's states.
+func TestClusterIncrementalRepairSessionsSurvive(t *testing.T) {
+	c := newTestCluster(t, 3)
+	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
+	c.ok(0, quorum, "CREATE TABLE ks.kv (k int PRIMARY KEY, v text)")
+	time.Sleep(200 * time.Millisecond)
+	for i := 0; i < 50; i++ {
+		c.ok(0, all, "INSERT INTO ks.kv (k, v) VALUES (?, ?)", i, fmt.Sprint("v", i))
+	}
+	storage := c.nodes[0].schema.Load().Keyspaces["ks"].Tables["kv"].Storage
+	// Sessions run by hand from node 0, which then "dies": nodes 1 and 2
+	// take part.
+	parts := []string{c.addrs[1], c.addrs[2]}
+	step := func(n int, r treeRequest) error {
+		t.Helper()
+		r.Session = "5e55"
+		if r.Op == "prepare" {
+			r.Coordinator, r.Participants = c.addrs[0], parts
+			r.Tables = []repairTableSpec{{Table: uint64(storage), Ranges: tokenRangesOf(-1<<63, 1<<63-1)}}
+		}
+		_, err := c.nodes[0].proxy.repairStep(c.addrs[n], r)
+		return err
+	}
+	resolve := func(n int) { c.nodes[n].proxy.resolveRepairs(time.Now().Add(2 * repairSessionIdle)) }
+	state := func(n int) string {
+		res, err := c.nodes[0].proxy.repairStep(c.addrs[n], treeRequest{Op: "status", Session: "5e55"})
+		require.NoError(t, err)
+		return res.State
+	}
+	at := time.Now().Unix()
+	for _, n := range []int{1, 2} {
+		require.NoError(t, step(n, treeRequest{Op: "prepare"}))
+		require.NoError(t, step(n, treeRequest{Op: "promise", RepairedAt: at}))
+	}
+	require.NoError(t, step(1, treeRequest{Op: "finalize", RepairedAt: at}))
+	require.Error(t, step(1, treeRequest{Op: "finalize"}), "a finalize needs a time")
+
+	// Node 2 restarts promised: it keeps its pending set, then finalizes
+	// as node 1 did.
+	c.stop(2)
+	c.start(2)
+	c.waitConverged()
+	require.Positive(t, kvStatus(t, c.nodes[2]).PendingBytes, "a promised session survives a restart")
+	require.Equal(t, sessionPromised, state(2))
+	resolve(2)
+	require.Equal(t, sessionFinalized, state(2))
+	s := kvStatus(t, c.nodes[2])
+	require.Zero(t, s.PendingBytes)
+	require.Equal(t, 100.0, s.PercentRepaired)
+	require.Equal(t, at, s.OldestRepairedAt)
+
+	// All promised, none finalized: the janitors finalize.
+	c.ok(0, all, "INSERT INTO ks.kv (k, v) VALUES (100, 'x')")
+	for _, n := range []int{1, 2} {
+		require.NoError(t, c.nodes[0].proxy.repairStepAs(c.addrs[n], "5e56", parts, at+1))
+	}
+	resolve(1)
+	require.Equal(t, sessionFinalized, stateOf(t, c, 1, "5e56"))
+	require.Equal(t, sessionPromised, stateOf(t, c, 2, "5e56"))
+	resolve(2)
+	require.Equal(t, sessionFinalized, stateOf(t, c, 2, "5e56"))
+
+	// Prepared only, coordinator gone: failed, and a failed peer fails a
+	// promised one.
+	c.ok(0, all, "INSERT INTO ks.kv (k, v) VALUES (101, 'x')")
+	for _, n := range []int{1, 2} {
+		_, err := c.nodes[0].proxy.repairStep(c.addrs[n], treeRequest{Op: "prepare", Session: "5e57", Coordinator: c.addrs[0], Participants: parts,
+			Tables: []repairTableSpec{{Table: uint64(storage), Ranges: tokenRangesOf(-1<<63, 1<<63-1)}}})
+		require.NoError(t, err)
+	}
+	_, err := c.nodes[0].proxy.repairStep(c.addrs[1], treeRequest{Op: "promise", Session: "5e57", RepairedAt: at + 2})
+	require.NoError(t, err)
+	resolve(1)
+	require.Equal(t, sessionPromised, stateOf(t, c, 1, "5e57"), "waits for the prepared peer")
+	resolve(2)
+	require.Equal(t, sessionFailed, stateOf(t, c, 2, "5e57"), "idle")
+	resolve(1)
+	require.Equal(t, sessionFailed, stateOf(t, c, 1, "5e57"))
+	for _, n := range []int{1, 2} {
+		s := kvStatus(t, c.nodes[n])
+		require.Zero(t, s.PendingBytes, "node %d", n)
+		require.Positive(t, s.UnrepairedBytes, "node %d", n)
+	}
+	// A failed session cannot be finalized.
+	_, err = c.nodes[0].proxy.repairStep(c.addrs[1], treeRequest{Op: "finalize", Session: "5e57", RepairedAt: at})
+	require.ErrorContains(t, err, "unknown incremental repair session")
+}
+
+// repairStepAs prepares and promises a session on a node.
+func (p *proxy) repairStepAs(addr, session string, parts []string, at int64) error {
+	var specs []repairTableSpec
+	for _, t := range p.d.userTables() {
+		specs = append(specs, repairTableSpec{Table: uint64(t.Storage), Ranges: tokenRangesOf(-1<<63, 1<<63-1)})
+	}
+	if _, err := p.repairStep(addr, treeRequest{Op: "prepare", Session: session, Coordinator: p.self, Participants: parts, Tables: specs}); err != nil {
+		return err
+	}
+	_, err := p.repairStep(addr, treeRequest{Op: "promise", Session: session, RepairedAt: at})
+	return err
+}
+
+func stateOf(t *testing.T, c *testCluster, n int, session string) string {
+	t.Helper()
+	res, err := c.nodes[0].proxy.repairStep(c.addrs[n], treeRequest{Op: "status", Session: session})
+	require.NoError(t, err)
+	return res.State
+}
+
+func repairedMismatches(d *DB) float64 {
+	var m dto.Metric
+	_ = d.metrics.repairedMismatches.Write(&m)
+	return m.GetCounter().GetValue()
 }

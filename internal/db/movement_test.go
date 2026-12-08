@@ -2,6 +2,7 @@ package db
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"testing"
 	"time"
@@ -42,8 +43,7 @@ func TestMovementConflicts(t *testing.T) {
 	s := withLeaving(withJoining(movementSchema(6, 1), "j", 50), "n3")
 	require.NoError(t, movementConflict(s, "j"))
 	require.NoError(t, movementConflict(s, "n3"))
-	byNode, ok := movementRanges(s)
-	require.True(t, ok)
+	byNode := movementRanges(s)
 	require.Equal(t, map[int64]bool{50: true}, byNode["j"]["ks"])
 	require.Equal(t, map[int64]bool{300: true}, byNode["n3"]["ks"])
 
@@ -67,17 +67,187 @@ func TestMovementConflicts(t *testing.T) {
 	// A replacement moves the ranges of the node it replaces.
 	s = movementSchema(10, 1)
 	s.Nodes["r"] = &cluster.Node{Addr: "r", HostID: "r", Status: cluster.StatusJoining, Replaces: "n5", DataCenter: "dc1", Rack: "r1", Tokens: []int64{500}}
-	byNode, _ = movementRanges(s)
+	byNode = movementRanges(s)
 	require.Equal(t, map[int64]bool{500: true}, byNode["r"]["ks"])
 	require.NoError(t, movementConflict(withLeaving(s.clone(), "n6"), "n6"), "(500, 600] goes to n7 either way")
 	require.ErrorIs(t, movementConflict(withLeaving(s.clone(), "n4"), "n4"), errRangeMovement, "(300, 400] goes to the node of token 500: replaced or replacing")
 
-	// At most maxMovements at once.
-	s = movementSchema(20, 1)
-	for i := range maxMovements + 1 {
-		withLeaving(s, fmt.Sprint("n", 2*i+1))
+	// Any number of disjoint movements at once.
+	s = movementSchema(40, 1)
+	for i := range 12 {
+		withLeaving(s, fmt.Sprint("n", 3*i+1))
+		withJoining(s, fmt.Sprint("j", i), int64(3*i+2)*100+50)
 	}
-	require.ErrorIs(t, movementConflict(s, "n1"), errRangeMovement)
+	for id := range movementRanges(s) {
+		require.NoError(t, movementConflict(s, id), id)
+	}
+}
+
+// TestMovementRangesCoverEveryStep checks movementRanges against every
+// combination of the movements' steps, on random rings: a range is among
+// a movement's exactly when one of its steps changes the range's replicas
+// (the other movements at any step).
+func TestMovementRangesCoverEveryStep(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(1, 2))
+	repls := []map[string]string{
+		{"class": "SimpleStrategy", "replication_factor": "1"},
+		{"class": "SimpleStrategy", "replication_factor": "2"},
+		{"class": "SimpleStrategy", "replication_factor": "3"},
+		{"class": "NetworkTopologyStrategy", "dc1": "2", "dc2": "1"},
+		{"class": "NetworkTopologyStrategy", "dc1": "3"},
+	}
+	for iter := 0; iter < 1000; iter++ {
+		s := &Schema{Nodes: map[string]*cluster.Node{}, Keyspaces: map[string]*Keyspace{}}
+		for i, r := range repls {
+			name := fmt.Sprint("ks", i)
+			s.Keyspaces[name] = &Keyspace{Name: name, Replication: r}
+		}
+		used := map[int64]bool{}
+		token := func() int64 {
+			for {
+				t := rnd.Int64N(1000)
+				if !used[t] {
+					used[t] = true
+					return t
+				}
+			}
+		}
+		count := 4 + rnd.IntN(6)
+		for i := range count {
+			id := fmt.Sprint("n", i)
+			n := &cluster.Node{Addr: id, HostID: id, Status: cluster.StatusNormal,
+				DataCenter: fmt.Sprint("dc", 1+rnd.IntN(2)), Rack: fmt.Sprint("r", rnd.IntN(3))}
+			for range 1 + rnd.IntN(3) {
+				n.Tokens = append(n.Tokens, token())
+			}
+			slices.Sort(n.Tokens)
+			s.Nodes[id] = n
+		}
+		// Up to 6 movements: joins (some replacing), leaves.
+		for m := range 1 + rnd.IntN(6) {
+			switch rnd.IntN(3) {
+			case 0:
+				id := fmt.Sprint("j", m)
+				n := &cluster.Node{Addr: id, HostID: id, Status: cluster.StatusJoining,
+					DataCenter: fmt.Sprint("dc", 1+rnd.IntN(2)), Rack: fmt.Sprint("r", rnd.IntN(4)), Tokens: []int64{token()}}
+				s.Nodes[id] = n
+			case 1:
+				id := fmt.Sprint("n", rnd.IntN(count))
+				// Not one being replaced: the replacement owns its tokens.
+				if s.Nodes[id].Status == cluster.StatusNormal && !slices.ContainsFunc(nodeList(s), func(n cluster.Node) bool { return n.Replaces == id }) {
+					s.Nodes[id].Status = cluster.StatusLeaving
+				}
+			case 2:
+				r := s.Nodes[fmt.Sprint("n", rnd.IntN(count))]
+				if r.Status != cluster.StatusNormal || slices.ContainsFunc(nodeList(s), func(n cluster.Node) bool { return n.Replaces == r.HostID }) {
+					continue
+				}
+				id := fmt.Sprint("x", m)
+				rack := r.Rack
+				if rnd.IntN(2) == 0 {
+					rack = "r9"
+				}
+				s.Nodes[id] = &cluster.Node{Addr: id, HostID: id, Status: cluster.StatusJoining, Replaces: r.HostID,
+					DataCenter: r.DataCenter, Rack: rack, Tokens: slices.Clone(r.Tokens)}
+			}
+		}
+		got := movementRanges(s)
+		want := bruteForceMovementRanges(s)
+		for id, ks := range want {
+			for name, toks := range ks {
+				for tok := range toks {
+					require.True(t, got[id][name][tok], "iteration %d: %s moves the range ending at %d of %s (%v)", iter, id, tok, name, s.Keyspaces[name].Replication)
+				}
+			}
+		}
+		// And no more: a range is locked only if the movement does
+		// change its replicas at some step.
+		for id, ks := range got {
+			for name, toks := range ks {
+				for tok := range toks {
+					require.True(t, want[id][name][tok], "iteration %d: %s does not move the range ending at %d of %s (%v)", iter, id, tok, name, s.Keyspaces[name].Replication)
+				}
+			}
+		}
+	}
+}
+
+// bruteForceMovementRanges is movementRanges by placing every combination
+// of the movements' steps.
+func bruteForceMovementRanges(s *Schema) map[string]map[string]map[int64]bool {
+	var moving []*cluster.Node
+	replaced := map[string]bool{}
+	for _, n := range s.Nodes {
+		if cluster.Moving(n.Status) {
+			moving = append(moving, n)
+			if n.Replaces != "" {
+				replaced[n.Replaces] = true
+			}
+		}
+	}
+	normal := func(m *cluster.Node) cluster.Node {
+		c := *m
+		c.Status = cluster.StatusNormal
+		return c
+	}
+	var base []cluster.Node
+	var tokens []int64
+	for _, n := range s.Nodes {
+		tokens = append(tokens, n.Tokens...)
+		if n.Status == cluster.StatusNormal && !replaced[n.HostID] {
+			base = append(base, *n)
+		}
+	}
+	slices.Sort(tokens)
+	tokens = slices.Compact(tokens)
+	states := make([][2][]cluster.Node, len(moving))
+	for i, n := range moving {
+		switch n.Status {
+		case cluster.StatusJoining, cluster.StatusMidJoin:
+			if r := s.Nodes[n.Replaces]; r != nil {
+				states[i][0] = []cluster.Node{normal(r)}
+			}
+			states[i][1] = []cluster.Node{normal(n)}
+		default:
+			states[i][0] = []cluster.Node{normal(n)}
+		}
+	}
+	rings := make([]*cluster.Ring, 1<<len(moving))
+	for combo := range rings {
+		nodes := slices.Clone(base)
+		for i := range moving {
+			nodes = append(nodes, states[i][combo>>i&1]...)
+		}
+		rings[combo] = cluster.NewRing(nodes)
+	}
+	hosts := func(ns []*cluster.Node) string {
+		var ids []string
+		for _, n := range ns {
+			ids = append(ids, n.HostID)
+		}
+		slices.Sort(ids)
+		return fmt.Sprint(ids)
+	}
+	out := map[string]map[string]map[int64]bool{}
+	for name, k := range s.Keyspaces {
+		for _, tok := range tokens {
+			for i, n := range moving {
+				for combo := range rings {
+					if combo>>i&1 == 0 && hosts(rings[combo].Replicas(k.Replication, tok)) != hosts(rings[combo|1<<i].Replicas(k.Replication, tok)) {
+						if out[n.HostID] == nil {
+							out[n.HostID] = map[string]map[int64]bool{}
+						}
+						if out[n.HostID][name] == nil {
+							out[n.HostID][name] = map[int64]bool{}
+						}
+						out[n.HostID][name][tok] = true
+						break
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 // pickDisjointJoin returns a token for a node joining c's ring that moves
@@ -221,4 +391,33 @@ func TestClusterCancelLeave(t *testing.T) {
 	c.nodes, c.addrs, c.fs = c.nodes[:leaving], c.addrs[:leaving], c.fs[:leaving]
 	require.Eventually(t, func() bool { return len(c.nodes[1].proxy.ring.Load().Nodes()) == 2 }, 5*time.Second, 10*time.Millisecond)
 	c.checkReplicas(250)
+}
+
+// TestMovementNTSRackSkipNoConflict checks that a movement that only adds
+// a node the rack rule skips locks nothing: n0 leaves, and a node joins
+// at 150 on r1, right after n1 on r1. The ranges n0's leave moves reach
+// n1 and n2 (r1, r2) before 150 matters: the joiner is skipped, its rack
+// being used, so the two run together. The walk bound alone (n1, then
+// 150, then n2) took them to conflict.
+func TestMovementNTSRackSkipNoConflict(t *testing.T) {
+	build := func(joinAt int64, rack string) *Schema {
+		s := &Schema{Nodes: map[string]*cluster.Node{}, Keyspaces: map[string]*Keyspace{
+			"ks": {Name: "ks", Replication: map[string]string{"class": "NetworkTopologyStrategy", "dc1": "2"}}}}
+		for i, r := range []string{"r0", "r1", "r2", "r0", "r1", "r2"} {
+			id := fmt.Sprint("n", i)
+			s.Nodes[id] = &cluster.Node{Addr: id, HostID: id, Status: cluster.StatusNormal, DataCenter: "dc1", Rack: r, Tokens: []int64{int64(i * 100)}}
+		}
+		s.Nodes["n0"].Status = cluster.StatusLeaving
+		s.Nodes["j"] = &cluster.Node{Addr: "j", HostID: "j", Status: cluster.StatusJoining, DataCenter: "dc1", Rack: rack, Tokens: []int64{joinAt}}
+		return s
+	}
+	require.NoError(t, movementConflict(build(150, "r1"), "j"))
+	// At 50 the joiner is the first replica of n0's next range: a real
+	// conflict.
+	require.ErrorIs(t, movementConflict(build(50, "r1"), "j"), errRangeMovement)
+
+	// Without the exact search, the bound alone conflicts.
+	defer func(l int) { exactSearchLimit = l }(exactSearchLimit)
+	exactSearchLimit = 0
+	require.ErrorIs(t, movementConflict(build(150, "r1"), "j"), errRangeMovement)
 }

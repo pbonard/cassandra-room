@@ -412,13 +412,24 @@ func (t *Table) pendingState(session string) (*readState, error) {
 	if session == "" {
 		return nil, ErrRepairSession
 	}
+	return t.setState(func(f *fileMeta) bool { return f.repair.pending == session })
+}
+
+// setState returns a read state of the sstables in selects.
+func (t *Table) setState(in func(*fileMeta) bool) (*readState, error) {
 	e := t.e
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if t.dropped.Load() {
 		return nil, ErrUnknownTable
 	}
-	s := &readState{files: t.pendingFilesLocked(session)}
+	var files []*fileMeta
+	for _, f := range t.files {
+		if in(f) {
+			files = append(files, f)
+		}
+	}
+	s := &readState{files: files}
 	slices.SortStableFunc(s.files, func(a, b *fileMeta) int { return cmp.Compare(b.maxTS, a.maxTS) })
 	for _, f := range s.files {
 		f.refs.Add(1)
@@ -449,6 +460,51 @@ func (t *Table) PendingMerkleTree(session string, r TokenRange, depth int) (*Mer
 	}
 	defer it.Close()
 	return t.merkleTree(it, r, depth, !t.o().OnlyPurgeRepairedTombstones, part)
+}
+
+// Repair sets SetMerkleTree validates.
+const (
+	SetRepaired   = "repaired"
+	SetUnrepaired = "unrepaired"
+)
+
+// SetMerkleTree computes the tree of the table's repaired or unrepaired
+// set alone in r (Cassandra's preview repair): replicas whose repaired
+// sets differ in r have lost or corrupted repaired data, or were repaired
+// inconsistently.
+func (t *Table) SetMerkleTree(set string, r TokenRange, depth int) (*MerkleTree, error) {
+	if err := checkTreeArgs(r, depth); err != nil {
+		return nil, err
+	}
+	var in func(*fileMeta) bool
+	switch set {
+	case SetRepaired:
+		in = func(f *fileMeta) bool { return f.repair.repaired() }
+	case SetUnrepaired:
+		// Writes in memtables are unrepaired: flushed first, as a
+		// validation does.
+		if err := t.Flush(); err != nil {
+			return nil, err
+		}
+		in = func(f *fileMeta) bool { return f.repair.pending == "" && f.repair.repairedAt == 0 }
+	default:
+		return nil, fmt.Errorf("lsm: unknown repair set %q", set)
+	}
+	s, err := t.setState(in)
+	if err != nil {
+		return nil, err
+	}
+	part := map[uint64]bool{}
+	for _, f := range s.files {
+		part[f.num] = true
+	}
+	lower, upper := r.Bounds()
+	it, err := t.newIterFromState(s, 0, lower, upper)
+	if err != nil {
+		return nil, err
+	}
+	defer it.Close()
+	return t.merkleTree(it, r, depth, set == SetRepaired || !t.o().OnlyPurgeRepairedTombstones, part)
 }
 
 // ExportPending is ExportRange of the session's pending set: what an

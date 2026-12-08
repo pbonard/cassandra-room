@@ -222,55 +222,89 @@ func (r *Ring) Replicas(replication map[string]string, t int64) []*Node {
 	if len(r.tokens) == 0 {
 		return nil
 	}
+	var racks map[string]map[string]bool
+	if strings.HasSuffix(replication["class"], "NetworkTopologyStrategy") {
+		// Racks of the nodes that own tokens: a rack whose nodes own none
+		// is never reached, and waiting for it would keep the skipped
+		// nodes out.
+		racks = map[string]map[string]bool{}
+		for _, n := range r.owner {
+			if racks[n.DataCenter] == nil {
+				racks[n.DataCenter] = map[string]bool{}
+			}
+			racks[n.DataCenter][n.Rack] = true
+		}
+	}
+	start := r.firstIndex(t)
+	return SelectReplicas(replication, racks, func(yield func(*Node) bool) {
+		for i := range r.tokens {
+			if !yield(r.owner[r.tokens[(start+i)%len(r.tokens)]]) {
+				return
+			}
+		}
+	})
+}
+
+// SelectReplicas picks the replicas of a range from the owners of the
+// tokens its replica walk visits, in ring order from the range's own
+// (owners may repeat a node): the first replication_factor nodes, or with
+// NetworkTopologyStrategy, per data center, nodes on racks not used yet,
+// then the skipped nodes, racks being those of the nodes owning tokens.
+// It stops reading owners once the replicas are complete.
+func SelectReplicas(replication map[string]string, racks map[string]map[string]bool, owners func(yield func(*Node) bool)) []*Node {
 	class := replication["class"]
 	switch {
 	case strings.HasSuffix(class, "NetworkTopologyStrategy"):
-		return r.ntsReplicas(replication, t)
+		return ntsSelect(replication, racks, owners)
 	case strings.HasSuffix(class, "LocalStrategy"):
 		return nil
 	}
 	rf, _ := strconv.Atoi(replication["replication_factor"])
 	var out []*Node
+	if rf <= 0 {
+		return out
+	}
 	seen := map[string]bool{}
-	start := r.firstIndex(t)
-	for i := 0; i < len(r.tokens) && len(out) < rf; i++ {
-		n := r.owner[r.tokens[(start+i)%len(r.tokens)]]
+	for n := range owners {
 		if !seen[n.Addr] {
 			seen[n.Addr] = true
 			out = append(out, n)
+			if len(out) == rf {
+				break
+			}
 		}
 	}
 	return out
 }
 
-// ntsReplicas is NetworkTopologyStrategy: per data center, walk the ring
+// ntsSelect is NetworkTopologyStrategy: per data center, walk the ring
 // taking nodes on racks not used yet, then the skipped nodes.
-func (r *Ring) ntsReplicas(replication map[string]string, t int64) []*Node {
+func ntsSelect(replication map[string]string, racks map[string]map[string]bool, owners func(yield func(*Node) bool)) []*Node {
 	want := map[string]int{}
+	pending := 0
 	for dc, v := range replication {
 		if dc == "class" {
 			continue
 		}
-		n, _ := strconv.Atoi(v)
-		want[dc] = n
-	}
-	// Racks of the nodes that own tokens: a rack whose nodes own none is
-	// never reached, and waiting for it would keep the skipped nodes out.
-	racks := map[string]map[string]bool{}
-	for _, n := range r.owner {
-		if racks[n.DataCenter] == nil {
-			racks[n.DataCenter] = map[string]bool{}
+		if n, _ := strconv.Atoi(v); n > 0 {
+			want[dc] = n
+			pending++
 		}
-		racks[n.DataCenter][n.Rack] = true
 	}
 	var out []*Node
 	have := map[string]int{}
 	usedRacks := map[string]map[string]bool{}
 	skipped := map[string][]*Node{}
 	seen := map[string]bool{}
-	start := r.firstIndex(t)
-	for i := 0; i < len(r.tokens); i++ {
-		n := r.owner[r.tokens[(start+i)%len(r.tokens)]]
+	full := func(dc string) {
+		if have[dc] >= want[dc] {
+			pending--
+		}
+	}
+	for n := range owners {
+		if pending == 0 {
+			break
+		}
 		dc := n.DataCenter
 		if seen[n.Addr] || have[dc] >= want[dc] {
 			continue
@@ -293,6 +327,7 @@ func (r *Ring) ntsReplicas(replication map[string]string, t int64) []*Node {
 				have[dc]++
 			}
 		}
+		full(dc)
 	}
 	// Fewer racks than replicas left nodes skipped: take them in ring order.
 	for dc, s := range skipped {
@@ -338,4 +373,86 @@ func RandomTokens(n int) []int64 {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
 	return out
+}
+
+// ReplicaWalkEnd returns the last token the replica walk of token t visits
+// before the replicas are complete, under a keyspace's replication options,
+// with NetworkTopologyStrategy's racks those of racks (by data center)
+// rather than those of the ring's nodes: ok is false if the walk goes
+// round the whole ring. The walk covers the tokens from t's owner
+// clockwise to end: the nodes of no other token decide t's replicas.
+//
+// Adding nodes to a ring never moves the end later, and adding racks to
+// racks never moves it earlier: with the ring of the nodes certain to own
+// their tokens and the racks of every node that may, it bounds the walk of
+// any ring between.
+func (r *Ring) ReplicaWalkEnd(replication map[string]string, t int64, racks map[string]map[string]bool) (end int64, ok bool) {
+	if len(r.tokens) == 0 {
+		return 0, false
+	}
+	start := r.firstIndex(t)
+	at := func(i int) int64 { return r.tokens[(start+i)%len(r.tokens)] }
+	class := replication["class"]
+	switch {
+	case strings.HasSuffix(class, "LocalStrategy"):
+		return at(0), true
+	case !strings.HasSuffix(class, "NetworkTopologyStrategy"):
+		rf, _ := strconv.Atoi(replication["replication_factor"])
+		if rf <= 0 {
+			return at(0), true
+		}
+		seen := map[string]bool{}
+		for i := 0; i < len(r.tokens); i++ {
+			n := r.owner[at(i)]
+			if !seen[n.Addr] {
+				seen[n.Addr] = true
+				if len(seen) == rf {
+					return at(i), true
+				}
+			}
+		}
+		return 0, false
+	}
+	want := map[string]int{}
+	for dc, v := range replication {
+		if n, _ := strconv.Atoi(v); dc != "class" && n > 0 {
+			want[dc] = n
+		}
+	}
+	if len(want) == 0 {
+		return at(0), true
+	}
+	have := map[string]int{}
+	usedRacks := map[string]map[string]bool{}
+	skipped := map[string]int{}
+	seen := map[string]bool{}
+	done := 0
+	for i := 0; i < len(r.tokens); i++ {
+		n := r.owner[at(i)]
+		dc := n.DataCenter
+		if seen[n.Addr] || have[dc] >= want[dc] {
+			continue
+		}
+		seen[n.Addr] = true
+		if usedRacks[dc] == nil {
+			usedRacks[dc] = map[string]bool{}
+		}
+		if usedRacks[dc][n.Rack] && len(usedRacks[dc]) < len(racks[dc]) {
+			skipped[dc]++
+			continue
+		}
+		usedRacks[dc][n.Rack] = true
+		have[dc]++
+		if len(usedRacks[dc]) >= len(racks[dc]) {
+			k := min(skipped[dc], want[dc]-have[dc])
+			have[dc] += k
+			skipped[dc] -= k
+		}
+		if have[dc] >= want[dc] {
+			if done++; done == len(want) {
+				return at(i), true
+			}
+		}
+	}
+	return 0, false
 }

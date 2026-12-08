@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -307,12 +308,8 @@ func leavesReplication(s *Schema) error {
 // range (start, end] of a keyspace (see movementRanges): a movement
 // streams only its own ranges, not those another one in progress moves.
 func movedBy(s *Schema, hostID string) func(ks string, start, end int64) bool {
-	byNode, _ := movementRanges(s)
-	mine := byNode[hostID]
+	mine := movementRanges(s)[hostID]
 	return func(ks string, start, end int64) bool {
-		if byNode == nil {
-			return true // too many movements to tell: everything
-		}
 		for tok := range mine[ks] {
 			if containsToken(start, end, tok) {
 				return true
@@ -390,10 +387,16 @@ const repairDepth = 10
 type treeRequest struct {
 	Table       uint64
 	First, Last uint64
-	Op          string            `json:",omitempty"` // prepare, finalize, fail
+	Op          string            `json:",omitempty"` // prepare, promise, finalize, fail, status
 	Session     string            `json:",omitempty"`
 	Tables      []repairTableSpec `json:",omitempty"` // prepare
-	RepairedAt  int64             `json:",omitempty"` // finalize
+	RepairedAt  int64             `json:",omitempty"` // promise, finalize
+	// Of a prepare: the session's coordinator and participants.
+	Coordinator  string   `json:",omitempty"`
+	Participants []string `json:",omitempty"`
+	// Set asks for the tree of a repair set alone (a preview): repaired
+	// or unrepaired.
+	Set string `json:",omitempty"`
 }
 
 func (p *proxy) handleRepair(ctx context.Context, _ string, payload []byte) ([]byte, error) {
@@ -404,7 +407,7 @@ func (p *proxy) handleRepair(ctx context.Context, _ string, payload []byte) ([]b
 	if r.Op != "" {
 		return p.handleRepairStep(&r)
 	}
-	m, err := p.localTree(r.Session, lsm.TableID(r.Table), lsm.TokenRange{First: r.First, Last: r.Last})
+	m, err := p.localSetTree(r.Session, r.Set, lsm.TableID(r.Table), lsm.TokenRange{First: r.First, Last: r.Last})
 	if err != nil {
 		return nil, err
 	}
@@ -414,9 +417,17 @@ func (p *proxy) handleRepair(ctx context.Context, _ string, payload []byte) ([]b
 // localTree returns this node's tree of a table's range: of all its data,
 // or of an incremental session's pending set.
 func (p *proxy) localTree(session string, id lsm.TableID, tr lsm.TokenRange) (*lsm.MerkleTree, error) {
+	return p.localSetTree(session, "", id, tr)
+}
+
+// localSetTree is localTree, or with set the tree of a repair set alone.
+func (p *proxy) localSetTree(session, set string, id lsm.TableID, tr lsm.TokenRange) (*lsm.MerkleTree, error) {
 	lt, err := p.d.engine.Table(id)
 	if err != nil {
 		return nil, err
+	}
+	if set != "" {
+		return lt.SetMerkleTree(set, tr, repairDepth)
 	}
 	if session == "" {
 		return lt.MerkleTree(tr, repairDepth)
@@ -436,6 +447,18 @@ type RepairStats struct {
 	// data its replicas validated (their pending sets).
 	Session   string `json:"session,omitempty"`
 	Validated int64  `json:"validated,omitempty"`
+	// Repaired is whether the session marked its data repaired: not if
+	// it failed, or was forced without some replicas.
+	Repaired bool `json:"repaired,omitempty"`
+	// Skipped are the replicas a forced repair or a preview left out,
+	// being down.
+	Skipped []string `json:"skipped,omitempty"`
+	// Deferred are the replicas the finalize did not reach: they finalize
+	// once they reach the others.
+	Deferred []string `json:"deferred,omitempty"`
+	// Preview is the preview's kind: Mismatches then counts the ranges
+	// that differ, and nothing was streamed.
+	Preview string `json:"preview,omitempty"`
 }
 
 // Repair synchronizes this node's ranges of a keyspace's tables (all user
@@ -1028,132 +1051,283 @@ func cmsStep(cur, want []string) (string, []string, bool) {
 // ranges another one in progress moves (TCM's locked ranges).
 var errRangeMovement = errors.New("db: a range movement in progress moves some of the same ranges; retry once it is done")
 
-// maxMovements bounds the range movements in progress together.
-const maxMovements = 4
-
-// movementStates are a moving node's membership of the ring before and
-// after its movement: before a join no node (or the node replaced), after
-// it the node; before a leave the node, after it none.
-func movementStates(s *Schema, n *cluster.Node) (before, after []cluster.Node) {
-	normal := func(m *cluster.Node) cluster.Node {
-		c := *m
-		c.Status = cluster.StatusNormal
-		return c
-	}
-	switch n.Status {
-	case cluster.StatusJoining, cluster.StatusMidJoin:
-		if r := s.Nodes[n.Replaces]; n.Replaces != "" && r != nil {
-			before = []cluster.Node{normal(r)}
-		}
-		after = []cluster.Node{normal(n)}
-	case cluster.StatusLeaving, cluster.StatusMidLeave:
-		before = []cluster.Node{normal(n)}
-	}
-	return before, after
-}
-
-// movementRanges returns, per keyspace, the ranges (by their end token, in
-// the ring of every token involved) whose replicas each moving node of s
-// can change: whatever the steps of the other movements, the replicas of
-// a range must depend on one movement at most, so that every range sees
-// the placements of a single movement at every step (TCM's locked ranges,
-// which TCM gets from the placement deltas of each movement instead). The
-// rings are those of every combination of before and after states of the
-// movements: a leave can make a range's replicas reach a node another
-// movement adds, for instance. ok is false with more movements than
-// maxMovements.
-func movementRanges(s *Schema) (byNode map[string]map[string]map[int64]bool, ok bool) {
+// movementRanges returns, per moving node of s and keyspace, the ranges
+// (by their end token, in the ring of every token involved) whose
+// replicas its movement may change, whatever the steps of the other
+// movements: TCM's locked ranges. Movements whose ranges are disjoint
+// never change the same range's replicas, so each range sees the
+// placements of a single movement at every step.
+//
+// A range's replicas depend only on the nodes of the tokens its replica
+// walk visits. Those of the nodes certain to own their tokens throughout
+// (NORMAL ones, and a node being replaced standing for its replacement if
+// they share a rack) give the longest walk any combination of the
+// movements' steps can take (fewer nodes, and the racks of every node,
+// moving ones too, only make it longer): only a movement with a token in
+// that walk may change the range. The walk of each combination of those
+// candidates' steps is then run over the bound's tokens (movementSearch),
+// and a candidate moves the range if switching its step changes the
+// replicas in some combination: the ranges are exactly those a movement
+// moves (past exactSearchLimit candidates, all are taken, a superset).
+func movementRanges(s *Schema) map[string]map[string]map[int64]bool {
 	var moving []*cluster.Node
-	replaced := map[string]bool{}
+	replaced := map[string]*cluster.Node{} // by the replacing node
 	for _, n := range s.Nodes {
 		if cluster.Moving(n.Status) {
 			moving = append(moving, n)
-			if n.Replaces != "" {
-				replaced[n.Replaces] = true
+			if r := s.Nodes[n.Replaces]; n.Replaces != "" && r != nil {
+				replaced[n.HostID] = r
 			}
 		}
 	}
-	slices.SortFunc(moving, func(a, b *cluster.Node) int { return strings.Compare(a.HostID, b.HostID) })
-	if len(moving) > maxMovements {
-		return nil, false
+	byNode := map[string]map[string]map[int64]bool{}
+	if len(moving) == 0 {
+		return byNode
 	}
-	var base []cluster.Node
+	for _, n := range moving {
+		byNode[n.HostID] = map[string]map[int64]bool{}
+	}
+	isMoving := map[string]bool{}
+	for _, n := range moving {
+		isMoving[n.HostID] = true
+	}
+	isReplaced := map[string]bool{}
+	for _, r := range replaced {
+		isReplaced[r.HostID] = true
+	}
+	racks := map[string]map[string]bool{}
+	addRack := func(n *cluster.Node) {
+		if racks[n.DataCenter] == nil {
+			racks[n.DataCenter] = map[string]bool{}
+		}
+		racks[n.DataCenter][n.Rack] = true
+	}
+	var certain []cluster.Node
+	var tokens []int64
 	for _, n := range s.Nodes {
-		if n.Status == cluster.StatusNormal && !replaced[n.HostID] {
-			base = append(base, *n)
+		if n.Status == cluster.StatusLeft {
+			continue
+		}
+		if isMoving[n.HostID] || isReplaced[n.HostID] || n.Status == cluster.StatusNormal {
+			addRack(n)
+			tokens = append(tokens, n.Tokens...)
+		}
+		if n.Status == cluster.StatusNormal && !isMoving[n.HostID] && !isReplaced[n.HostID] {
+			c := *n
+			certain = append(certain, c)
 		}
 	}
-	states := make([][2][]cluster.Node, len(moving))
-	var tokens []int64
-	for _, n := range base {
-		tokens = append(tokens, n.Tokens...)
-	}
-	for i, n := range moving {
-		b, a := movementStates(s, n)
-		states[i] = [2][]cluster.Node{b, a}
-		for _, m := range append(slices.Clone(b), a...) {
-			tokens = append(tokens, m.Tokens...)
+	// One of a replaced node and its replacement owns the tokens
+	// throughout: the replaced one stands for both, on the same rack.
+	touched := map[string][]int64{} // a movement's tokens
+	for _, n := range moving {
+		touched[n.HostID] = n.Tokens
+		if r := replaced[n.HostID]; r != nil {
+			touched[n.HostID] = append(slices.Clone(n.Tokens), r.Tokens...)
+			if r.DataCenter == n.DataCenter && r.Rack == n.Rack && slices.Equal(r.Tokens, n.Tokens) {
+				c := *r
+				c.Status = cluster.StatusNormal
+				certain = append(certain, c)
+			}
 		}
 	}
 	slices.Sort(tokens)
 	tokens = slices.Compact(tokens)
-	byNode = map[string]map[string]map[int64]bool{}
-	for _, n := range moving {
-		byNode[n.HostID] = map[string]map[int64]bool{}
-	}
-	if len(moving) == 0 || len(tokens) == 0 {
-		return byNode, true
-	}
-	// The ring of each combination of states (bit i: movement i after).
-	rings := make([]*cluster.Ring, 1<<len(moving))
-	for combo := range rings {
-		nodes := slices.Clone(base)
-		for i := range moving {
-			nodes = append(nodes, states[i][combo>>i&1]...)
+	ring := cluster.NewRing(certain)
+	// owner of each token among the movements (several: a replacement
+	// shares its replaced node's tokens).
+	movers := map[int64][]string{}
+	for id, toks := range touched {
+		for _, t := range toks {
+			movers[t] = append(movers[t], id)
 		}
-		rings[combo] = cluster.NewRing(nodes)
 	}
-	hosts := func(ns []*cluster.Node) string {
-		ids := make([]string, len(ns))
-		for i, n := range ns {
-			ids[i] = n.HostID
-		}
-		slices.Sort(ids)
-		return strings.Join(ids, ",")
+	idx := map[int64]int{}
+	for i, t := range tokens {
+		idx[t] = i
 	}
+	ex := newMovementSearch(s, moving, replaced)
+	var walk []int64
 	for name, k := range s.Keyspaces {
 		if k.virtual || len(k.Replication) == 0 {
 			continue
 		}
-		for _, tok := range tokens {
-			reps := make([]string, len(rings))
-			for combo, r := range rings {
-				reps[combo] = hosts(r.Replicas(k.Replication, tok))
+		mark := func(id string, tok int64) {
+			m := byNode[id]
+			if m[name] == nil {
+				m[name] = map[int64]bool{}
 			}
-			for i, n := range moving {
-				for combo := range rings {
-					if combo>>i&1 == 0 && reps[combo] != reps[combo|1<<i] {
-						m := byNode[n.HostID]
-						if m[name] == nil {
-							m[name] = map[int64]bool{}
-						}
-						m[name][tok] = true
-						break
+			m[name][tok] = true
+		}
+		for i, tok := range tokens {
+			end, ok := ring.ReplicaWalkEnd(k.Replication, tok, racks)
+			// The walk's tokens: from tok clockwise to end (all if !ok).
+			var cand []string
+			walk = walk[:0]
+			for j := 0; j < len(tokens); j++ {
+				t := tokens[(i+j)%len(tokens)]
+				walk = append(walk, t)
+				for _, id := range movers[t] {
+					if !slices.Contains(cand, id) {
+						cand = append(cand, id)
 					}
 				}
+				if ok && t == end {
+					break
+				}
+				if ok && j > 0 && pastEnd(tok, end, t) {
+					break
+				}
+			}
+			for _, id := range ex.moves(k.Replication, walk, cand) {
+				mark(id, tok)
 			}
 		}
 	}
-	return byNode, true
+	return byNode
+}
+
+// exactSearchLimit bounds the movements whose combinations are tried for
+// one range (2^n walks): past it, every candidate is taken to move the
+// range, which is safe (a var for tests).
+var exactSearchLimit = 8
+
+// movementSearch tells which of the movements with tokens in a range's
+// walk bound actually change its replicas: it runs the replica walk over
+// the bound's tokens with each combination of their steps.
+type movementSearch struct {
+	// owner of each token among the nodes that are not moving.
+	base map[int64]*cluster.Node
+	// The node a movement places before and after its step (nil: none).
+	states map[string][2]*cluster.Node
+	// racks of the nodes that are not moving, by data center.
+	racks map[string]map[string]bool
+}
+
+func newMovementSearch(s *Schema, moving []*cluster.Node, replaced map[string]*cluster.Node) *movementSearch {
+	ms := &movementSearch{base: map[int64]*cluster.Node{}, states: map[string][2]*cluster.Node{}, racks: map[string]map[string]bool{}}
+	normal := func(n *cluster.Node) *cluster.Node {
+		c := *n
+		c.Status = cluster.StatusNormal
+		return &c
+	}
+	isMoving := map[string]bool{}
+	for _, n := range moving {
+		isMoving[n.HostID] = true
+		var st [2]*cluster.Node
+		switch n.Status {
+		case cluster.StatusJoining, cluster.StatusMidJoin:
+			if r := replaced[n.HostID]; r != nil {
+				isMoving[r.HostID] = true
+				st[0] = normal(r)
+			}
+			st[1] = normal(n)
+		default:
+			st[0] = normal(n)
+		}
+		ms.states[n.HostID] = st
+	}
+	for _, n := range s.Nodes {
+		if n.Status == cluster.StatusNormal && !isMoving[n.HostID] {
+			for _, t := range n.Tokens {
+				ms.base[t] = n
+			}
+			if ms.racks[n.DataCenter] == nil {
+				ms.racks[n.DataCenter] = map[string]bool{}
+			}
+			ms.racks[n.DataCenter][n.Rack] = true
+		}
+	}
+	return ms
+}
+
+// moves returns the candidates (the movements with tokens in walk, the
+// tokens of the range's walk bound in ring order) that change the
+// range's replicas at some step, in some combination of the others'
+// steps. The other movements are left out: a node past the walk's end is
+// never visited, and a rack only such a node has would make the walk
+// reach it, so they do not change the replicas.
+func (ms *movementSearch) moves(replication map[string]string, walk []int64, cand []string) []string {
+	if len(cand) == 0 || len(cand) > exactSearchLimit {
+		return cand
+	}
+	ids := slices.Sorted(slices.Values(cand))
+	nts := strings.HasSuffix(replication["class"], "NetworkTopologyStrategy")
+	replicas := make([]string, 1<<len(ids))
+	hosts := func(combo int) string {
+		if replicas[combo] != "" {
+			return replicas[combo]
+		}
+		placed := make([]*cluster.Node, len(ids))
+		for i, id := range ids {
+			placed[i] = ms.states[id][combo>>i&1]
+		}
+		var racks map[string]map[string]bool
+		if nts {
+			// The racks of the nodes not moving, and of those placed:
+			// copied only if one of those brings a new rack.
+			racks = ms.racks
+			cloned := false
+			for _, n := range placed {
+				if n == nil || racks[n.DataCenter][n.Rack] {
+					continue
+				}
+				if !cloned {
+					racks, cloned = map[string]map[string]bool{}, true
+					for dc, rs := range ms.racks {
+						racks[dc] = maps.Clone(rs)
+					}
+				}
+				if racks[n.DataCenter] == nil {
+					racks[n.DataCenter] = map[string]bool{}
+				}
+				racks[n.DataCenter][n.Rack] = true
+			}
+		}
+		owners := func(yield func(*cluster.Node) bool) {
+			for _, t := range walk {
+				o := ms.base[t]
+				for _, n := range placed {
+					if o == nil && n != nil && slices.Contains(n.Tokens, t) {
+						o = n
+					}
+				}
+				if o != nil && !yield(o) {
+					return
+				}
+			}
+		}
+		var hs []string
+		for _, n := range cluster.SelectReplicas(replication, racks, owners) {
+			hs = append(hs, n.HostID)
+		}
+		slices.Sort(hs)
+		replicas[combo] = "|" + strings.Join(hs, ",")
+		return replicas[combo]
+	}
+	var out []string
+	for i, id := range ids {
+		for combo := range 1 << len(ids) {
+			if combo>>i&1 == 0 && hosts(combo) != hosts(combo|1<<i) {
+				out = append(out, id)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// pastEnd reports whether token t, walking clockwise from start, is past
+// end.
+func pastEnd(start, end, t int64) bool {
+	dist := func(x int64) uint64 { return uint64(x) - uint64(start) }
+	return dist(t) > dist(end)
 }
 
 // movementConflict returns errRangeMovement if, in next, the movement of
 // node hostID moves a range another movement in progress moves too.
 func movementConflict(next *Schema, hostID string) error {
-	byNode, ok := movementRanges(next)
-	if !ok {
-		return fmt.Errorf("%w (more than %d movements at once)", errRangeMovement, maxMovements)
-	}
+	byNode := movementRanges(next)
 	mine := byNode[hostID]
 	for id, theirs := range byNode {
 		if id == hostID {

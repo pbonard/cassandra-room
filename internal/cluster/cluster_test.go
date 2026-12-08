@@ -170,21 +170,27 @@ type memEntry struct {
 	Members  []string `json:",omitempty"`
 }
 
-func (s *memStore) Current() (int64, []byte, []string) {
+func (s *memStore) Current() (int64, []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, _ := json.Marshal(s.meta)
 	members := s.meta.Members
 	if len(members) == 0 {
 		members = s.members
 	}
-	return s.meta.Epoch, b, members
+	return s.meta.Epoch, members
 }
 
-func (s *memStore) Contains(meta []byte, id string) (bool, error) {
-	var m memMeta
-	err := json.Unmarshal(meta, &m)
-	return slices.Contains(m.IDs, id), err
+func (s *memStore) Metadata() (int64, []byte) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, _ := json.Marshal(s.meta)
+	return s.meta.Epoch, b
+}
+
+func (s *memStore) Contains(id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Contains(s.meta.IDs, id), nil
 }
 
 func (s *memStore) Append(e Entry) error {
@@ -243,8 +249,8 @@ func (s *memStore) items() (int64, []string) {
 	return s.meta.Epoch, slices.Clone(s.meta.Items)
 }
 
-func addItem(item string, members []string) func([]byte, string) ([]byte, error) {
-	return func(_ []byte, id string) ([]byte, error) {
+func addItem(item string, members []string) func(int64, string) ([]byte, error) {
+	return func(_ int64, id string) ([]byte, error) {
 		return json.Marshal(memEntry{Item: item, ID: id, Members: members})
 	}
 }
