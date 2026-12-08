@@ -332,11 +332,18 @@ container to set per-pod flags.
   combination of steps, since movements only add nodes to it, and its
   racks are counted over every node involved, so NTS's rack rule never
   stops it short. A movement changes a range's replicas only if one of
-  its tokens lies within that walk. The footprint of the new movement
-  must not meet another's (a leave can make a range's replicas reach a
-  node another movement adds, which this bound covers); there is no
-  limit on the number of movements at once. A property test checks the
-  footprints against every combination of steps. Each range then sees
+  its tokens lies within that walk. That bound alone overstates the
+  ranges (with NetworkTopologyStrategy, a node in the walk may be one the
+  rack rule skips), so the walk is then run over the bound's tokens for
+  each combination of the steps of the movements found in it, and a
+  movement keeps the range only if switching its own step changes the
+  replicas in one of them: the footprints are exact. Past 8 movements in
+  one range's walk, all of them keep it (safe, rarely reached). The
+  footprint of the new movement must not meet another's (a leave can
+  make a range's replicas reach a node another movement adds, which the
+  combinations cover); there is no limit on the number of movements at
+  once. A property test checks the footprints against every combination
+  of steps, both ways. Each range then sees
   the placements of one movement at every step. A movement streams only
   its own ranges, and its progress barriers wait only for its ranges'
   replicas. A joining or replacing node whose ranges are locked waits
@@ -460,10 +467,10 @@ container to set per-pod flags.
 
 ## Not done
 
-- Range movements: footprints are an upper bound computed from the
-  nodes' states, not placement deltas recorded with each movement as TCM
-  does: two movements whose walks overlap but whose replicas would not
-  actually change together still wait for each other.
+- Range movements: footprints are computed from the nodes' states when a
+  movement starts, not recorded with each movement as TCM's placement
+  deltas are; with more than 8 movements in one range's replica walk,
+  they fall back to an upper bound.
 - Incremental repair: a participant that loses its disk loses its
   sessions' records; its peers then fail a session still promised, even
   if another participant finalized it (the data is repaired again later).
@@ -501,7 +508,10 @@ replace, and fail to when a step is skipped;
 `internal/db/transitions_test.go` checks the steps' commits, that the
 barrier waits for the nodes, and that a second movement of the same
 ranges waits or is refused; `internal/db/movement_test.go` checks which
-movements conflict (directly, and through one another), a decommission
+movements conflict (directly, and through one another), that the
+footprints equal those of every combination of steps on random rings,
+that a join the rack rule skips does not conflict with a leave whose
+walk crosses it, a decommission
 running to its end while a node joins elsewhere, and cancelling a leave
 from LEAVING and MID_LEAVE; `internal/db/cancel_test.go` checks cancelling a dead joiner from
 JOINING and MID_JOIN (removenode refuses it; another node joins after),
