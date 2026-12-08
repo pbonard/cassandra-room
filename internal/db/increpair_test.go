@@ -336,6 +336,28 @@ func TestClusterIncrementalRepairSessionsSurvive(t *testing.T) {
 	// A failed session cannot be finalized.
 	_, err = c.nodes[0].proxy.repairStep(c.addrs[1], treeRequest{Op: "finalize", Session: "5e57", RepairedAt: at})
 	require.ErrorContains(t, err, "unknown incremental repair session")
+
+	// Node 1 finalizes, then loses its record (its disk): node 2, still
+	// promised, finalizes rather than fail, so both have it repaired.
+	c.ok(0, all, "INSERT INTO ks.kv (k, v) VALUES (102, 'x')")
+	for _, n := range []int{1, 2} {
+		require.NoError(t, c.nodes[0].proxy.repairStepAs(c.addrs[n], "5e58", parts, at+3))
+	}
+	_, err = c.nodes[0].proxy.repairStep(c.addrs[1], treeRequest{Op: "finalize", Session: "5e58", RepairedAt: at + 3})
+	require.NoError(t, err)
+	p1 := c.nodes[1].proxy
+	p1.repairMu.Lock()
+	delete(p1.repairSessions, "5e58")
+	require.NoError(t, p1.saveRepairSessionsLocked())
+	p1.repairMu.Unlock()
+	require.Equal(t, "", stateOf(t, c, 1, "5e58"))
+	resolve(2)
+	require.Equal(t, sessionFinalized, stateOf(t, c, 2, "5e58"))
+	for _, n := range []int{1, 2} {
+		s := kvStatus(t, c.nodes[n])
+		require.Zero(t, s.PendingBytes, "node %d", n)
+		require.Zero(t, s.UnrepairedBytes, "node %d", n)
+	}
 }
 
 // repairStepAs prepares and promises a session on a node.

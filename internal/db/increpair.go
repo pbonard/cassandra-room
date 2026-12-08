@@ -48,8 +48,9 @@ import (
 // sessions whose coordinator is down or that idle for repairSessionIdle,
 // and resolves promised sessions the coordinator did not finalize by
 // asking the other participants (Cassandra's LocalSessions): one finalized
-// finalizes it, one failed or that lost it fails it, and all promised
-// finalizes it, as the coordinator would have.
+// finalizes it, one failed fails it, one only prepared makes it wait, and
+// otherwise (all promised, or lost) it finalizes, as the coordinator would
+// have.
 //
 // A forced session (nodetool repair --force) repairs with the replicas
 // that are up; its data is synchronized but, if a replica was left out,
@@ -308,8 +309,18 @@ func (p *proxy) resolveRepairs(now time.Time) {
 // resolveRepair settles a promised session its coordinator did not
 // finalize, from the other participants' states: it waits while one is
 // unreachable or only prepared.
+//
+// A participant that does not know the session lost it (its disk, or the
+// record after repairSessionKeep): it tells nothing. It is not taken as
+// failed: it may have finalized before losing it, and the others then
+// finalize too, rather than leave the data unrepaired where a peer
+// repaired it. Finalizing without it is safe: every participant had
+// prepared and streamed before any promised, so this one's pending set
+// holds the session's data. And a session that failed after this one
+// promised was failed by its coordinator, itself a participant, which
+// then reports it failed.
 func (p *proxy) resolveRepair(s repairSession) {
-	all := true
+	waiting := false
 	failed := false
 	for _, a := range s.Participants {
 		if a == p.self {
@@ -323,17 +334,18 @@ func (p *proxy) resolveRepair(s repairSession) {
 		case sessionFinalized:
 			_ = p.endRepair(s.ID, res.RepairedAt)
 			return
-		case sessionFailed, "":
+		case sessionFailed:
 			failed = true
 		case sessionPrepared:
-			all = false
+			waiting = true
 		}
 	}
 	switch {
 	case failed:
 		_ = p.endRepair(s.ID, 0)
-	case all:
-		// Every participant promised: the coordinator decided to finalize.
+	case !waiting:
+		// Every participant promised, or lost the session: the
+		// coordinator decided to finalize.
 		_ = p.endRepair(s.ID, s.RepairedAt)
 	default:
 		p.repairMu.Lock()

@@ -127,6 +127,11 @@ func (s *ddlStmt) plan(e *execCtx, next *Schema) (res message.Message, changed b
 			}
 		}
 		next.Keyspaces[st.Keyspace] = &nk
+		if !maps.Equal(k.Replication, nk.Replication) {
+			if err := replicationChangeConflict(cur, next, st.Keyspace); err != nil {
+				return nil, false, err
+			}
+		}
 		res = schemaChange(primitive.SchemaChangeTypeUpdated, st.Keyspace, "")
 	case *cql.DropKeyspace:
 		k, ok := cur.Keyspaces[st.Keyspace]
