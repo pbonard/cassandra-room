@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/pbonard/cassandra-room/internal/cluster"
 	"reflect"
 	"slices"
 	"time"
@@ -63,11 +64,14 @@ func (d *DB) change(kind string, plan func(next *Schema) (message.Message, bool,
 	var res message.Message
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	epoch, err := d.proxy.cms.Commit(ctx, func(cur []byte, id string) ([]byte, error) {
-		next, _, err := parseSchemaFile(cur)
-		if err != nil {
-			return nil, err
+	epoch, err := d.proxy.cms.Commit(ctx, func(epoch int64, id string) ([]byte, error) {
+		// The change is planned on this node's metadata of the epoch,
+		// shared with it but for what the plan changes (see diffSchemas).
+		cur := d.schema.Load()
+		if cur.Epoch != epoch {
+			return nil, cluster.ErrStalePlan
 		}
+		next := cur.clone()
 		r, changed, err := plan(next)
 		if err != nil {
 			return nil, err
@@ -78,8 +82,7 @@ func (d *DB) change(kind string, plan func(next *Schema) (message.Message, bool,
 		}
 		next.Epoch++
 		log(next, id, r)
-		next.finish()
-		return diffMetadata(cur, next)
+		return diffSchemas(cur, next)
 	})
 	if errors.Is(err, errNoChange) {
 		return res, nil
@@ -130,14 +133,4 @@ func (d *DB) installLocked(next *Schema) error {
 		d.proxy.metadataChanged(next)
 	}
 	return nil
-}
-
-// metadataInfo is the CMS's view of a snapshot: its epoch, and whether it
-// contains the change with entry id.
-func metadataInfo(b []byte, id string) (int64, bool, error) {
-	s, _, err := parseSchemaFile(b)
-	if err != nil {
-		return 0, false, err
-	}
-	return s.Epoch, slices.ContainsFunc(s.Log, func(e LogEntry) bool { return e.ID == id }), nil
 }

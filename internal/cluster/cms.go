@@ -56,13 +56,16 @@ type Entry struct {
 
 // Store is a node's metadata, as the CMS sees it.
 type Store interface {
-	// Current returns the local epoch, its metadata, and the CMS members
-	// it records (the acceptors of the next epoch).
-	Current() (epoch int64, meta []byte, members []string)
-	// Contains reports whether meta includes the change with an entry id
-	// (TCM's Entry.Id, for idempotence: a proposal can be chosen through
-	// another proposer without its own knowing).
-	Contains(meta []byte, id string) (bool, error)
+	// Current returns the local epoch and the CMS members it records (the
+	// acceptors of the next epoch).
+	Current() (epoch int64, members []string)
+	// Metadata returns the local metadata in full, and its epoch: a
+	// snapshot for a node too far behind to replay the log.
+	Metadata() (epoch int64, meta []byte)
+	// Contains reports whether the local metadata includes the change with
+	// an entry id (TCM's Entry.Id, for idempotence: a proposal can be
+	// chosen through another proposer without its own knowing).
+	Contains(id string) (bool, error)
 	// Append applies the entry of the epoch after the current one; it
 	// ignores entries of past epochs and returns ErrGap for later ones.
 	Append(e Entry) error
@@ -75,6 +78,10 @@ type Store interface {
 
 // ErrGap is returned by Store.Append for an entry past the next epoch.
 var ErrGap = errors.New("cluster: metadata entry past the next epoch")
+
+// ErrStalePlan is returned by a Commit plan whose metadata is no longer
+// of the epoch it was asked to plan on: Commit plans again.
+var ErrStalePlan = errors.New("cluster: metadata changed while planning")
 
 // fetchRequest asks a node for the metadata log after an epoch.
 type fetchRequest struct{ Since int64 }
@@ -165,12 +172,12 @@ func NewCMS(m *Messaging, store Store) *CMS {
 
 // Members returns the CMS members.
 func (c *CMS) Members() []string {
-	_, _, members := c.store.Current()
+	_, members := c.store.Current()
 	return members
 }
 
 func (c *CMS) epoch() int64 {
-	e, _, _ := c.store.Current()
+	e, _ := c.store.Current()
 	return e
 }
 
@@ -260,7 +267,7 @@ func (c *CMS) handleFetch(_ context.Context, _ string, payload []byte) ([]byte, 
 			return json.Marshal(r)
 		}
 	}
-	_, r.Snapshot, _ = c.store.Current()
+	_, r.Snapshot = c.store.Metadata()
 	return json.Marshal(r)
 }
 
@@ -396,10 +403,12 @@ func (c *CMS) broadcast(ctx context.Context, members []string, verb Verb, req pa
 }
 
 // Commit commits a metadata change: plan computes the entry of the next
-// epoch from the current metadata, recording the entry id (it may be
-// called several times, on newer metadata, if other changes win the race).
-// It returns the epoch at which the change is committed.
-func (c *CMS) Commit(ctx context.Context, plan func(meta []byte, id string) ([]byte, error)) (int64, error) {
+// epoch from the local metadata of the epoch it is given, recording the
+// entry id (it may be called several times, on newer metadata, if other
+// changes win the race; it returns ErrStalePlan if the local metadata is
+// no longer of that epoch). It returns the epoch at which the change is
+// committed.
+func (c *CMS) Commit(ctx context.Context, plan func(epoch int64, id string) ([]byte, error)) (int64, error) {
 	id := fmt.Sprintf("%s/%d/%d", c.self, time.Now().UnixNano(), rand.Int63())
 	for attempt := 0; ; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -410,13 +419,16 @@ func (c *CMS) Commit(ctx context.Context, plan func(meta []byte, id string) ([]b
 		}
 		// The epoch, its metadata and the members are read together: the
 		// members of the epoch before decide the next one.
-		epoch, cur, members := c.store.Current()
-		if applied, err := c.store.Contains(cur, id); err != nil {
+		epoch, members := c.store.Current()
+		if applied, err := c.store.Contains(id); err != nil {
 			return 0, err
 		} else if applied {
-			return epoch, nil // chosen through another proposer
+			return c.epoch(), nil // chosen through another proposer
 		}
-		next, err := plan(cur, id)
+		next, err := plan(epoch, id)
+		if errors.Is(err, ErrStalePlan) {
+			continue
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -512,7 +524,7 @@ func (c *CMS) catchUpFromMembers(members []string) {
 // CatchUpFromMembers brings this node up to date from the metadata
 // service's members.
 func (c *CMS) CatchUpFromMembers() {
-	_, _, members := c.store.Current()
+	_, members := c.store.Current()
 	for _, mb := range members {
 		if mb != c.self {
 			_ = c.CatchUp(mb)

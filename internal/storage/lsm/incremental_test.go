@@ -265,3 +265,53 @@ func TestTombstoneCompactionSeesOtherSets(t *testing.T) {
 	e.mu.Unlock()
 	require.Nil(t, p)
 }
+
+// TestSetMerkleTrees validates the repaired and the unrepaired sets apart:
+// each tree covers its set alone, and repaired sets that diverge differ.
+func TestSetMerkleTrees(t *testing.T) {
+	var clock atomic.Int64
+	clock.Store(1_000_000)
+	a, ta := purgeEngine(t, vfs.NewMem(), &clock, TableOptions{})
+	defer a.Close()
+	b, tb := purgeEngine(t, vfs.NewMem(), &clock, TableOptions{})
+	defer b.Close()
+	for _, hi := range []byte{0x10, 0x50, 0x90} {
+		putCell(t, a, tokKey(hi, "x"), liveCell(1, "v"))
+		putCell(t, b, tokKey(hi, "x"), liveCell(1, "v"))
+	}
+	for _, tbl := range []*Table{ta, tb} {
+		_, err := tbl.PrepareRepair("s", []TokenRange{FullRing})
+		require.NoError(t, err)
+		_, err = tbl.FinishRepair("s", 500)
+		require.NoError(t, err)
+	}
+	putCell(t, a, tokKey(0x30, "new"), liveCell(2, "v"))
+	require.NoError(t, ta.Flush())
+
+	tree := func(tbl *Table, set string) *MerkleTree {
+		m, err := tbl.SetMerkleTree(set, FullRing, 4)
+		require.NoError(t, err)
+		return m
+	}
+	diff, err := tree(ta, SetRepaired).Diff(tree(tb, SetRepaired))
+	require.NoError(t, err)
+	require.Empty(t, diff, "the new write is not repaired")
+	diff, err = tree(ta, SetUnrepaired).Diff(tree(tb, SetUnrepaired))
+	require.NoError(t, err)
+	require.Len(t, diff, 1)
+
+	// A repaired row only one side has: the repaired sets disagree.
+	_, err = ta.PrepareRepair("s2", []TokenRange{FullRing})
+	require.NoError(t, err)
+	_, err = ta.FinishRepair("s2", 600)
+	require.NoError(t, err)
+	diff, err = tree(ta, SetRepaired).Diff(tree(tb, SetRepaired))
+	require.NoError(t, err)
+	require.Len(t, diff, 1)
+	diff, err = tree(ta, SetUnrepaired).Diff(tree(tb, SetUnrepaired))
+	require.NoError(t, err)
+	require.Empty(t, diff)
+
+	_, err = ta.SetMerkleTree("pending", FullRing, 4)
+	require.Error(t, err)
+}

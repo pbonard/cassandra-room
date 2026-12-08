@@ -27,6 +27,9 @@ type dbMetrics struct {
 	errors  *prometheus.CounterVec
 	// streamed counts streamed files' bytes.
 	streamed *prometheus.CounterVec
+	// repairedMismatches counts the ranges where a preview repair found
+	// replicas' repaired data different.
+	repairedMismatches prometheus.Counter
 }
 
 func newMetrics(d *DB) *dbMetrics {
@@ -40,7 +43,9 @@ func newMetrics(d *DB) *dbMetrics {
 	m.streamed = prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "streaming_bytes_total",
 		Help: "Bytes of streamed sstable files, by direction (in, out) and how they moved: sendfile or splice (by the kernel), copy (through user space: TLS or another file system), messages (in chunks, without a stream connection)."},
 		[]string{"direction", "path"})
-	m.reg.MustRegister(m.latency, m.errors, m.streamed, &collector{d: d},
+	m.repairedMismatches = prometheus.NewCounter(prometheus.CounterOpts{Namespace: ns, Name: "repaired_data_mismatches_total",
+		Help: "Ranges where a preview repair of repaired data found replicas that differ (RepairedDataInconsistencies): repaired data was lost, corrupted or repaired inconsistently."})
+	m.reg.MustRegister(m.latency, m.errors, m.streamed, m.repairedMismatches, &collector{d: d},
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }

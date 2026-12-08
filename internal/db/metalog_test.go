@@ -52,6 +52,47 @@ func TestMetadataDelta(t *testing.T) {
 	require.ErrorIs(t, err, errDiverged)
 }
 
+func init() { testCheckPlannedElems = true }
+
+// TestMetadataPlannedIncrementally checks the proposer's side: a change is
+// planned by encoding what it changed alone, sharing the rest of the
+// encoded metadata, and its entry rebuilds the same metadata.
+func TestMetadataPlannedIncrementally(t *testing.T) {
+	s := openTest(t, nil)
+	s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+	s.ok("CREATE TABLE ks.a (k int PRIMARY KEY, v int)")
+	s.ok("CREATE TABLE ks.b (k int PRIMARY KEY, v int)")
+	prev := s.d.schema.Load()
+	next := prev.clone()
+	a := *next.Keyspaces["ks"].Tables["a"]
+	a.Params.Comment = "changed"
+	next.Keyspaces["ks"].Tables["a"] = &a
+	delete(next.Keyspaces["ks"].Tables, "b")
+	next.Epoch++
+	next.Log = append(next.Log, LogEntry{Epoch: next.Epoch, ID: "x", Kind: "TEST"})
+	value, err := diffSchemas(prev, next)
+	require.NoError(t, err)
+	var d metadataDelta
+	require.NoError(t, json.Unmarshal(value, &d))
+	require.Equal(t, map[string]map[string]json.RawMessage{"Tables": {
+		"ks\x00a": d.Changes["Tables"]["ks\x00a"], "ks\x00b": json.RawMessage("null"),
+	}}, d.Changes)
+
+	// Unchanged elements share prev's encoding.
+	pe, ne := prev.elements(), next.elements()
+	for _, k := range []struct {
+		c   int
+		key string
+	}{{collKeyspaces, "ks"}, {collNodes, s.d.local.HostID}} {
+		if old, ok := pe.coll[k.c][k.key]; ok {
+			require.Same(t, &old.raw[0], &ne.coll[k.c][k.key].raw[0], k.key)
+		}
+	}
+	got, err := applyDelta(prev, value)
+	require.NoError(t, err)
+	require.Equal(t, string(metadataBytes(next)), string(metadataBytes(got)))
+}
+
 func mustDiff(t *testing.T, prev []byte, next *Schema) []byte {
 	b, err := diffMetadata(prev, next)
 	require.NoError(t, err)
