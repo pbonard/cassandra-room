@@ -334,12 +334,23 @@ container to set per-pod flags.
   stops it short. A movement changes a range's replicas only if one of
   its tokens lies within that walk. That bound alone overstates the
   ranges (with NetworkTopologyStrategy, a node in the walk may be one the
-  rack rule skips), so the walk is then run over the bound's tokens for
-  each combination of the steps of the movements found in it, and a
-  movement keeps the range only if switching its own step changes the
-  replicas in one of them: the footprints are exact. Past 8 movements in
-  one range's walk, all of them keep it (safe, rarely reached). The
-  footprint of the new movement must not meet another's (a leave can
+  rack rule skips), so for each movement found in it the walk is run
+  again over the bound's tokens, twice in lockstep (the movement before
+  and after its step), and the movement keeps the range only if the two
+  can pick different replicas for some steps of the others. The walks
+  branch on another movement's step only where they meet one of its
+  tokens, and stop as soon as the answer is known: a data center
+  complete on both sides with different replicas, or both sides in the
+  same state with none of the movement's tokens ahead. Branches reaching
+  the same state (the replicas taken as sets, the nodes skipped, the
+  steps still to matter) are explored once, and keyspaces with the same
+  replication are placed once. The footprints are exact. A conflict check
+  places only the new movement's ranges and who else moves them; it takes
+  about 20 ms with 10 movements in progress on 200 nodes of 16 tokens,
+  100 ms with 30, 600 ms with 60. Its work is capped (about a second) so
+  a metadata commit stays bounded: past the cap, reached only around
+  100 movements at once on such a cluster, the remaining candidates keep
+  their ranges, which is safe. The footprint of the new movement must not meet another's (a leave can
   make a range's replicas reach a node another movement adds, which the
   combinations cover); there is no limit on the number of movements at
   once. A property test checks the footprints against every combination
@@ -397,8 +408,11 @@ container to set per-pod flags.
   whose coordinator has been down for a minute or that idle for an hour,
   and resolves promised sessions left unfinalized by asking the other
   participants (Cassandra's LocalSessions): one finalized finalizes it,
-  one failed or that lost the session fails it, all promised finalizes it
-  (the coordinator had decided so), and otherwise it waits. Ended sessions
+  one failed fails it, one only prepared (or unreachable) makes it wait,
+  and otherwise it finalizes: all promised, the coordinator had decided
+  so. A participant that lost the session (its disk) counts for neither:
+  it may have finalized before, and the data it had is the same, every
+  participant having streamed before any promised. Ended sessions
   are remembered for a day to answer those questions. Later sessions
   validate and stream only data written since; repaired data is never
   compared again. The response reports the session, the bytes validated,
@@ -473,11 +487,10 @@ container to set per-pod flags.
 
 ## Not done
 
-- Range movements: with more than 8 movements in one range's replica
-  walk, footprints fall back to an upper bound.
-- Incremental repair: a participant that loses its disk loses its
-  sessions' records; its peers then fail a session still promised, even
-  if another participant finalized it (the data is repaired again later).
+- Range movements: a conflict check past its work cap (around 100
+  movements at once on 200 nodes) keeps the remaining candidates' ranges
+  locked rather than search further; so does a range whose walk meets
+  more than 12 movements each bringing a rack its data center lacks.
 
 ## Tests
 
@@ -503,7 +516,9 @@ bootstrap streaming, repair of divergent replicas and decommission.
 - A restarted replica releases the sessions it had only prepared, and
   keeps the promised ones, which it then finalizes from a peer that
   finalized; all-promised sessions finalize, and a prepared session left
-  by its coordinator fails, failing the promised ones with it.
+  by its coordinator fails, failing the promised ones with it. A peer
+  that lost a finalized session (its disk) does not make the others
+  fail it.
 - Previews compare the unrepaired, repaired or all data without
   streaming, and catch repaired data that differs.
 `internal/cluster/placements_test.go` checks that quorum reads and writes
@@ -513,7 +528,9 @@ replace, and fail to when a step is skipped;
 barrier waits for the nodes, and that a second movement of the same
 ranges waits or is refused; `internal/db/movement_test.go` checks which
 movements conflict (directly, and through one another), that the
-footprints equal those of every combination of steps on random rings,
+footprints equal those of every combination of steps on random rings
+(up to 6 movements, and 7 to 10 crowding small rings), and that focused
+on one movement they are its own and the others' where they meet it,
 that a join the rack rule skips does not conflict with a leave whose
 walk crosses it, that a replication change is refused while a movement
 moves the keyspace's ranges (and through CQL during a leave, until it is
