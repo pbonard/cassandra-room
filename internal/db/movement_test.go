@@ -421,3 +421,62 @@ func TestMovementNTSRackSkipNoConflict(t *testing.T) {
 	exactSearchLimit = 0
 	require.ErrorIs(t, movementConflict(build(150, "r1"), "j"), errRangeMovement)
 }
+
+// TestReplicationChangeDuringMovement refuses to change a keyspace's
+// replication while a movement moves its ranges, under the old
+// replication or the new one, and allows it for keyspaces the movements
+// do not touch.
+func TestReplicationChangeDuringMovement(t *testing.T) {
+	ntsIn := func(s *Schema, name string, repl map[string]string) *Schema {
+		s.Keyspaces[name] = &Keyspace{Name: name, Replication: repl}
+		return s
+	}
+	alter := func(s *Schema, name string, repl map[string]string) error {
+		next := s.clone()
+		k := *next.Keyspaces[name]
+		k.Replication = repl
+		next.Keyspaces[name] = &k
+		return replicationChangeConflict(s, next, name)
+	}
+	rf := func(n int) map[string]string {
+		return map[string]string{"class": "SimpleStrategy", "replication_factor": fmt.Sprint(n)}
+	}
+	// A join at 50 moves ks's (0, 50] at RF 1.
+	s := withJoining(movementSchema(6, 1), "j", 50)
+	err := alter(s, "ks", rf(2))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "Cannot alter the replication of keyspace ks while node j")
+
+	// A keyspace replicated only to a data center without the movement,
+	// before and after, is not held up.
+	s = ntsIn(s, "other", map[string]string{"class": "NetworkTopologyStrategy", "dc2": "1"})
+	require.NoError(t, alter(s, "other", map[string]string{"class": "NetworkTopologyStrategy", "dc2": "3"}))
+	// Moved into the data center of the movement: refused, by the new
+	// replication.
+	require.Error(t, alter(s, "other", map[string]string{"class": "NetworkTopologyStrategy", "dc1": "1"}))
+	// No movement: allowed.
+	require.NoError(t, alter(movementSchema(6, 1), "ks", rf(3)))
+}
+
+// TestClusterReplicationChangeDuringLeave runs the check through CQL: an
+// ALTER KEYSPACE of the replication fails while a node is leaving, and
+// succeeds once the leave is cancelled.
+func TestClusterReplicationChangeDuringLeave(t *testing.T) {
+	c := newTestCluster(t, 3)
+	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}")
+	time.Sleep(100 * time.Millisecond)
+	const leaving = 2
+	id := c.nodes[leaving].local.HostID
+	require.NoError(t, c.nodes[leaving].proxy.startMovement("PREPARE_LEAVE", id, cluster.StatusLeaving))
+
+	res := c.exec(0, quorum, "ALTER KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
+	e, ok := res.(message.Error)
+	require.True(t, ok, "%T", res)
+	require.Contains(t, e.GetErrorMessage(), "Cannot alter the replication of keyspace ks")
+	// Other properties still change.
+	c.ok(0, quorum, "ALTER KEYSPACE ks WITH durable_writes = false")
+
+	require.NoError(t, c.nodes[0].CancelMovement(c.addrs[leaving]))
+	c.ok(0, quorum, "ALTER KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
+	require.Equal(t, "3", c.nodes[1].schema.Load().Keyspaces["ks"].Replication["replication_factor"])
+}

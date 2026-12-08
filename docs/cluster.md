@@ -349,7 +349,13 @@ container to set per-pod flags.
   replicas. A joining or replacing node whose ranges are locked waits
   (up to 10 minutes); decommission and removenode return the error.
   Concurrent leaves also check together that enough nodes remain for
-  every replication factor.
+  every replication factor. Footprints are computed from the metadata
+  when a movement starts, not recorded with it, so the other change that
+  moves them is checked too: an `ALTER KEYSPACE` of the replication is
+  refused while a movement in progress moves ranges of the keyspace under
+  the old replication or the new one (as Cassandra refuses replication
+  changes during range movements); its other properties still change,
+  and keyspaces the movements do not touch are not held up.
 - **Bootstrap**: a new node catches up with the metadata, then commits its
   registration as JOINING (TCM's PrepareJoin: from that epoch writes also
   go to it), waits for the barrier, streams the ranges it will own from
@@ -467,10 +473,8 @@ container to set per-pod flags.
 
 ## Not done
 
-- Range movements: footprints are computed from the nodes' states when a
-  movement starts, not recorded with each movement as TCM's placement
-  deltas are; with more than 8 movements in one range's replica walk,
-  they fall back to an upper bound.
+- Range movements: with more than 8 movements in one range's replica
+  walk, footprints fall back to an upper bound.
 - Incremental repair: a participant that loses its disk loses its
   sessions' records; its peers then fail a session still promised, even
   if another participant finalized it (the data is repaired again later).
@@ -511,7 +515,9 @@ ranges waits or is refused; `internal/db/movement_test.go` checks which
 movements conflict (directly, and through one another), that the
 footprints equal those of every combination of steps on random rings,
 that a join the rack rule skips does not conflict with a leave whose
-walk crosses it, a decommission
+walk crosses it, that a replication change is refused while a movement
+moves the keyspace's ranges (and through CQL during a leave, until it is
+cancelled), a decommission
 running to its end while a node joins elsewhere, and cancelling a leave
 from LEAVING and MID_LEAVE; `internal/db/cancel_test.go` checks cancelling a dead joiner from
 JOINING and MID_JOIN (removenode refuses it; another node joins after),

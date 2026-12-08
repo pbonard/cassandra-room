@@ -1324,6 +1324,26 @@ func pastEnd(start, end, t int64) bool {
 	return dist(t) > dist(end)
 }
 
+// replicationChangeConflict refuses to change a keyspace's replication,
+// from cur to next, while a range movement in progress moves ranges of
+// the keyspace under either: the movement planned its streams and locked
+// its ranges for the old placements, and the new ones could reach ranges
+// another movement locked (Cassandra likewise refuses to alter the
+// replication while nodes are joining or leaving). Movements elsewhere,
+// such as in a data center the keyspace is not replicated to before or
+// after, do not hold it up.
+func replicationChangeConflict(cur, next *Schema, keyspace string) error {
+	for _, s := range []*Schema{cur, next} {
+		for id, ranges := range movementRanges(s) {
+			if len(ranges[keyspace]) > 0 {
+				n := s.Nodes[id]
+				return configf("Cannot alter the replication of keyspace %s while node %s (%s) is %s and moves some of its ranges; retry once the range movement is done", keyspace, n.HostID, n.Addr, n.Status)
+			}
+		}
+	}
+	return nil
+}
+
 // movementConflict returns errRangeMovement if, in next, the movement of
 // node hostID moves a range another movement in progress moves too.
 func movementConflict(next *Schema, hostID string) error {
