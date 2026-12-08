@@ -89,6 +89,24 @@ func TestMovementConflicts(t *testing.T) {
 // (the other movements at any step).
 func TestMovementRangesCoverEveryStep(t *testing.T) {
 	rnd := rand.New(rand.NewPCG(1, 2))
+	for iter := 0; iter < 1000; iter++ {
+		checkMovementRanges(t, iter, randomMovements(rnd, 4+rnd.IntN(6), 1+rnd.IntN(6)))
+	}
+}
+
+// TestMovementRangesManyMovements is TestMovementRangesCoverEveryStep
+// with 7 to 10 movements at once, crowding the walks.
+func TestMovementRangesManyMovements(t *testing.T) {
+	rnd := rand.New(rand.NewPCG(5, 6))
+	for iter := 0; iter < 40; iter++ {
+		checkMovementRanges(t, iter, randomMovements(rnd, 8+rnd.IntN(5), 7+rnd.IntN(4)))
+	}
+}
+
+// randomMovements returns metadata with count nodes, in two data centers
+// and several racks, and up to moves movements: joins (some replacing,
+// on the same rack or another), leaves.
+func randomMovements(rnd *rand.Rand, count, moves int) *Schema {
 	repls := []map[string]string{
 		{"class": "SimpleStrategy", "replication_factor": "1"},
 		{"class": "SimpleStrategy", "replication_factor": "2"},
@@ -96,78 +114,109 @@ func TestMovementRangesCoverEveryStep(t *testing.T) {
 		{"class": "NetworkTopologyStrategy", "dc1": "2", "dc2": "1"},
 		{"class": "NetworkTopologyStrategy", "dc1": "3"},
 	}
-	for iter := 0; iter < 1000; iter++ {
-		s := &Schema{Nodes: map[string]*cluster.Node{}, Keyspaces: map[string]*Keyspace{}}
-		for i, r := range repls {
-			name := fmt.Sprint("ks", i)
-			s.Keyspaces[name] = &Keyspace{Name: name, Replication: r}
-		}
-		used := map[int64]bool{}
-		token := func() int64 {
-			for {
-				t := rnd.Int64N(1000)
-				if !used[t] {
-					used[t] = true
-					return t
-				}
+	s := &Schema{Nodes: map[string]*cluster.Node{}, Keyspaces: map[string]*Keyspace{}}
+	for i, r := range repls {
+		name := fmt.Sprint("ks", i)
+		s.Keyspaces[name] = &Keyspace{Name: name, Replication: r}
+	}
+	used := map[int64]bool{}
+	token := func() int64 {
+		for {
+			t := rnd.Int64N(1000)
+			if !used[t] {
+				used[t] = true
+				return t
 			}
 		}
-		count := 4 + rnd.IntN(6)
-		for i := range count {
-			id := fmt.Sprint("n", i)
-			n := &cluster.Node{Addr: id, HostID: id, Status: cluster.StatusNormal,
-				DataCenter: fmt.Sprint("dc", 1+rnd.IntN(2)), Rack: fmt.Sprint("r", rnd.IntN(3))}
-			for range 1 + rnd.IntN(3) {
-				n.Tokens = append(n.Tokens, token())
-			}
-			slices.Sort(n.Tokens)
+	}
+	for i := range count {
+		id := fmt.Sprint("n", i)
+		n := &cluster.Node{Addr: id, HostID: id, Status: cluster.StatusNormal,
+			DataCenter: fmt.Sprint("dc", 1+rnd.IntN(2)), Rack: fmt.Sprint("r", rnd.IntN(3))}
+		for range 1 + rnd.IntN(3) {
+			n.Tokens = append(n.Tokens, token())
+		}
+		slices.Sort(n.Tokens)
+		s.Nodes[id] = n
+	}
+	for m := range moves {
+		switch rnd.IntN(3) {
+		case 0:
+			id := fmt.Sprint("j", m)
+			n := &cluster.Node{Addr: id, HostID: id, Status: cluster.StatusJoining,
+				DataCenter: fmt.Sprint("dc", 1+rnd.IntN(2)), Rack: fmt.Sprint("r", rnd.IntN(4)), Tokens: []int64{token()}}
 			s.Nodes[id] = n
+		case 1:
+			id := fmt.Sprint("n", rnd.IntN(count))
+			// Not one being replaced: the replacement owns its tokens.
+			if s.Nodes[id].Status == cluster.StatusNormal && !slices.ContainsFunc(nodeList(s), func(n cluster.Node) bool { return n.Replaces == id }) {
+				s.Nodes[id].Status = cluster.StatusLeaving
+			}
+		case 2:
+			r := s.Nodes[fmt.Sprint("n", rnd.IntN(count))]
+			if r.Status != cluster.StatusNormal || slices.ContainsFunc(nodeList(s), func(n cluster.Node) bool { return n.Replaces == r.HostID }) {
+				continue
+			}
+			id := fmt.Sprint("x", m)
+			rack := r.Rack
+			if rnd.IntN(2) == 0 {
+				rack = "r9"
+			}
+			s.Nodes[id] = &cluster.Node{Addr: id, HostID: id, Status: cluster.StatusJoining, Replaces: r.HostID,
+				DataCenter: r.DataCenter, Rack: rack, Tokens: slices.Clone(r.Tokens)}
 		}
-		// Up to 6 movements: joins (some replacing), leaves.
-		for m := range 1 + rnd.IntN(6) {
-			switch rnd.IntN(3) {
-			case 0:
-				id := fmt.Sprint("j", m)
-				n := &cluster.Node{Addr: id, HostID: id, Status: cluster.StatusJoining,
-					DataCenter: fmt.Sprint("dc", 1+rnd.IntN(2)), Rack: fmt.Sprint("r", rnd.IntN(4)), Tokens: []int64{token()}}
-				s.Nodes[id] = n
-			case 1:
-				id := fmt.Sprint("n", rnd.IntN(count))
-				// Not one being replaced: the replacement owns its tokens.
-				if s.Nodes[id].Status == cluster.StatusNormal && !slices.ContainsFunc(nodeList(s), func(n cluster.Node) bool { return n.Replaces == id }) {
-					s.Nodes[id].Status = cluster.StatusLeaving
-				}
-			case 2:
-				r := s.Nodes[fmt.Sprint("n", rnd.IntN(count))]
-				if r.Status != cluster.StatusNormal || slices.ContainsFunc(nodeList(s), func(n cluster.Node) bool { return n.Replaces == r.HostID }) {
-					continue
-				}
-				id := fmt.Sprint("x", m)
-				rack := r.Rack
-				if rnd.IntN(2) == 0 {
-					rack = "r9"
-				}
-				s.Nodes[id] = &cluster.Node{Addr: id, HostID: id, Status: cluster.StatusJoining, Replaces: r.HostID,
-					DataCenter: r.DataCenter, Rack: rack, Tokens: slices.Clone(r.Tokens)}
+	}
+	return s
+}
+
+// checkMovementRanges checks movementRanges against every combination of
+// the movements' steps, both ways.
+func checkMovementRanges(t *testing.T, iter int, s *Schema) {
+	t.Helper()
+	got := movementRanges(s)
+	want := bruteForceMovementRanges(s)
+	for id, ks := range want {
+		for name, toks := range ks {
+			for tok := range toks {
+				require.True(t, got[id][name][tok], "iteration %d: %s moves the range ending at %d of %s (%v)", iter, id, tok, name, s.Keyspaces[name].Replication)
 			}
 		}
-		got := movementRanges(s)
-		want := bruteForceMovementRanges(s)
-		for id, ks := range want {
-			for name, toks := range ks {
-				for tok := range toks {
-					require.True(t, got[id][name][tok], "iteration %d: %s moves the range ending at %d of %s (%v)", iter, id, tok, name, s.Keyspaces[name].Replication)
-				}
+	}
+	// And no more: a range is locked only if the movement does change its
+	// replicas at some step.
+	for id, ks := range got {
+		for name, toks := range ks {
+			for tok := range toks {
+				require.True(t, want[id][name][tok], "iteration %d: %s does not move the range ending at %d of %s (%v)", iter, id, tok, name, s.Keyspaces[name].Replication)
 			}
 		}
-		// And no more: a range is locked only if the movement does
-		// change its replicas at some step.
-		for id, ks := range got {
-			for name, toks := range ks {
-				for tok := range toks {
-					require.True(t, want[id][name][tok], "iteration %d: %s does not move the range ending at %d of %s (%v)", iter, id, tok, name, s.Keyspaces[name].Replication)
+	}
+	// Focused on one movement: its ranges, and the others' where they
+	// meet them.
+	flat := func(m map[string]map[int64]bool) map[string]bool {
+		out := map[string]bool{}
+		for name, toks := range m {
+			for tok := range toks {
+				out[fmt.Sprint(name, "/", tok)] = true
+			}
+		}
+		return out
+	}
+	for focus := range got {
+		focused := movementRangesOf(s, focus, "")
+		mine := flat(got[focus])
+		require.Equal(t, mine, flat(focused[focus]), "iteration %d: focused on %s", iter, focus)
+		for id := range got {
+			if id == focus {
+				continue
+			}
+			shared := map[string]bool{}
+			for r := range flat(got[id]) {
+				if mine[r] {
+					shared[r] = true
 				}
 			}
+			require.Equal(t, shared, flat(focused[id]), "iteration %d: %s focused on %s", iter, id, focus)
 		}
 	}
 }
@@ -417,8 +466,8 @@ func TestMovementNTSRackSkipNoConflict(t *testing.T) {
 	require.ErrorIs(t, movementConflict(build(50, "r1"), "j"), errRangeMovement)
 
 	// Without the exact search, the bound alone conflicts.
-	defer func(l int) { exactSearchLimit = l }(exactSearchLimit)
-	exactSearchLimit = 0
+	defer func(b int) { movementSearchBudget = b }(movementSearchBudget)
+	movementSearchBudget = 0
 	require.ErrorIs(t, movementConflict(build(150, "r1"), "j"), errRangeMovement)
 }
 

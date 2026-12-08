@@ -1,8 +1,10 @@
 package cluster
 
 import (
+	"maps"
 	"math"
 	"math/rand"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -247,97 +249,268 @@ func (r *Ring) Replicas(replication map[string]string, t int64) []*Node {
 
 // SelectReplicas picks the replicas of a range from the owners of the
 // tokens its replica walk visits, in ring order from the range's own
-// (owners may repeat a node): the first replication_factor nodes, or with
-// NetworkTopologyStrategy, per data center, nodes on racks not used yet,
-// then the skipped nodes, racks being those of the nodes owning tokens.
-// It stops reading owners once the replicas are complete.
+// (owners may repeat a node), with a ReplicaSelector.
 func SelectReplicas(replication map[string]string, racks map[string]map[string]bool, owners func(yield func(*Node) bool)) []*Node {
+	sel := NewReplicaSelector(replication, racks)
+	for n := range owners {
+		if sel.Add(n) {
+			break
+		}
+	}
+	return sel.Result()
+}
+
+// ReplicaSelector picks a range's replicas from the owners of the tokens
+// of its replica walk, fed one at a time in ring order: the first
+// replication_factor nodes, or with NetworkTopologyStrategy, per data
+// center, nodes on racks not used yet, then the skipped nodes, racks being
+// those of the nodes owning tokens
+// (AbstractReplicationStrategy.calculateNaturalReplicas). Its state is the
+// replicas taken and the nodes skipped, in order (a handful of nodes): the
+// nodes seen, the racks used and the counts follow from them. It can be
+// cloned partway, and two selectors under the same replication and racks
+// with the same Key pick the same replicas from the same owners.
+type ReplicaSelector struct {
+	nts     bool
+	rf      int
+	want    map[string]int
+	racks   map[string]map[string]bool
+	pending int // data centers (or 1, without NTS) still wanting replicas
+	out     []*Node
+	skipped []*Node
+	dcs     []string // sorted data centers of want, once compared
+}
+
+// NewReplicaSelector returns a selector under a keyspace's replication
+// options; racks (by data center) are used with NetworkTopologyStrategy.
+func NewReplicaSelector(replication map[string]string, racks map[string]map[string]bool) *ReplicaSelector {
+	s := &ReplicaSelector{racks: racks}
 	class := replication["class"]
 	switch {
 	case strings.HasSuffix(class, "NetworkTopologyStrategy"):
-		return ntsSelect(replication, racks, owners)
+		s.nts = true
+		s.want = map[string]int{}
+		for dc, v := range replication {
+			if dc == "class" {
+				continue
+			}
+			if n, _ := strconv.Atoi(v); n > 0 {
+				s.want[dc] = n
+				s.pending++
+			}
+		}
 	case strings.HasSuffix(class, "LocalStrategy"):
-		return nil
+	default:
+		s.rf, _ = strconv.Atoi(replication["replication_factor"])
+		if s.rf > 0 {
+			s.pending = 1
+		}
 	}
-	rf, _ := strconv.Atoi(replication["replication_factor"])
-	var out []*Node
-	if rf <= 0 {
-		return out
+	return s
+}
+
+// Done reports whether the replicas are complete: later owners change
+// nothing.
+func (s *ReplicaSelector) Done() bool { return s.pending == 0 }
+
+func hasAddr(ns []*Node, addr string) bool {
+	for _, n := range ns {
+		if n.Addr == addr {
+			return true
+		}
 	}
-	seen := map[string]bool{}
-	for n := range owners {
-		if !seen[n.Addr] {
-			seen[n.Addr] = true
-			out = append(out, n)
-			if len(out) == rf {
+	return false
+}
+
+// inDC returns the number of replicas taken in a data center, and of
+// their racks, whether rack is one of them.
+func (s *ReplicaSelector) inDC(dc, rack string) (have, racks int, used bool) {
+	for i, n := range s.out {
+		if n.DataCenter != dc {
+			continue
+		}
+		have++
+		used = used || n.Rack == rack
+		first := true
+		for _, o := range s.out[:i] {
+			if o.DataCenter == dc && o.Rack == n.Rack {
+				first = false
 				break
 			}
+		}
+		if first {
+			racks++
+		}
+	}
+	return have, racks, used
+}
+
+// Add feeds the owner of the walk's next token, and reports Done.
+func (s *ReplicaSelector) Add(n *Node) bool {
+	if s.pending == 0 || hasAddr(s.out, n.Addr) || hasAddr(s.skipped, n.Addr) {
+		return s.pending == 0
+	}
+	if !s.nts {
+		s.out = append(s.out, n)
+		if len(s.out) == s.rf {
+			s.pending = 0
+		}
+		return s.pending == 0
+	}
+	dc := n.DataCenter
+	have, used, rackUsed := s.inDC(dc, n.Rack)
+	if have >= s.want[dc] {
+		return false
+	}
+	if rackUsed && used < len(s.racks[dc]) {
+		s.skipped = append(s.skipped, n)
+		return false
+	}
+	s.out = append(s.out, n)
+	have++
+	if !rackUsed {
+		used++
+	}
+	if used == len(s.racks[dc]) {
+		// Every rack is used: the skipped nodes fill the data center.
+		k := s.skipped[:0:0]
+		for _, o := range s.skipped {
+			if o.DataCenter == dc && have < s.want[dc] {
+				s.out = append(s.out, o)
+				have++
+			} else {
+				k = append(k, o)
+			}
+		}
+		s.skipped = k
+	}
+	if have >= s.want[dc] {
+		s.pending--
+	}
+	return s.pending == 0
+}
+
+// Result returns the replicas once the walk is over: with fewer racks
+// than replicas, the skipped nodes fill the data centers in ring order.
+func (s *ReplicaSelector) Result() []*Node {
+	out := slices.Clone(s.out)
+	for _, o := range s.skipped {
+		if have, _, _ := (&ReplicaSelector{out: out}).inDC(o.DataCenter, ""); have < s.want[o.DataCenter] {
+			out = append(out, o)
 		}
 	}
 	return out
 }
 
-// ntsSelect is NetworkTopologyStrategy: per data center, walk the ring
-// taking nodes on racks not used yet, then the skipped nodes.
-func ntsSelect(replication map[string]string, racks map[string]map[string]bool, owners func(yield func(*Node) bool)) []*Node {
-	want := map[string]int{}
-	pending := 0
-	for dc, v := range replication {
-		if dc == "class" {
-			continue
-		}
-		if n, _ := strconv.Atoi(v); n > 0 {
-			want[dc] = n
-			pending++
+// Clone returns an independent copy.
+func (s *ReplicaSelector) Clone() *ReplicaSelector {
+	c := *s
+	c.out = slices.Clone(s.out)
+	c.skipped = slices.Clone(s.skipped)
+	return &c
+}
+
+// dcsOf returns the data centers a selector compares by: those wanted,
+// sorted, or one unnamed without NTS.
+func (s *ReplicaSelector) dcsOf() []string {
+	if !s.nts {
+		return []string{""}
+	}
+	if s.dcs == nil {
+		s.dcs = slices.Sorted(maps.Keys(s.want))
+	}
+	return s.dcs
+}
+
+// pick appends to buf the addresses of nodes of ns in dc (all without
+// NTS), and returns it.
+func (s *ReplicaSelector) pick(buf []string, ns []*Node, dc string) []string {
+	for _, n := range ns {
+		if !s.nts || n.DataCenter == dc {
+			buf = append(buf, n.Addr)
 		}
 	}
-	var out []*Node
-	have := map[string]int{}
-	usedRacks := map[string]map[string]bool{}
-	skipped := map[string][]*Node{}
-	seen := map[string]bool{}
-	full := func(dc string) {
-		if have[dc] >= want[dc] {
-			pending--
+	return buf
+}
+
+func (s *ReplicaSelector) completeIn(dc string, have int) bool {
+	if s.nts {
+		return have >= s.want[dc]
+	}
+	return s.pending == 0
+}
+
+// PairState compares two selectors under the same replication, fed the
+// same owners in lockstep (their racks may differ), for a search over the
+// owners still to come. differ reports that their replicas already differ
+// for good: in some data center (or overall, without NTS) both are
+// complete with different replicas. same reports that they are in the
+// same state: the same owners then give them the same replicas.
+func PairState(a, b *ReplicaSelector) (differ, same bool) {
+	same = true
+	var bufs [4][16]string
+	for _, dc := range a.dcsOf() {
+		ao := a.pick(bufs[0][:0], a.out, dc)
+		bo := b.pick(bufs[1][:0], b.out, dc)
+		slices.Sort(ao)
+		slices.Sort(bo)
+		eq := slices.Equal(ao, bo)
+		ac, bc := a.completeIn(dc, len(ao)), b.completeIn(dc, len(bo))
+		if ac && bc {
+			if !eq {
+				return true, false
+			}
+			continue
+		}
+		if same && (ac != bc || !eq || !slices.Equal(a.pick(bufs[2][:0], a.skipped, dc), b.pick(bufs[3][:0], b.skipped, dc))) {
+			same = false
 		}
 	}
-	for n := range owners {
-		if pending == 0 {
-			break
-		}
-		dc := n.DataCenter
-		if seen[n.Addr] || have[dc] >= want[dc] {
+	return false, same
+}
+
+// PairKey names the state of two selectors walked in lockstep (see
+// PairState), leaving out what cannot change the outcome: the order of the
+// replicas taken (only the set counts, for the replicas and for the walk
+// ahead), and the data centers complete on both sides, which agree.
+func PairKey(a, b *ReplicaSelector) string {
+	var k strings.Builder
+	var bufs [4][16]string
+	for _, dc := range a.dcsOf() {
+		ao := a.pick(bufs[0][:0], a.out, dc)
+		bo := b.pick(bufs[1][:0], b.out, dc)
+		if a.completeIn(dc, len(ao)) && b.completeIn(dc, len(bo)) {
 			continue
 		}
-		seen[n.Addr] = true
-		if usedRacks[dc] == nil {
-			usedRacks[dc] = map[string]bool{}
-		}
-		if usedRacks[dc][n.Rack] && len(usedRacks[dc]) < len(racks[dc]) {
-			skipped[dc] = append(skipped[dc], n)
-			continue
-		}
-		usedRacks[dc][n.Rack] = true
-		out = append(out, n)
-		have[dc]++
-		if len(usedRacks[dc]) == len(racks[dc]) {
-			for len(skipped[dc]) > 0 && have[dc] < want[dc] {
-				out = append(out, skipped[dc][0])
-				skipped[dc] = skipped[dc][1:]
-				have[dc]++
+		slices.Sort(ao)
+		slices.Sort(bo)
+		k.WriteString(dc)
+		for _, l := range [][]string{ao, a.pick(bufs[2][:0], a.skipped, dc), bo, b.pick(bufs[3][:0], b.skipped, dc)} {
+			k.WriteByte(1)
+			for _, x := range l {
+				k.WriteString(x)
+				k.WriteByte(0)
 			}
 		}
-		full(dc)
+		k.WriteByte(2)
 	}
-	// Fewer racks than replicas left nodes skipped: take them in ring order.
-	for dc, s := range skipped {
-		for len(s) > 0 && have[dc] < want[dc] {
-			out = append(out, s[0])
-			s = s[1:]
-			have[dc]++
-		}
+	return k.String()
+}
+
+// Key returns the selector's state, apart from its replication and racks:
+// the replicas taken and the nodes skipped.
+func (s *ReplicaSelector) Key() string {
+	var b strings.Builder
+	for _, n := range s.out {
+		b.WriteString(n.Addr)
+		b.WriteByte(0)
 	}
-	return out
+	b.WriteByte(1)
+	for _, n := range s.skipped {
+		b.WriteString(n.Addr)
+		b.WriteByte(0)
+	}
+	return b.String()
 }
 
 // ReplicationFactor returns the total and per-DC replication factors.
