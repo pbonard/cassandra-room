@@ -308,7 +308,7 @@ func leavesReplication(s *Schema) error {
 // range (start, end] of a keyspace (see movementRanges): a movement
 // streams only its own ranges, not those another one in progress moves.
 func movedBy(s *Schema, hostID string) func(ks string, start, end int64) bool {
-	mine := movementRangesOf(s, hostID, "")[hostID]
+	mine := movementRangesOf(s, hostID, false, "")[hostID]
 	return func(ks string, start, end int64) bool {
 		for tok := range mine[ks] {
 			if containsToken(start, end, tok) {
@@ -1070,14 +1070,15 @@ var errRangeMovement = errors.New("db: a range movement in progress moves some o
 // replicas in some combination: the ranges are exactly those a movement
 // moves.
 func movementRanges(s *Schema) map[string]map[string]map[int64]bool {
-	return movementRangesOf(s, "", "")
+	return movementRangesOf(s, "", false, "")
 }
 
 // movementRangesOf is movementRanges, of one keyspace's ranges if
 // keyspace is not empty, and of focus's ranges alone if focus is not
 // empty: then the other movements' ranges are only those they share with
-// focus, which is all a conflict check needs, at a fraction of the cost.
-func movementRangesOf(s *Schema, focus, keyspace string) map[string]map[string]map[int64]bool {
+// focus (none unless others), which is all a conflict check needs, at a
+// fraction of the cost.
+func movementRangesOf(s *Schema, focus string, others bool, keyspace string) map[string]map[string]map[int64]bool {
 	var moving []*cluster.Node
 	replaced := map[string]*cluster.Node{} // by the replacing node
 	for _, n := range s.Nodes {
@@ -1131,7 +1132,10 @@ func movementRangesOf(s *Schema, focus, keyspace string) map[string]map[string]m
 	for _, n := range moving {
 		touched[n.HostID] = n.Tokens
 		if r := replaced[n.HostID]; r != nil {
-			touched[n.HostID] = append(slices.Clone(n.Tokens), r.Tokens...)
+			// Once each: a replacement usually takes the same tokens.
+			t := append(slices.Clone(n.Tokens), r.Tokens...)
+			slices.Sort(t)
+			touched[n.HostID] = slices.Compact(t)
 			if r.DataCenter == n.DataCenter && r.Rack == n.Rack && slices.Equal(r.Tokens, n.Tokens) {
 				c := *r
 				c.Status = cluster.StatusNormal
@@ -1149,10 +1153,6 @@ func movementRangesOf(s *Schema, focus, keyspace string) map[string]map[string]m
 		for _, t := range toks {
 			movers[t] = append(movers[t], id)
 		}
-	}
-	idx := map[int64]int{}
-	for i, t := range tokens {
-		idx[t] = i
 	}
 	ex := newMovementSearch(s, moving, replaced)
 	var walk []int64
@@ -1187,15 +1187,24 @@ func movementRangesOf(s *Schema, focus, keyspace string) map[string]map[string]m
 						break
 					}
 				}
-				if focus != "" {
-					// The others only where focus moves the range.
-					if !slices.Contains(cand, focus) || !ex.movesRange(k.Replication, walk, focus, cand) {
-						continue
+				if focus == "" {
+					if ids := ex.moves(k.Replication, walk, cand); len(ids) > 0 {
+						moved[tok] = ids
+					}
+					continue
+				}
+				// The others only where focus moves the range, and only
+				// if asked.
+				if !slices.Contains(cand, focus) || !ex.movesRange(k.Replication, walk, focus, cand) {
+					continue
+				}
+				ids := []string{focus}
+				for _, id := range cand {
+					if others && id != focus && ex.movesRange(k.Replication, walk, id, cand) {
+						ids = append(ids, id)
 					}
 				}
-				if ids := ex.moves(k.Replication, walk, cand); len(ids) > 0 {
-					moved[tok] = ids
-				}
+				moved[tok] = ids
 			}
 			byReplication[rk] = moved
 		}
@@ -1489,21 +1498,60 @@ func pastEnd(start, end, t int64) bool {
 	return dist(t) > dist(end)
 }
 
-// replicationChangeConflict refuses to change a keyspace's replication,
-// from cur to next, while a range movement in progress moves ranges of
-// the keyspace under either: the movement planned its streams and locked
-// its ranges for the old placements, and the new ones could reach ranges
-// another movement locked (Cassandra likewise refuses to alter the
-// replication while nodes are joining or leaving). Movements elsewhere,
-// such as in a data center the keyspace is not replicated to before or
-// after, do not hold it up.
-func replicationChangeConflict(cur, next *Schema, keyspace string) error {
-	for _, s := range []*Schema{cur, next} {
-		for id, ranges := range movementRangesOf(s, "", keyspace) {
-			if len(ranges[keyspace]) > 0 {
-				n := s.Nodes[id]
-				return configf("Cannot alter the replication of keyspace %s while node %s (%s) is %s and moves some of its ranges; retry once the range movement is done", keyspace, n.HostID, n.Addr, n.Status)
+// replicationChangeConflict refuses to change a keyspace's replication
+// while a range movement in progress moves ranges of the keyspace: it is
+// checked on the metadata with the old replication and with the new one.
+// The movement planned its streams and locked its ranges for the old
+// placements, and the new ones could reach ranges another movement
+// locked (Cassandra likewise refuses to alter the replication while nodes
+// are joining or leaving). Movements elsewhere, such as in a data center
+// the keyspace is not replicated to before or after, do not hold it up.
+func replicationChangeConflict(s *Schema, keyspace string) error {
+	for id, ranges := range movementRangesOf(s, "", false, keyspace) {
+		if len(ranges[keyspace]) > 0 {
+			n := s.Nodes[id]
+			return configf("Cannot alter the replication of keyspace %s while node %s (%s) is %s and moves some of its ranges; retry once the range movement is done", keyspace, n.HostID, n.Addr, n.Status)
+		}
+	}
+	return nil
+}
+
+// createKeyspaceConflict refuses to create a keyspace, in s, that the
+// movements in progress could not all serve: two of them would move a
+// same range of it (each range must see one movement's placements), or
+// the leaves in progress would leave fewer nodes than its replication
+// factor where there are enough now. A new keyspace has no data to
+// stream, so otherwise it is created during movements, as in Cassandra.
+func createKeyspaceConflict(s *Schema, keyspace string) error {
+	byNode := movementRangesOf(s, "", false, keyspace)
+	ids := slices.Sorted(maps.Keys(byNode))
+	for i, a := range ids {
+		for _, b := range ids[i+1:] {
+			for tok := range byNode[a][keyspace] {
+				if byNode[b][keyspace][tok] {
+					return configf("Cannot create keyspace %s while nodes %s (%s) and %s (%s) are moving ranges it would share (the range ending at %d); retry once one of the movements is done",
+						keyspace, a, s.Nodes[a].Status, b, s.Nodes[b].Status, tok)
+				}
 			}
+		}
+	}
+	now, after := map[string]int{}, map[string]int{}
+	nowAll, afterAll := 0, 0
+	for _, n := range cluster.NewRing(nodeList(s)).Nodes() {
+		now[n.DataCenter]++
+		nowAll++
+	}
+	for _, n := range cluster.NewFutureRing(nodeList(s)).Nodes() {
+		after[n.DataCenter]++
+		afterAll++
+	}
+	total, perDC := cluster.ReplicationFactor(s.Keyspaces[keyspace].Replication)
+	if len(perDC) == 0 && nowAll >= total && afterAll < total {
+		return configf("Cannot create keyspace %s with replication factor %d while nodes are leaving: %d would remain; retry once the leaves are done", keyspace, total, afterAll)
+	}
+	for dc, rf := range perDC {
+		if now[dc] >= rf && after[dc] < rf {
+			return configf("Cannot create keyspace %s with replication factor %d in %s while nodes are leaving it: %d would remain; retry once the leaves are done", keyspace, rf, dc, after[dc])
 		}
 	}
 	return nil
@@ -1512,7 +1560,7 @@ func replicationChangeConflict(cur, next *Schema, keyspace string) error {
 // movementConflict returns errRangeMovement if, in next, the movement of
 // node hostID moves a range another movement in progress moves too.
 func movementConflict(next *Schema, hostID string) error {
-	byNode := movementRangesOf(next, hostID, "")
+	byNode := movementRangesOf(next, hostID, true, "")
 	mine := byNode[hostID]
 	for id, theirs := range byNode {
 		if id == hostID {

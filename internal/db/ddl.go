@@ -94,6 +94,9 @@ func (s *ddlStmt) plan(e *execCtx, next *Schema) (res message.Message, changed b
 		}
 		expandReplicationFactor(repl, e.d.dataCenters(cur))
 		next.Keyspaces[st.Keyspace] = &Keyspace{Name: st.Keyspace, Replication: repl, DurableWrites: durable, Tables: map[string]*Table{}}
+		if err := createKeyspaceConflict(next, st.Keyspace); err != nil {
+			return nil, false, err
+		}
 		res = schemaChange(primitive.SchemaChangeTypeCreated, st.Keyspace, "")
 	case *cql.AlterKeyspace:
 		k, ok := cur.Keyspaces[st.Keyspace]
@@ -126,9 +129,17 @@ func (s *ddlStmt) plan(e *execCtx, next *Schema) (res message.Message, changed b
 				return nil, false, syntaxf("Unknown property '%s'", p.Name)
 			}
 		}
+		// next is the metadata being changed (cur names the same): the
+		// old replication is checked before the keyspace is replaced.
+		moved := !maps.Equal(k.Replication, nk.Replication)
+		if moved {
+			if err := replicationChangeConflict(next, st.Keyspace); err != nil {
+				return nil, false, err
+			}
+		}
 		next.Keyspaces[st.Keyspace] = &nk
-		if !maps.Equal(k.Replication, nk.Replication) {
-			if err := replicationChangeConflict(cur, next, st.Keyspace); err != nil {
+		if moved {
+			if err := replicationChangeConflict(next, st.Keyspace); err != nil {
 				return nil, false, err
 			}
 		}

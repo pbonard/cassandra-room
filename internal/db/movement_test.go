@@ -162,7 +162,12 @@ func randomMovements(rnd *rand.Rand, count, moves int) *Schema {
 			if rnd.IntN(2) == 0 {
 				rack = "r9"
 			}
-			s.Nodes[id] = &cluster.Node{Addr: id, HostID: id, Status: cluster.StatusJoining, Replaces: r.HostID,
+			// Half reuse the dead node's address (a pod keeping its name).
+			addr := id
+			if rnd.IntN(2) == 0 {
+				addr = r.Addr
+			}
+			s.Nodes[id] = &cluster.Node{Addr: addr, HostID: id, Status: cluster.StatusJoining, Replaces: r.HostID,
 				DataCenter: r.DataCenter, Rack: rack, Tokens: slices.Clone(r.Tokens)}
 		}
 	}
@@ -203,7 +208,8 @@ func checkMovementRanges(t *testing.T, iter int, s *Schema) {
 		return out
 	}
 	for focus := range got {
-		focused := movementRangesOf(s, focus, "")
+		focused := movementRangesOf(s, focus, true, "")
+		require.Equal(t, map[string]map[int64]bool(focused[focus]), movementRangesOf(s, focus, false, "")[focus], "iteration %d: only %s", iter, focus)
 		mine := flat(got[focus])
 		require.Equal(t, mine, flat(focused[focus]), "iteration %d: focused on %s", iter, focus)
 		for id := range got {
@@ -481,11 +487,14 @@ func TestReplicationChangeDuringMovement(t *testing.T) {
 		return s
 	}
 	alter := func(s *Schema, name string, repl map[string]string) error {
+		if err := replicationChangeConflict(s, name); err != nil {
+			return err
+		}
 		next := s.clone()
 		k := *next.Keyspaces[name]
 		k.Replication = repl
 		next.Keyspaces[name] = &k
-		return replicationChangeConflict(s, next, name)
+		return replicationChangeConflict(next, name)
 	}
 	rf := func(n int) map[string]string {
 		return map[string]string{"class": "SimpleStrategy", "replication_factor": fmt.Sprint(n)}
@@ -524,8 +533,59 @@ func TestClusterReplicationChangeDuringLeave(t *testing.T) {
 	require.Contains(t, e.GetErrorMessage(), "Cannot alter the replication of keyspace ks")
 	// Other properties still change.
 	c.ok(0, quorum, "ALTER KEYSPACE ks WITH durable_writes = false")
+	// A keyspace the leave would leave short of replicas is not created;
+	// one it can serve is.
+	res = c.exec(0, quorum, "CREATE KEYSPACE big WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
+	e, ok = res.(message.Error)
+	require.True(t, ok, "%T", res)
+	require.Contains(t, e.GetErrorMessage(), "Cannot create keyspace big with replication factor 3 while nodes are leaving")
+	c.ok(0, quorum, "CREATE KEYSPACE small WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}")
 
 	require.NoError(t, c.nodes[0].CancelMovement(c.addrs[leaving]))
 	c.ok(0, quorum, "ALTER KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
 	require.Equal(t, "3", c.nodes[1].schema.Load().Keyspaces["ks"].Replication["replication_factor"])
+}
+
+// TestClusterReplicationChangeOffMovingDC moves a keyspace, through CQL,
+// off the data center where a node is leaving: the new replication
+// touches no movement, the old one does, so it is refused too.
+func TestClusterReplicationChangeOffMovingDC(t *testing.T) {
+	c := newTestCluster(t, 4, "dc1", "dc1", "dc1", "dc2")
+	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 2}")
+	time.Sleep(100 * time.Millisecond)
+	const leaving = 2
+	require.NoError(t, c.nodes[leaving].proxy.startMovement("PREPARE_LEAVE", c.nodes[leaving].local.HostID, cluster.StatusLeaving))
+
+	res := c.exec(0, quorum, "ALTER KEYSPACE ks WITH replication = {'class': 'NetworkTopologyStrategy', 'dc2': 1}")
+	e, ok := res.(message.Error)
+	require.True(t, ok, "%T: the old replication moves with the leave", res)
+	require.Contains(t, e.GetErrorMessage(), "Cannot alter the replication of keyspace ks")
+
+	require.NoError(t, c.nodes[0].CancelMovement(c.addrs[leaving]))
+	c.ok(0, quorum, "ALTER KEYSPACE ks WITH replication = {'class': 'NetworkTopologyStrategy', 'dc2': 1}")
+}
+
+// TestCreateKeyspaceDuringMovements refuses a keyspace under which
+// movements in progress would share ranges, or that leaves in progress
+// would leave short of replicas, and creates the others.
+func TestCreateKeyspaceDuringMovements(t *testing.T) {
+	create := func(s *Schema, name string, rf int) error {
+		s = s.clone()
+		s.Keyspaces[name] = &Keyspace{Name: name, Replication: map[string]string{"class": "SimpleStrategy", "replication_factor": fmt.Sprint(rf)}}
+		return createKeyspaceConflict(s, name)
+	}
+	// RF 1: the join at 50 and the leave of n3 move disjoint ranges.
+	s := withLeaving(withJoining(movementSchema(6, 1), "j", 50), "n3")
+	require.NoError(t, movementConflict(s, "j"))
+	require.NoError(t, create(s, "one", 1))
+	// RF 3: both move the range ending at 50.
+	err := create(s, "three", 3)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "are moving ranges it would share")
+
+	// A leave of 3 nodes: RF 3 would be short; RF 2 fits; RF 5 never fit.
+	s = withLeaving(movementSchema(3, 1), "n2")
+	require.ErrorContains(t, create(s, "three", 3), "while nodes are leaving: 2 would remain")
+	require.NoError(t, create(s, "two", 2))
+	require.NoError(t, create(s, "five", 5))
 }

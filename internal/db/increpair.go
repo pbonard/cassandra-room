@@ -48,9 +48,10 @@ import (
 // sessions whose coordinator is down or that idle for repairSessionIdle,
 // and resolves promised sessions the coordinator did not finalize by
 // asking the other participants (Cassandra's LocalSessions): one finalized
-// finalizes it, one failed fails it, one only prepared makes it wait, and
-// otherwise (all promised, or lost) it finalizes, as the coordinator would
-// have.
+// finalizes it, one failed fails it, one only prepared makes it wait, a
+// coordinator that no longer knows it fails it (its decision is lost),
+// and otherwise (all promised, or lost by a participant other than the
+// coordinator) it finalizes, as the coordinator would have.
 //
 // A forced session (nodetool repair --force) repairs with the replicas
 // that are up; its data is synchronized but, if a replica was left out,
@@ -307,18 +308,19 @@ func (p *proxy) resolveRepairs(now time.Time) {
 }
 
 // resolveRepair settles a promised session its coordinator did not
-// finalize, from the other participants' states: it waits while one is
-// unreachable or only prepared.
+// finalize, from the other participants' states: one finalized finalizes
+// it, one failed fails it, and it waits while one is unreachable or only
+// prepared.
 //
-// A participant that does not know the session lost it (its disk, or the
-// record after repairSessionKeep): it tells nothing. It is not taken as
-// failed: it may have finalized before losing it, and the others then
-// finalize too, rather than leave the data unrepaired where a peer
-// repaired it. Finalizing without it is safe: every participant had
-// prepared and streamed before any promised, so this one's pending set
-// holds the session's data. And a session that failed after this one
-// promised was failed by its coordinator, itself a participant, which
-// then reports it failed.
+// The coordinator is a participant, and records its decision first: it
+// finalizes itself before the others, and a session it fails is failed
+// on it too. So when it no longer knows the session (it lost its disk, or
+// dropped the record after repairSessionKeep), the decision is unknown,
+// and the session fails, which only costs repairing the data again: a
+// session failed a day ago must not be finalized because its records
+// expired. Another participant that does not know the session tells
+// nothing (it may have finalized before losing its disk): the others then
+// go by the rest, all promised finalizing, as the coordinator would have.
 func (p *proxy) resolveRepair(s repairSession) {
 	waiting := false
 	failed := false
@@ -338,6 +340,10 @@ func (p *proxy) resolveRepair(s repairSession) {
 			failed = true
 		case sessionPrepared:
 			waiting = true
+		case "":
+			if a == s.Coordinator {
+				failed = true
+			}
 		}
 	}
 	switch {
@@ -779,13 +785,15 @@ func (d *DB) incrementalRepair(o RepairOptions, segment []lsm.TokenRange) (Repai
 	// the session (Cassandra's two-phase finalize: propose, then commit).
 	// Once all have promised, the session is decided: a replica the
 	// finalize does not reach stays promised, and its janitor finalizes
-	// it from the others' states.
+	// it from the others' states. This node, a participant, finalizes
+	// first: its record is then the decision the others ask for.
 	for _, a := range participants {
 		if _, err := p.repairStep(a, treeRequest{Op: "promise", Session: session, RepairedAt: started}); err != nil {
 			return fail(err)
 		}
 	}
-	for _, a := range participants {
+	order := append([]string{p.self}, slices.DeleteFunc(slices.Clone(participants), func(a string) bool { return a == p.self })...)
+	for _, a := range order {
 		var err error
 		for attempt := 0; attempt < finalizeAttempts; attempt++ {
 			if attempt > 0 {
