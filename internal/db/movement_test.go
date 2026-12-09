@@ -588,4 +588,38 @@ func TestCreateKeyspaceDuringMovements(t *testing.T) {
 	require.ErrorContains(t, create(s, "three", 3), "while nodes are leaving: 2 would remain")
 	require.NoError(t, create(s, "two", 2))
 	require.NoError(t, create(s, "five", 5))
+	// Still once the leave is MID_LEAVE (no longer read from, not done).
+	s.Nodes["n2"].Status = cluster.StatusMidLeave
+	require.ErrorContains(t, create(s, "three", 3), "while nodes are leaving: 2 would remain")
+	require.NoError(t, create(s, "two", 2))
+}
+
+// TestFindNodeSameAddress: a replacement may reuse the address of the
+// node it replaces; an address then names the one an operation is for,
+// a host id names either.
+func TestFindNodeSameAddress(t *testing.T) {
+	s := movementSchema(3, 1)
+	s.Nodes["n1"].Addr = "a"
+	s.Nodes["r"] = &cluster.Node{Addr: "a", HostID: "r", Replaces: "n1", Status: cluster.StatusJoining, DataCenter: "dc1", Rack: "r1", Tokens: []int64{100}}
+	moving := func(n *cluster.Node) bool { return cluster.Moving(n.Status) }
+	notJoining := func(n *cluster.Node) bool { return n.Status != cluster.StatusJoining }
+	for range 20 { // map order
+		n, err := findNode(s, "a", moving)
+		require.NoError(t, err)
+		require.Equal(t, "r", n.HostID)
+		n, err = findNode(s, "a", notJoining)
+		require.NoError(t, err)
+		require.Equal(t, "n1", n.HostID)
+	}
+	n, err := findNode(s, "n1", moving)
+	require.NoError(t, err)
+	require.Equal(t, "n1", n.HostID)
+	_, err = findNode(s, "a", func(*cluster.Node) bool { return true })
+	require.ErrorContains(t, err, "several nodes have address a")
+	_, err = findNode(s, "zz", moving)
+	require.ErrorContains(t, err, "no node zz")
+	s.Nodes["n1"].Status = cluster.StatusLeft
+	n, err = findNode(s, "a", notJoining)
+	require.NoError(t, err)
+	require.Equal(t, "r", n.HostID, "a LEFT node is not named")
 }

@@ -436,3 +436,32 @@ func TestClusterIncrementalRepairCoordinatorDecides(t *testing.T) {
 	c.nodes[1].proxy.resolveRepairs(time.Now().Add(time.Hour))
 	require.Equal(t, sessionFinalized, stateOf(t, c, 1, "c0df"))
 }
+
+// TestClusterIncrementalRepairCoordinatorPromisesLast stops a session as
+// a coordinator crash would once some participants promised: the
+// coordinator has not promised (it does last), so it fails the session
+// at startup instead of keeping it promised, and its janitor never
+// finalizes it from peers that later forget it.
+func TestClusterIncrementalRepairCoordinatorPromisesLast(t *testing.T) {
+	c := newTestCluster(t, 3)
+	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
+	c.ok(0, quorum, "CREATE TABLE ks.kv (k int PRIMARY KEY, v text)")
+	time.Sleep(200 * time.Millisecond)
+	c.ok(0, all, "INSERT INTO ks.kv (k, v) VALUES (1, 'x')")
+	for crashAt := 1; crashAt <= 2; crashAt++ {
+		repairCrashAfterPromise = func(n int) bool { return n == crashAt }
+		st, err := c.nodes[0].RepairIncremental("ks")
+		repairCrashAfterPromise = nil
+		require.ErrorIs(t, err, errRepairCrash)
+		require.Equal(t, sessionPrepared, stateOf(t, c, 0, st.Session), "after %d promises", crashAt)
+		promised := 0
+		for _, n := range []int{1, 2} {
+			if stateOf(t, c, n, st.Session) == sessionPromised {
+				promised++
+			}
+		}
+		require.Equal(t, crashAt, promised)
+		_, err = c.nodes[0].proxy.repairStep(c.addrs[0], treeRequest{Op: "fail", Session: st.Session})
+		require.NoError(t, err)
+	}
+}

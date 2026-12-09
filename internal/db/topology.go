@@ -666,14 +666,9 @@ func (d *DB) CancelMovement(target string) error {
 	if p == nil {
 		return errors.New("db: not a cluster node")
 	}
-	var n *cluster.Node
-	for _, m := range d.schema.Load().Nodes {
-		if (m.Addr == target || m.HostID == target) && m.Status != cluster.StatusLeft {
-			n = m
-		}
-	}
-	if n == nil {
-		return fmt.Errorf("db: no node %s in the cluster", target)
+	n, err := findNode(d.schema.Load(), target, func(m *cluster.Node) bool { return cluster.Moving(m.Status) })
+	if err != nil {
+		return err
 	}
 	switch n.Status {
 	case cluster.StatusLeaving, cluster.StatusMidLeave:
@@ -698,7 +693,7 @@ func (d *DB) CancelMovement(target string) error {
 			return err
 		}
 	}
-	_, err := d.change("CANCEL_JOIN", func(next *Schema) (message.Message, bool, error) {
+	_, err = d.change("CANCEL_JOIN", func(next *Schema) (message.Message, bool, error) {
 		m := next.Nodes[n.HostID]
 		if m == nil || m.Status != cluster.StatusJoining {
 			return nil, false, nil
@@ -726,6 +721,41 @@ func (p *proxy) cancelLeave(n *cluster.Node) error {
 	return p.setNodeStatus("CANCEL_LEAVE", n.HostID, cluster.StatusNormal)
 }
 
+// findNode returns the node of s, not LEFT, that target names: its host
+// id, or else its address. A replacement may reuse the address of the
+// node it replaces, so of several nodes on the address the one prefer
+// selects is taken, and if that does not single one out, the host id is
+// asked for.
+func findNode(s *Schema, target string, prefer func(*cluster.Node) bool) (*cluster.Node, error) {
+	var byAddr []*cluster.Node
+	for _, n := range s.Nodes {
+		if n.Status == cluster.StatusLeft {
+			continue
+		}
+		if n.HostID == target {
+			return n, nil
+		}
+		if n.Addr == target {
+			byAddr = append(byAddr, n)
+		}
+	}
+	if len(byAddr) > 1 {
+		byAddr = slices.DeleteFunc(byAddr, func(n *cluster.Node) bool { return !prefer(n) })
+	}
+	switch len(byAddr) {
+	case 0:
+		return nil, fmt.Errorf("db: no node %s in the cluster", target)
+	case 1:
+		return byAddr[0], nil
+	}
+	slices.SortFunc(byAddr, func(a, b *cluster.Node) int { return strings.Compare(a.HostID, b.HostID) })
+	var ids []string
+	for _, n := range byAddr {
+		ids = append(ids, n.HostID+" ("+n.Status+")")
+	}
+	return nil, fmt.Errorf("db: several nodes have address %s (%s): name one by its host id", target, strings.Join(ids, ", "))
+}
+
 // RemoveNode removes a dead node from the cluster (nodetool removenode):
 // it is marked LEAVING, the nodes that become replicas of its ranges get
 // their data from the surviving replicas, then it is LEFT.
@@ -734,15 +764,15 @@ func (d *DB) RemoveNode(target string) error {
 	if p == nil {
 		return errors.New("db: not a cluster node")
 	}
-	var dead *cluster.Node
-	for _, n := range d.schema.Load().Nodes {
-		if (n.Addr == target || n.HostID == target) && n.Status != cluster.StatusLeft {
-			dead = n
-		}
+	// Of a node and its replacement on the same address, the one not
+	// joining (removing a joiner is refused below).
+	dead, err := findNode(d.schema.Load(), target, func(n *cluster.Node) bool {
+		return n.Status != cluster.StatusJoining && n.Status != cluster.StatusMidJoin
+	})
+	if err != nil {
+		return err
 	}
 	switch {
-	case dead == nil:
-		return fmt.Errorf("db: no node %s in the cluster", target)
 	case dead.HostID == d.local.HostID:
 		return errors.New("db: a node cannot remove itself; use decommission")
 	case p.g.IsAlive(dead.Addr):
@@ -1537,7 +1567,9 @@ func createKeyspaceConflict(s *Schema, keyspace string) error {
 	}
 	now, after := map[string]int{}, map[string]int{}
 	nowAll, afterAll := 0, 0
-	for _, n := range cluster.NewRing(nodeList(s)).Nodes() {
+	// Before the movements: a leave in MID_LEAVE, no longer read from,
+	// still counts until it is done (it can be cancelled).
+	for _, n := range cluster.NewOldRing(nodeList(s)).Nodes() {
 		now[n.DataCenter]++
 		nowAll++
 	}
