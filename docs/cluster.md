@@ -366,7 +366,13 @@ container to set per-pod flags.
   refused while a movement in progress moves ranges of the keyspace under
   the old replication or the new one (as Cassandra refuses replication
   changes during range movements); its other properties still change,
-  and keyspaces the movements do not touch are not held up.
+  and keyspaces the movements do not touch are not held up. A
+  `CREATE KEYSPACE` is refused if movements in progress would share
+  ranges of the new keyspace, or if leaves in progress would leave it
+  fewer nodes than its replication factor; otherwise it is created, as
+  it holds no data yet. Nodes are told apart by host id, so a
+  replacement that reuses the dead node's address (a pod of a
+  StatefulSet) keeps both in the walks.
 - **Bootstrap**: a new node catches up with the metadata, then commits its
   registration as JOINING (TCM's PrepareJoin: from that epoch writes also
   go to it), waits for the barrier, streams the ranges it will own from
@@ -410,9 +416,13 @@ container to set per-pod flags.
   participants (Cassandra's LocalSessions): one finalized finalizes it,
   one failed fails it, one only prepared (or unreachable) makes it wait,
   and otherwise it finalizes: all promised, the coordinator had decided
-  so. A participant that lost the session (its disk) counts for neither:
-  it may have finalized before, and the data it had is the same, every
-  participant having streamed before any promised. Ended sessions
+  so. The coordinator finalizes itself first, so its record is the
+  decision: if the coordinator no longer knows the session (it failed it
+  more than a day ago, or lost its disk), the session fails. Another
+  participant that lost the session counts for neither: it may have
+  finalized before, and the data it had is the same, every participant
+  having streamed before any promised (a node that lost its disk lost
+  its sstables too, and is replaced or rebuilt anyway). Ended sessions
   are remembered for a day to answer those questions. Later sessions
   validate and stream only data written since; repaired data is never
   compared again. The response reports the session, the bytes validated,
@@ -518,7 +528,8 @@ bootstrap streaming, repair of divergent replicas and decommission.
   finalized; all-promised sessions finalize, and a prepared session left
   by its coordinator fails, failing the promised ones with it. A peer
   that lost a finalized session (its disk) does not make the others
-  fail it.
+  fail it, while a coordinator that no longer knows a session it failed
+  does.
 - Previews compare the unrepaired, repaired or all data without
   streaming, and catch repaired data that differs.
 `internal/cluster/placements_test.go` checks that quorum reads and writes
@@ -533,8 +544,10 @@ footprints equal those of every combination of steps on random rings
 on one movement they are its own and the others' where they meet it,
 that a join the rack rule skips does not conflict with a leave whose
 walk crosses it, that a replication change is refused while a movement
-moves the keyspace's ranges (and through CQL during a leave, until it is
-cancelled), a decommission
+moves the keyspace's ranges under the old replication or the new one
+(and through CQL during a leave, until it is cancelled, and off a data
+center a leave moves), which keyspaces are created during movements,
+replacements that reuse the dead node's address, a decommission
 running to its end while a node joins elsewhere, and cancelling a leave
 from LEAVING and MID_LEAVE; `internal/db/cancel_test.go` checks cancelling a dead joiner from
 JOINING and MID_JOIN (removenode refuses it; another node joins after),

@@ -385,3 +385,54 @@ func repairedMismatches(d *DB) float64 {
 	_ = d.metrics.repairedMismatches.Write(&m)
 	return m.GetCounter().GetValue()
 }
+
+// TestClusterIncrementalRepairCoordinatorDecides resolves sessions whose
+// coordinator, node 0, is a participant, as in real sessions: its record
+// is the decision. A session it failed stays failed once the records
+// expire; one it finalized finalizes even if another peer lost it.
+func TestClusterIncrementalRepairCoordinatorDecides(t *testing.T) {
+	c := newTestCluster(t, 3)
+	c.ok(0, quorum, "CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}")
+	c.ok(0, quorum, "CREATE TABLE ks.kv (k int PRIMARY KEY, v text)")
+	time.Sleep(200 * time.Millisecond)
+	parts := []string{c.addrs[0], c.addrs[1], c.addrs[2]}
+	coord := c.nodes[0].proxy
+	at := time.Now().Unix()
+	later := time.Now().Add(repairSessionKeep + time.Hour)
+
+	// Node 1 promised, then was cut off; the coordinator failed the
+	// session on itself and node 2 (node 2's promise failed). A day
+	// later both have dropped their records: node 1 must not take their
+	// silence for a decision to finalize.
+	c.ok(0, all, "INSERT INTO ks.kv (k, v) VALUES (1, 'x')")
+	require.NoError(t, coord.repairStepAs(c.addrs[1], "c0de", parts, at))
+	for _, n := range []int{0, 2} {
+		_, err := coord.repairStep(c.addrs[n], treeRequest{Op: "prepare", Session: "c0de", Coordinator: c.addrs[0], Participants: parts})
+		require.NoError(t, err)
+		_, err = coord.repairStep(c.addrs[n], treeRequest{Op: "fail", Session: "c0de"})
+		require.NoError(t, err)
+		c.nodes[n].proxy.resolveRepairs(later) // drops the ended record
+		require.Equal(t, "", stateOf(t, c, n, "c0de"))
+	}
+	c.nodes[1].proxy.resolveRepairs(later)
+	require.Equal(t, sessionFailed, stateOf(t, c, 1, "c0de"))
+	s := kvStatus(t, c.nodes[1])
+	require.Zero(t, s.PendingBytes)
+	require.Zero(t, s.RepairedBytes, "an aborted session is not repaired")
+
+	// All promised; the coordinator finalized itself, then node 2 lost
+	// its record: node 1 finalizes, as the coordinator decided.
+	c.ok(0, all, "INSERT INTO ks.kv (k, v) VALUES (2, 'x')")
+	for _, n := range []int{0, 1, 2} {
+		require.NoError(t, coord.repairStepAs(c.addrs[n], "c0df", parts, at+1))
+	}
+	_, err := coord.repairStep(c.addrs[0], treeRequest{Op: "finalize", Session: "c0df", RepairedAt: at + 1})
+	require.NoError(t, err)
+	p2 := c.nodes[2].proxy
+	p2.repairMu.Lock()
+	delete(p2.repairSessions, "c0df")
+	require.NoError(t, p2.saveRepairSessionsLocked())
+	p2.repairMu.Unlock()
+	c.nodes[1].proxy.resolveRepairs(time.Now().Add(time.Hour))
+	require.Equal(t, sessionFinalized, stateOf(t, c, 1, "c0df"))
+}

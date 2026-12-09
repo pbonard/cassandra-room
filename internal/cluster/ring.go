@@ -313,9 +313,19 @@ func NewReplicaSelector(replication map[string]string, racks map[string]map[stri
 // nothing.
 func (s *ReplicaSelector) Done() bool { return s.pending == 0 }
 
-func hasAddr(ns []*Node, addr string) bool {
+// nodeID identifies a node in a replica walk: its host id, as a
+// replacement may reuse the dead node's address (its address without one,
+// in tests).
+func nodeID(n *Node) string {
+	if n.HostID != "" {
+		return n.HostID
+	}
+	return n.Addr
+}
+
+func hasNode(ns []*Node, id string) bool {
 	for _, n := range ns {
-		if n.Addr == addr {
+		if nodeID(n) == id {
 			return true
 		}
 	}
@@ -347,7 +357,7 @@ func (s *ReplicaSelector) inDC(dc, rack string) (have, racks int, used bool) {
 
 // Add feeds the owner of the walk's next token, and reports Done.
 func (s *ReplicaSelector) Add(n *Node) bool {
-	if s.pending == 0 || hasAddr(s.out, n.Addr) || hasAddr(s.skipped, n.Addr) {
+	if s.pending == 0 || hasNode(s.out, nodeID(n)) || hasNode(s.skipped, nodeID(n)) {
 		return s.pending == 0
 	}
 	if !s.nts {
@@ -427,7 +437,7 @@ func (s *ReplicaSelector) dcsOf() []string {
 func (s *ReplicaSelector) pick(buf []string, ns []*Node, dc string) []string {
 	for _, n := range ns {
 		if !s.nts || n.DataCenter == dc {
-			buf = append(buf, n.Addr)
+			buf = append(buf, nodeID(n))
 		}
 	}
 	return buf
@@ -502,12 +512,12 @@ func PairKey(a, b *ReplicaSelector) string {
 func (s *ReplicaSelector) Key() string {
 	var b strings.Builder
 	for _, n := range s.out {
-		b.WriteString(n.Addr)
+		b.WriteString(nodeID(n))
 		b.WriteByte(0)
 	}
 	b.WriteByte(1)
 	for _, n := range s.skipped {
-		b.WriteString(n.Addr)
+		b.WriteString(nodeID(n))
 		b.WriteByte(0)
 	}
 	return b.String()
@@ -577,8 +587,8 @@ func (r *Ring) ReplicaWalkEnd(replication map[string]string, t int64, racks map[
 		seen := map[string]bool{}
 		for i := 0; i < len(r.tokens); i++ {
 			n := r.owner[at(i)]
-			if !seen[n.Addr] {
-				seen[n.Addr] = true
+			if !seen[nodeID(n)] {
+				seen[nodeID(n)] = true
 				if len(seen) == rf {
 					return at(i), true
 				}
@@ -603,10 +613,10 @@ func (r *Ring) ReplicaWalkEnd(replication map[string]string, t int64, racks map[
 	for i := 0; i < len(r.tokens); i++ {
 		n := r.owner[at(i)]
 		dc := n.DataCenter
-		if seen[n.Addr] || have[dc] >= want[dc] {
+		if seen[nodeID(n)] || have[dc] >= want[dc] {
 			continue
 		}
-		seen[n.Addr] = true
+		seen[nodeID(n)] = true
 		if usedRacks[dc] == nil {
 			usedRacks[dc] = map[string]bool{}
 		}
