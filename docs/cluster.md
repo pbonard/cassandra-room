@@ -369,10 +369,13 @@ container to set per-pod flags.
   and keyspaces the movements do not touch are not held up. A
   `CREATE KEYSPACE` is refused if movements in progress would share
   ranges of the new keyspace, or if leaves in progress would leave it
-  fewer nodes than its replication factor; otherwise it is created, as
-  it holds no data yet. Nodes are told apart by host id, so a
-  replacement that reuses the dead node's address (a pod of a
-  StatefulSet) keeps both in the walks.
+  fewer nodes than its replication factor (a leave counts until it is
+  done, MID_LEAVE included); otherwise it is created, as it holds no
+  data yet. Nodes are told apart by host id, so a replacement that
+  reuses the dead node's address (a pod of a StatefulSet) keeps both in
+  the walks and rings. Cancel and removenode take an address or a host
+  id; an address both nodes share names the moving one for a cancel and
+  the replaced one for a removenode.
 - **Bootstrap**: a new node catches up with the metadata, then commits its
   registration as JOINING (TCM's PrepareJoin: from that epoch writes also
   go to it), waits for the barrier, streams the ranges it will own from
@@ -401,7 +404,7 @@ container to set per-pod flags.
      those streams change a pending set, so afterwards every replica's set
      holds the same data.
   3. **Finalize.** Every replica first promises that it still holds the
-     session. Once all have, the session is decided: every replica marks
+     session, the coordinator last. Once all have, the session is decided: every replica marks
      its pending set repaired at the session's start. A replica the
      finalize does not reach stays promised, and finalizes later (below).
 
@@ -416,8 +419,9 @@ container to set per-pod flags.
   participants (Cassandra's LocalSessions): one finalized finalizes it,
   one failed fails it, one only prepared (or unreachable) makes it wait,
   and otherwise it finalizes: all promised, the coordinator had decided
-  so. The coordinator finalizes itself first, so its record is the
-  decision: if the coordinator no longer knows the session (it failed it
+  so. The coordinator promises only after every other participant and
+  finalizes itself first, so its record is the decision (a coordinator
+  restarted before all promised fails the session at startup): if the coordinator no longer knows the session (it failed it
   more than a day ago, or lost its disk), the session fails. Another
   participant that lost the session counts for neither: it may have
   finalized before, and the data it had is the same, every participant
@@ -529,7 +533,8 @@ bootstrap streaming, repair of divergent replicas and decommission.
   by its coordinator fails, failing the promised ones with it. A peer
   that lost a finalized session (its disk) does not make the others
   fail it, while a coordinator that no longer knows a session it failed
-  does.
+  does. A coordinator stopped after some promises has not promised
+  itself.
 - Previews compare the unrepaired, repaired or all data without
   streaming, and catch repaired data that differs.
 `internal/cluster/placements_test.go` checks that quorum reads and writes

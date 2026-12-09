@@ -362,6 +362,12 @@ func (p *proxy) resolveRepair(s repairSession) {
 	}
 }
 
+// repairCrashAfterPromise, in tests, stops a session as a coordinator
+// crash would, once n participants promised.
+var repairCrashAfterPromise func(n int) bool
+
+var errRepairCrash = errors.New("db: repair coordinator crashed (test)")
+
 // repairStepResult answers a step: the bytes of the pending sets of a
 // prepare, the state of a session for a status.
 type repairStepResult struct {
@@ -785,15 +791,21 @@ func (d *DB) incrementalRepair(o RepairOptions, segment []lsm.TokenRange) (Repai
 	// the session (Cassandra's two-phase finalize: propose, then commit).
 	// Once all have promised, the session is decided: a replica the
 	// finalize does not reach stays promised, and its janitor finalizes
-	// it from the others' states. This node, a participant, finalizes
-	// first: its record is then the decision the others ask for.
-	for _, a := range participants {
+	// it from the others' states. This node, a participant, promises
+	// last and finalizes first: its record is then the decision the
+	// others ask for, and it is promised only once all the others are
+	// (so a coordinator restarted before deciding fails the session at
+	// startup, and never finalizes it from peers that forgot it).
+	others := slices.DeleteFunc(slices.Clone(participants), func(a string) bool { return a == p.self })
+	for i, a := range append(slices.Clone(others), p.self) {
 		if _, err := p.repairStep(a, treeRequest{Op: "promise", Session: session, RepairedAt: started}); err != nil {
 			return fail(err)
 		}
+		if repairCrashAfterPromise != nil && repairCrashAfterPromise(i+1) {
+			return st, errRepairCrash
+		}
 	}
-	order := append([]string{p.self}, slices.DeleteFunc(slices.Clone(participants), func(a string) bool { return a == p.self })...)
-	for _, a := range order {
+	for _, a := range append([]string{p.self}, others...) {
 		var err error
 		for attempt := 0; attempt < finalizeAttempts; attempt++ {
 			if attempt > 0 {

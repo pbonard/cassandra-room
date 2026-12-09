@@ -26,3 +26,18 @@ func TestRandomTokensUniform(t *testing.T) {
 		require.InDelta(t, n/4, c, n/40, "quarter %d of the ring holds %d tokens", q, c)
 	}
 }
+
+// TestRingNodesSameAddress: a node being removed and a new one joining
+// on the address it had are both in the ring.
+func TestRingNodesSameAddress(t *testing.T) {
+	ring := NewRing([]Node{
+		{Addr: "a", HostID: "old", Status: StatusLeaving, Tokens: []int64{0}},
+		{Addr: "a", HostID: "new", Status: StatusMidJoin, Tokens: []int64{100}},
+		{Addr: "b", HostID: "b", Status: StatusNormal, Tokens: []int64{200}},
+	})
+	var ids []string
+	for _, n := range ring.Nodes() {
+		ids = append(ids, n.HostID)
+	}
+	require.Equal(t, []string{"new", "old", "b"}, ids)
+}

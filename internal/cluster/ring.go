@@ -145,7 +145,7 @@ func ringOf(states []Node, owns func(*Node) bool) *Ring {
 		if !owns(s) {
 			continue
 		}
-		r.nodes[s.Addr] = s
+		r.nodes[nodeID(s)] = s // a replacement may reuse an address
 		for _, t := range s.Tokens {
 			if _, dup := r.owner[t]; !dup {
 				r.tokens = append(r.tokens, t)
@@ -195,7 +195,12 @@ func (r *Ring) Nodes() []*Node {
 	for _, n := range r.nodes {
 		out = append(out, n)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Addr < out[j].Addr })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Addr != out[j].Addr {
+			return out[i].Addr < out[j].Addr
+		}
+		return nodeID(out[i]) < nodeID(out[j])
+	})
 	return out
 }
 
