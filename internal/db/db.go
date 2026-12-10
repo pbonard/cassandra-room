@@ -74,6 +74,9 @@ type DB struct {
 	// installed (OnSchemaChange).
 	schemaEventsMu sync.Mutex
 	schemaEvents   func([]*message.SchemaChangeEvent)
+	// nodeEvents tells clients of nodes joining, leaving, moving, going up
+	// and down (OnNodeEvent).
+	nodeEvents nodeEvents
 	// schemas are recent metadata snapshots, for transactions made at an
 	// earlier one (see pinnedSchema).
 	schemas schemaHistory

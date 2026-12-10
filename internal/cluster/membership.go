@@ -52,6 +52,10 @@ type EndpointState struct {
 	Epoch      int64 // the node's cluster metadata epoch
 	Generation int64
 	Version    int64
+	// Serving reports whether the node accepts client connections on its
+	// native port (Cassandra's RPC_READY): clients are told of a node
+	// that joined, or came back up, only once it does.
+	Serving bool `json:",omitempty"`
 }
 
 func (s *EndpointState) newer(o *EndpointState) bool {
@@ -187,6 +191,15 @@ func (g *Gossiper) IsAlive(addr string) bool {
 	defer g.mu.Unlock()
 	m := g.members[addr]
 	return m != nil && m.Liveness != stateDead
+}
+
+// Serving reports whether a node is up (as IsAlive) and accepts client
+// connections (EndpointState.Serving). The local node is always up.
+func (g *Gossiper) Serving(addr string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	m := g.members[addr]
+	return m != nil && m.Liveness != stateDead && m.State.Serving
 }
 
 // AddSeeds adds addresses to contact at start and when no member is known
@@ -513,7 +526,7 @@ func (g *Gossiper) alive(msg message) {
 	}
 	changed := false
 	if msg.State != nil && msg.State.newer(&m.State) {
-		changed = msg.State.Epoch != m.State.Epoch
+		changed = msg.State.Epoch != m.State.Epoch || msg.State.Serving != m.State.Serving
 		if msg.State.Generation > m.State.Generation {
 			m.Incarnation = 0 // a new life
 		}

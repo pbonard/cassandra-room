@@ -271,6 +271,8 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 		return err
 	}
 	p.g.OnChange(p.membershipChanged)
+	// Nodes going up or down, or starting or stopping to serve clients.
+	p.g.OnChange(d.refreshNodeStatus)
 	p.g.OnLiveness(func(addr string, up bool) {
 		if up {
 			p.downSince.Delete(addr)

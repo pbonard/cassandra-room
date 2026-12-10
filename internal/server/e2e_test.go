@@ -248,33 +248,7 @@ func TestGocqlAuth(t *testing.T) {
 // TestGocqlCluster runs gocql against three nodes on 127.0.0.1-3 (same
 // native port), found through system.peers.
 func TestGocqlCluster(t *testing.T) {
-	var lns []net.Listener
-	var port int
-	for attempt := 0; attempt < 20 && len(lns) < 3; attempt++ {
-		for _, l := range lns {
-			l.Close()
-		}
-		lns = nil
-		first, err := net.Listen("tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		port = first.Addr().(*net.TCPAddr).Port
-		lns = append(lns, first)
-		for i := 2; i <= 3; i++ {
-			l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.%d:%d", i, port))
-			if err != nil {
-				break
-			}
-			lns = append(lns, l)
-		}
-	}
-	require.Len(t, lns, 3)
-	var storage []string
-	for i := 0; i < 3; i++ {
-		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.%d:0", i+1))
-		require.NoError(t, err)
-		storage = append(storage, l.Addr().String())
-		l.Close()
-	}
+	lns, port, storage := clusterAddrs(t, 3)
 	for i := 0; i < 3; i++ {
 		d, err := db.Open("db", db.Options{FS: vfs.NewMem(), Address: net.IPv4(127, 0, 0, byte(i+1)), Port: port,
 			Cluster: &db.ClusterOptions{ListenAddress: storage[i], Seeds: []string{storage[0]}, NumTokens: 8,
@@ -324,6 +298,37 @@ func TestGocqlCluster(t *testing.T) {
 		}
 		return len(seen) == 3
 	}, 5*time.Second, 100*time.Millisecond, "token-aware routing reaches every node")
+}
+
+// clusterAddrs listens on the same native port at 127.0.0.1 to n, and
+// picks an internode address for each node.
+func clusterAddrs(t *testing.T, n int) (lns []net.Listener, port int, storage []string) {
+	t.Helper()
+	for attempt := 0; attempt < 20 && len(lns) < n; attempt++ {
+		for _, l := range lns {
+			l.Close()
+		}
+		lns = nil
+		first, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		port = first.Addr().(*net.TCPAddr).Port
+		lns = append(lns, first)
+		for i := 2; i <= n; i++ {
+			l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.%d:%d", i, port))
+			if err != nil {
+				break
+			}
+			lns = append(lns, l)
+		}
+	}
+	require.Len(t, lns, n)
+	for i := 0; i < n; i++ {
+		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.%d:0", i+1))
+		require.NoError(t, err)
+		storage = append(storage, l.Addr().String())
+		l.Close()
+	}
+	return lns, port, storage
 }
 
 func fastMembership() *cluster.Config {

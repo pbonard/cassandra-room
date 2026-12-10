@@ -138,8 +138,35 @@ Clients that `REGISTER` for `SCHEMA_CHANGE` events are pushed one (on
 stream -1) for each keyspace, table and user type created, altered or
 dropped, by every node as it installs the metadata version; a dropped
 keyspace is one event. Drivers that cache the schema (gocql v2, the Java
-driver) refresh their metadata on them. Topology and status events are not
-sent.
+driver) refresh their metadata on them.
+
+In a cluster, clients that `REGISTER` for `TOPOLOGY_CHANGE` and
+`STATUS_CHANGE` are told of the other nodes' changes, as Cassandra's
+`Server.EventNotifier` and TCM's `ClientNotificationListener` tell them
+(`internal/db/node_events.go`), at each node's client address:
+
+- `NEW_NODE`, `REMOVED_NODE` and `MOVED_NODE` come from the cluster
+  metadata each node installs: a node entering the ring (`NORMAL`, or a
+  leaving step if its join was missed), leaving it (`LEFT`), or whose
+  tokens changed; a node whose client address changed is removed at the
+  old one and added at the new one, and a replaced node is removed before
+  its replacement is added;
+- `UP` and `DOWN` come from gossip: a ring member is up while it is alive
+  and serving clients. A node gossips whether it serves clients
+  (`Serving`, Cassandra's `RPC_READY`): the native protocol server sets it
+  as it starts listening and clears it when shutting down, before
+  draining, so drivers move their requests elsewhere at once.
+
+`NEW_NODE` waits until the node serves clients (a driver told earlier
+could not connect to it); an event repeating the last one sent about a
+node is not sent again; a node does not announce its own status, nor its
+own join (its clients find it in the ring); and an event about another
+node at this node's own client address is not sent (CASSANDRA-10052).
+Drivers add, drop and reconnect to nodes on these events instead of
+waiting for their own reconnection schedule (gocql, for one, retries a
+down node every minute by default). Nodes of an earlier version do not gossip
+`Serving`, so they are not announced up (or as new) until they run this
+one.
 
 Also virtual: `system.size_estimates` and `system.table_estimates` (per
 table and primary range, estimated from the engine's row counts and a
@@ -264,7 +291,12 @@ cqlsh that read them work.
   change events (`TestSchemaChangeEvents`), and `TestGocql`, which runs the
   gocql driver (`github.com/apache/cassandra-gocql-driver/v2`) over TCP
   with protocols v3 and v4: every common type, paging, batches, LWT, TTL,
-  error codes and schema metadata (refreshed from the events). cqlsh 6.2 (Python driver, protocol v5) was also checked by hand:
+  error codes and schema metadata (refreshed from the events). `TestNodeEvents` (each client gets the node events it registered for)
+  and `TestGocqlNodeEvents`: gocql, connected to one node of a cluster,
+  adds a node that joins, uses one that restarts serving clients again
+  long before its own reconnection schedule, and drops one that leaves;
+  `db.TestClusterNodeEvents` checks the events a node sends, and
+  `db.TestTopologyChanges` the ring changes derived from node states. cqlsh 6.2 (Python driver, protocol v5) was also checked by hand:
   queries, DESCRIBE and `system.local` display correctly.
 
 `BenchmarkExecute` (in-process, no network, one core): a 6-column insert
