@@ -248,6 +248,15 @@ type ColumnDef struct {
 	Name   string
 	Type   string
 	Static bool
+	Mask   *ColumnMask
+}
+
+// ColumnMask is MASKED WITH function(args) (or MASKED WITH DEFAULT, the
+// function mask_default): a masking function whose first argument, the
+// column's value, is left out.
+type ColumnMask struct {
+	Function string // as written, maybe qualified (system.mask_inner)
+	Args     []Term
 }
 
 // CreateTable is CREATE TABLE.
@@ -270,6 +279,15 @@ type AlterTable struct {
 	Drop            []string
 	Rename          [][2]string
 	Properties      []Property
+	// Alter is ALTER [IF EXISTS] column MASKED WITH ... | DROP MASKED.
+	Alter *AlterColumn
+}
+
+// AlterColumn is ALTER TABLE's ALTER clause: a new mask, or nil to drop it.
+type AlterColumn struct {
+	Name     string
+	IfExists bool
+	Mask     *ColumnMask
 }
 
 // DropTable is DROP TABLE.

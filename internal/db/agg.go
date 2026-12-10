@@ -46,7 +46,10 @@ func (a *aggState) add(q *query, r *rowData) error {
 	for i, s := range a.sels {
 		var v []byte
 		if s.col != nil {
-			v = r.value(s.col)
+			var err error
+			if v, err = q.value(s.col, r); err != nil {
+				return err
+			}
 			if v == nil {
 				continue
 			}

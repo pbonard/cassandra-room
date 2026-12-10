@@ -26,9 +26,22 @@ func (d *DB) prepareDDL(session string, st cql.Statement) (*ddlStmt, error) {
 		if _, err := keyspaceOf(s.Keyspace, session); err != nil {
 			return nil, err
 		}
+		for _, c := range s.Columns {
+			if c.Mask != nil && !d.opts.DynamicDataMasking {
+				return nil, invalidf("%s", maskingDisabled)
+			}
+		}
 	case *cql.AlterTable:
 		if _, err := keyspaceOf(s.Keyspace, session); err != nil {
 			return nil, err
+		}
+		// Masks can be dropped, not created, while masking is disabled.
+		masks := s.Alter != nil && s.Alter.Mask != nil
+		for _, c := range s.Add {
+			masks = masks || c.Mask != nil
+		}
+		if masks && !d.opts.DynamicDataMasking {
+			return nil, invalidf("%s", maskingDisabled)
 		}
 	case *cql.DropTable:
 		if _, err := keyspaceOf(s.Keyspace, session); err != nil {
@@ -284,7 +297,11 @@ func alterTable(k *Keyspace, t *Table, st *cql.AlterTable) (*Table, error) {
 			}
 			kind = Static
 		}
-		nt.Columns = append(nt.Columns, &Column{Name: def.Name, Type: typ, Kind: kind, Position: -1, ID: nt.NextColumnID})
+		mask, err := prepareMask(def.Name, typ, def.Mask)
+		if err != nil {
+			return nil, err
+		}
+		nt.Columns = append(nt.Columns, &Column{Name: def.Name, Type: typ, Kind: kind, Position: -1, ID: nt.NextColumnID, Mask: mask})
 		nt.NextColumnID++
 		nt.index()
 	}
@@ -314,6 +331,20 @@ func alterTable(k *Keyspace, t *Table, st *cql.AlterTable) (*Table, error) {
 		}
 		c.Name = rn[1]
 		nt.index()
+	}
+	if a := st.Alter; a != nil {
+		c := nt.byName[a.Name]
+		if c == nil {
+			if !a.IfExists {
+				return nil, invalidf("Column with name '%s' doesn't exist on table '%s'", a.Name, t.Name)
+			}
+		} else {
+			mask, err := prepareMask(c.Name, c.Type, a.Mask)
+			if err != nil {
+				return nil, err
+			}
+			c.Mask = mask
+		}
 	}
 	if len(st.Properties) > 0 {
 		if err := applyTableProperties(&nt.Params, st.Properties); err != nil {

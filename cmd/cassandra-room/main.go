@@ -43,6 +43,7 @@ func main() {
 		clusterName           = flag.String("cluster-name", "Test Cluster", "Cluster name reported in system.local")
 		authenticator         = flag.String("authenticator", "AllowAllAuthenticator", "AllowAllAuthenticator or PasswordAuthenticator (default superuser cassandra/cassandra)")
 		authorizer            = flag.String("authorizer", "AllowAllAuthorizer", "AllowAllAuthorizer or CassandraAuthorizer")
+		dataMasking           = flag.Bool("dynamic-data-masking", false, "Enable column masks, MASKED WITH (dynamic_data_masking_enabled)")
 		listenAddress         = flag.String("listen-address", "", "Internode address host:port (listen_address and storage_port); empty runs a single node")
 		seeds                 = flag.String("seeds", "", "Comma-separated internode addresses of seed nodes")
 		internodeCert         = flag.String("internode-cert", "", "PEM certificate for internode TLS (with -internode-key and -internode-ca)")
@@ -100,7 +101,8 @@ func main() {
 		ip = net.IPv4(127, 0, 0, 1) // a single node, for local use
 	}
 	opts := db.Options{SyncWrites: *commitlogSync == "batch", ClusterName: *clusterName, Address: ip, Port: port,
-		Authenticator: *authenticator == "PasswordAuthenticator", Authorizer: *authorizer == "CassandraAuthorizer"}
+		Authenticator: *authenticator == "PasswordAuthenticator", Authorizer: *authorizer == "CassandraAuthorizer",
+		DynamicDataMasking: *dataMasking}
 	opts.DataCenter, opts.Rack = *dataCenter, *rack
 	if *listenAddress != "" {
 		opts.Cluster = &db.ClusterOptions{ListenAddress: *listenAddress, NumTokens: *numTokens, ReplaceAddress: *replaceAddress,

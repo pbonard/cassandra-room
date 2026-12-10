@@ -1417,6 +1417,9 @@ func (p *parser) createTable() (*CreateTable, error) {
 			if p.word("static") {
 				col.Static = true
 			}
+			if col.Mask, err = p.columnMask(); err != nil {
+				return nil, err
+			}
 			if p.word("primary") {
 				if err := p.expectWord("key"); err != nil {
 					return nil, err
@@ -1504,6 +1507,9 @@ func (p *parser) alterTable() (*AlterTable, error) {
 				return nil, err
 			}
 			col := ColumnDef{Name: name, Type: typ, Static: p.word("static")}
+			if col.Mask, err = p.columnMask(); err != nil {
+				return nil, err
+			}
 			s.Add = append(s.Add, col)
 			if !paren || !p.punct(",") {
 				break
@@ -1545,10 +1551,73 @@ func (p *parser) alterTable() (*AlterTable, error) {
 	case p.word("with"):
 		s.Properties, err = p.properties()
 		return s, err
+	case p.word("alter"):
+		a := &AlterColumn{}
+		if a.IfExists, err = p.ifExists(); err != nil {
+			return nil, err
+		}
+		if a.Name, err = p.ident(); err != nil {
+			return nil, err
+		}
+		if p.word("drop") {
+			if err := p.expectWord("masked"); err != nil {
+				return nil, err
+			}
+		} else {
+			if !p.isWord("masked") {
+				return nil, &UnsupportedError{Statement: "ALTER TABLE"}
+			}
+			if a.Mask, err = p.columnMask(); err != nil {
+				return nil, err
+			}
+		}
+		s.Alter = a
 	default:
 		return nil, &UnsupportedError{Statement: "ALTER TABLE"}
 	}
 	return s, nil
+}
+
+// columnMask parses an optional MASKED WITH clause.
+func (p *parser) columnMask() (*ColumnMask, error) {
+	if !p.word("masked") {
+		return nil, nil
+	}
+	if err := p.expectWord("with"); err != nil {
+		return nil, err
+	}
+	if p.word("default") {
+		return &ColumnMask{Function: "mask_default"}, nil
+	}
+	name, err := p.ident()
+	if err != nil {
+		return nil, err
+	}
+	if p.punct(".") {
+		fn, err := p.ident()
+		if err != nil {
+			return nil, err
+		}
+		name += "." + fn
+	}
+	if err := p.expectPunct("("); err != nil {
+		return nil, err
+	}
+	m := &ColumnMask{Function: name}
+	if p.punct(")") {
+		return m, nil
+	}
+	for {
+		t, err := p.term()
+		if err != nil {
+			return nil, err
+		}
+		m.Args = append(m.Args, t)
+		if !p.punct(",") {
+			break
+		}
+	}
+	return m, p.expectPunct(")")
 }
 
 func (p *parser) describe() (*Describe, error) {
