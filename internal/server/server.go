@@ -77,23 +77,46 @@ func New(d *db.DB) *Server {
 		serverCancel:      cancel,
 	}
 	d.OnSchemaChange(s.pushSchemaChanges)
+	d.OnNodeEvent(s.pushNodeEvent)
 	return s
+}
+
+// eventSessionsFor returns the sessions registered for an event type.
+func (s *Server) eventSessionsFor(t primitive.EventType) []*Session {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []*Session
+	for sess := range s.eventSessions {
+		if sess.registered(t) {
+			out = append(out, sess)
+		}
+	}
+	return out
+}
+
+// pushNodeEvent pushes a topology or status change (a node joined, left,
+// moved, went up or down) to the clients registered for its type.
+func (s *Server) pushNodeEvent(ev message.Message) {
+	var t primitive.EventType
+	switch ev.(type) {
+	case *message.TopologyChangeEvent:
+		t = primitive.EventTypeTopologyChange
+	case *message.StatusChangeEvent:
+		t = primitive.EventTypeStatusChange
+	default:
+		return
+	}
+	for _, sess := range s.eventSessionsFor(t) {
+		// Stream -1: an event, not a response.
+		_ = s.writeFrame(sess.conn, sess, frame.NewFrame(sess.protocolVersion(), -1, ev))
+	}
 }
 
 // pushSchemaChanges pushes schema changes to the clients registered for
 // SCHEMA_CHANGE events (as each node does for the metadata versions it
 // installs).
 func (s *Server) pushSchemaChanges(evs []*message.SchemaChangeEvent) {
-	s.mu.RLock()
-	sessions := make([]*Session, 0, len(s.eventSessions))
-	for sess := range s.eventSessions {
-		sessions = append(sessions, sess)
-	}
-	s.mu.RUnlock()
-	for _, sess := range sessions {
-		if !sess.registered(primitive.EventTypeSchemaChange) {
-			continue
-		}
+	for _, sess := range s.eventSessionsFor(primitive.EventTypeSchemaChange) {
 		v := sess.protocolVersion()
 		for _, ev := range evs {
 			if !v.SupportsSchemaChangeTarget(ev.Target) {
@@ -128,11 +151,19 @@ func (s *Server) Serve(ln net.Listener) error {
 		return net.ErrClosed
 	}
 	s.listeners[ln] = struct{}{}
+	if len(s.listeners) == 1 {
+		// Other nodes tell their clients this node is up (RPC_READY).
+		s.db.SetServing(true)
+	}
 	s.mu.Unlock()
 
 	defer func() {
 		s.mu.Lock()
 		delete(s.listeners, ln)
+		// (Shutdown already said so, before draining.)
+		if len(s.listeners) == 0 && !s.closed {
+			s.db.SetServing(false)
+		}
 		s.mu.Unlock()
 		_ = ln.Close()
 	}()
@@ -187,6 +218,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.closed = true
 	s.shuttingDown = true
+	// Other nodes tell their clients this node is down, so drivers move
+	// their requests elsewhere while it drains (Cassandra's drain).
+	s.db.SetServing(false)
 	for ln := range s.listeners {
 		_ = ln.Close()
 	}
