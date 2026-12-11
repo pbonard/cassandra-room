@@ -67,6 +67,17 @@ var systemTables = map[string]map[string]string{
 			native_address text, state text, data_center text, rack text, release_version text,
 			tokens set<text>, cms_member boolean, replaces uuid, PRIMARY KEY ((host_id)))`,
 	},
+	// system_virtual_schema describes the virtual keyspaces (system_views and
+	// itself), as Cassandra's VirtualSchemaKeyspace does. The Java driver 3.x
+	// (cassandra-stress, among others) reads it on connection to servers that
+	// report 4.0 or later, and fails to connect without it.
+	"system_virtual_schema": {
+		"keyspaces": `CREATE TABLE keyspaces (keyspace_name text, PRIMARY KEY ((keyspace_name)))`,
+		"tables":    `CREATE TABLE tables (keyspace_name text, table_name text, comment text, PRIMARY KEY ((keyspace_name), table_name))`,
+		"columns": `CREATE TABLE columns (keyspace_name text, table_name text, column_name text,
+			clustering_order text, column_name_bytes blob, kind text, position int, type text,
+			PRIMARY KEY ((keyspace_name), table_name, column_name))`,
+	},
 	"system_schema": {
 		"keyspaces": `CREATE TABLE keyspaces (keyspace_name text, durable_writes boolean,
 			replication frozen<map<text, text>>, PRIMARY KEY ((keyspace_name)))`,
@@ -148,6 +159,12 @@ func virtualRows(ks, table string) func(d *DB) []map[string][]byte {
 		return func(d *DB) []map[string][]byte { return peerRows(d, false) }
 	case "system.peers_v2":
 		return func(d *DB) []map[string][]byte { return peerRows(d, true) }
+	case "system_virtual_schema.keyspaces":
+		return virtualKeyspaceRows
+	case "system_virtual_schema.tables":
+		return virtualTableRows
+	case "system_virtual_schema.columns":
+		return func(d *DB) []map[string][]byte { return columnRowsOf(virtualSchemaKeyspaces(d)) }
 	case "system_schema.keyspaces":
 		return keyspaceRows
 	case "system_schema.tables":
@@ -366,9 +383,45 @@ func tableRows(d *DB) []map[string][]byte {
 	return out
 }
 
-func columnRows(d *DB) []map[string][]byte {
-	var out []map[string][]byte
+// virtualSchemaKeyspaces returns the keyspaces system_virtual_schema
+// describes: those Cassandra implements as virtual keyspaces.
+func virtualSchemaKeyspaces(d *DB) []*Keyspace {
+	var out []*Keyspace
 	for _, k := range sortedKeyspaces(d) {
+		if k.Name == "system_views" || k.Name == "system_virtual_schema" {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func virtualKeyspaceRows(d *DB) []map[string][]byte {
+	var out []map[string][]byte
+	for _, k := range virtualSchemaKeyspaces(d) {
+		out = append(out, map[string][]byte{"keyspace_name": textV(k.Name)})
+	}
+	return out
+}
+
+func virtualTableRows(d *DB) []map[string][]byte {
+	var out []map[string][]byte
+	for _, k := range virtualSchemaKeyspaces(d) {
+		for _, t := range k.Tables {
+			out = append(out, map[string][]byte{
+				"keyspace_name": textV(k.Name),
+				"table_name":    textV(t.Name),
+				"comment":       textV(t.Params.Comment),
+			})
+		}
+	}
+	return out
+}
+
+func columnRows(d *DB) []map[string][]byte { return columnRowsOf(sortedKeyspaces(d)) }
+
+func columnRowsOf(keyspaces []*Keyspace) []map[string][]byte {
+	var out []map[string][]byte
+	for _, k := range keyspaces {
 		for _, t := range k.Tables {
 			for _, c := range t.AllColumns() {
 				order := "none"
