@@ -551,3 +551,70 @@ func TestNetworkTopologyStrategyIdleRack(t *testing.T) {
 		require.Len(t, r.Replicas(repl, int64(i)*7919*1e12), 2)
 	}
 }
+
+// TestRestartRevivesDeadMember: a dead member that restarted (a new
+// generation, incarnation 0) is alive again as soon as its new state
+// arrives, whether gossiped or merged, without having to refute a
+// suspicion first. Serving is about that host id only.
+func TestRestartRevivesDeadMember(t *testing.T) {
+	m, err := NewMessaging("127.0.0.1:0")
+	require.NoError(t, err)
+	defer m.Close()
+	g := NewGossiper(m, EndpointState{}, nil)
+	old := EndpointState{Addr: "10.0.0.9:7000", HostID: "h1", Generation: 5, Serving: true}
+	b, _ := json.Marshal([]pushPullState{{State: old, Liveness: stateDead, Incarnation: 2}})
+	g.mergeState(b)
+	require.False(t, g.IsAlive(old.Addr))
+
+	restarted := EndpointState{Addr: old.Addr, HostID: "h1", Generation: 6, Serving: true}
+	g.alive(message{Kind: kindState, Node: old.Addr, Gen: restarted.Generation, State: &restarted})
+	require.True(t, g.IsAlive(old.Addr), "a new life")
+	require.True(t, g.Serving(old.Addr, "h1"))
+	require.False(t, g.Serving(old.Addr, "h2"), "another node's state at the address")
+
+	// Through push-pull: the state, then the alive message, of a new life.
+	g2 := NewGossiper(m, EndpointState{}, nil)
+	g2.mergeState(b)
+	again := restarted
+	again.Generation = 7
+	b, _ = json.Marshal([]pushPullState{{State: again, Liveness: stateAlive}})
+	g2.mergeState(b)
+	require.True(t, g2.IsAlive(old.Addr))
+}
+
+// TestAnnounce: a state announced reaches every member at once, before the
+// node stops, without waiting for gossip rounds (which here never come).
+func TestAnnounce(t *testing.T) {
+	var ms []*Messaging
+	var gs []*Gossiper
+	for i := 0; i < 3; i++ {
+		m, err := NewMessaging("127.0.0.1:0")
+		require.NoError(t, err)
+		ms = append(ms, m)
+	}
+	cfg := fastConfig()
+	cfg.GossipInterval, cfg.PushPullInterval, cfg.ProbeInterval = time.Hour, time.Hour, time.Hour
+	for i, m := range ms {
+		g := NewGossiper(m, EndpointState{HostID: string(rune('a' + i)), Serving: true}, []string{ms[0].Addr()})
+		g.SetConfig(cfg)
+		m.Start()
+		gs = append(gs, g)
+	}
+	for _, g := range gs {
+		g.Start() // push-pull with the seed
+	}
+	gs[0].pushPull(ms[1].Addr()) // node 1 learns of node 2 through node 0
+	gs[1].pushPull(ms[0].Addr())
+	require.True(t, gs[0].Serving(ms[2].Addr(), "c"))
+	require.True(t, gs[1].Serving(ms[2].Addr(), "c"))
+	gs[2].Update(func(s *EndpointState) { s.Serving = false })
+	gs[2].Announce()
+	gs[2].Stop()
+	ms[2].Close()
+	require.False(t, gs[0].Serving(ms[2].Addr(), "c"))
+	require.False(t, gs[1].Serving(ms[2].Addr(), "c"))
+	for i := 0; i < 2; i++ {
+		gs[i].Stop()
+		ms[i].Close()
+	}
+}

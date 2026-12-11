@@ -193,13 +193,16 @@ func (g *Gossiper) IsAlive(addr string) bool {
 	return m != nil && m.Liveness != stateDead
 }
 
-// Serving reports whether a node is up (as IsAlive) and accepts client
-// connections (EndpointState.Serving). The local node is always up.
-func (g *Gossiper) Serving(addr string) bool {
+// Serving reports whether the node with this host id at addr is up (as
+// IsAlive) and accepts client connections (EndpointState.Serving). The
+// gossip state at addr must be that node's: another node at the same
+// address (one replacing it, or replaced by it) says nothing about it.
+// The local node is always up.
+func (g *Gossiper) Serving(addr, hostID string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	m := g.members[addr]
-	return m != nil && m.Liveness != stateDead && m.State.Serving
+	return m != nil && m.Liveness != stateDead && m.State.Serving && m.State.HostID == hostID
 }
 
 // AddSeeds adds addresses to contact at start and when no member is known
@@ -269,6 +272,40 @@ func (g *Gossiper) every(d time.Duration, f func()) {
 			}
 		}
 	}()
+}
+
+// Announce sends the pending gossip (such as a state just updated) to every
+// member not known dead now, instead of to a few at the next gossip round,
+// and waits until they received it or the probe timeout passed. A node
+// about to stop uses it: its last state would otherwise never leave it.
+func (g *Gossiper) Announce() {
+	g.mu.Lock()
+	var targets []string
+	for a, m := range g.members {
+		if a != g.self && m.Liveness != stateDead {
+			targets = append(targets, a)
+		}
+	}
+	var msgs []message
+	for _, it := range g.queue {
+		msgs = append(msgs, it.msg)
+	}
+	g.mu.Unlock()
+	if len(msgs) == 0 || len(targets) == 0 {
+		return
+	}
+	b, _ := json.Marshal(msgs)
+	ctx, cancel := context.WithTimeout(context.Background(), g.cfg.ProbeTimeout)
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, t := range targets {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = g.m.Request(ctx, t, VerbBroadcast, b)
+		}()
+	}
+	wg.Wait()
 }
 
 // Stop stops probing and gossiping.
@@ -525,6 +562,9 @@ func (g *Gossiper) alive(msg message) {
 		return
 	}
 	changed := false
+	// The generation and incarnation known before this message: a newer
+	// state is applied first, and must not hide that it is a new life.
+	prevGen, prevInc := m.State.Generation, m.Incarnation
 	if msg.State != nil && msg.State.newer(&m.State) {
 		changed = msg.State.Epoch != m.State.Epoch || msg.State.Serving != m.State.Serving
 		if msg.State.Generation > m.State.Generation {
@@ -534,7 +574,7 @@ func (g *Gossiper) alive(msg message) {
 		g.queueLocked(msg)
 	}
 	var up []string
-	newer := gen > m.State.Generation || gen == m.State.Generation && msg.Inc > m.Incarnation
+	newer := gen > prevGen || gen == prevGen && msg.Inc > prevInc
 	// Only a newer generation or incarnation brings a member back: a newer
 	// state relayed late (the member's last before it died) does not.
 	if newer {

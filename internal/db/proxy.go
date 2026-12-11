@@ -272,6 +272,7 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 	}
 	p.g.OnChange(p.membershipChanged)
 	// Nodes going up or down, or starting or stopping to serve clients.
+	d.initNodeEvents()
 	p.g.OnChange(d.refreshNodeStatus)
 	p.g.OnLiveness(func(addr string, up bool) {
 		if up {
@@ -2631,8 +2632,11 @@ func (p *proxy) handleCounterMutation(ctx context.Context, from string, payload 
 
 func (p *proxy) peers() []cluster.Node {
 	var out []cluster.Node
-	for _, n := range p.d.schema.Load().Nodes {
-		if n.Addr != p.self && n.Status == cluster.StatusNormal {
+	// The ring members drivers are told of (node_events.go): leaving nodes
+	// too, until they left, but not one whose address a NORMAL node took.
+	s := p.d.schema.Load()
+	for id, n := range s.Nodes {
+		if id != p.d.local.HostID && ringMember(n.Status) && !shadowed(s, id, n) {
 			out = append(out, *n)
 		}
 	}
