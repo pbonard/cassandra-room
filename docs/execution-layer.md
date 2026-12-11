@@ -150,18 +150,32 @@ In a cluster, clients that `REGISTER` for `TOPOLOGY_CHANGE` and
   leaving step if its join was missed), leaving it (`LEFT`), or whose
   tokens changed; a node whose client address changed is removed at the
   old one and added at the new one, and a replaced node is removed before
-  its replacement is added;
+  its replacement is added. A node removed while another node joined at
+  its address is not announced removed when it finally leaves: the
+  address stays in the ring;
 - `UP` and `DOWN` come from gossip: a ring member is up while it is alive
   and serving clients. A node gossips whether it serves clients
   (`Serving`, Cassandra's `RPC_READY`): the native protocol server sets it
   as it starts listening and clears it when shutting down, before
-  draining, so drivers move their requests elsewhere at once.
+  draining, telling every live node at once (not at the next gossip
+  rounds: the node may stop right after), so drivers move their requests
+  elsewhere at once. A node's status is read from its own gossip state,
+  by host id: another node at the same address (replacing it, or
+  replaced by it) does not make it up.
 
 `NEW_NODE` waits until the node serves clients (a driver told earlier
-could not connect to it); an event repeating the last one sent about a
-node is not sent again; a node does not announce its own status, nor its
-own join (its clients find it in the ring); and an event about another
-node at this node's own client address is not sent (CASSANDRA-10052).
+could not connect to it), and a node waiting for it has no status or
+`MOVED_NODE` events meanwhile; an event repeating the last one sent about
+a node is not sent again, except `MOVED_NODE`, which each change of
+tokens sends; a node does not announce its own status, and its own join
+only if it already serves clients (otherwise its clients find it in the
+ring); and an event about another node at this node's own client address
+is not sent (CASSANDRA-10052).
+
+`system.peers` and `system.peers_v2` list the same ring members, leaving
+nodes included until they left, so that a driver refreshing its metadata
+on an event finds the node it was told of; a leaving node whose address a
+`NORMAL` node took is left out, as it is of status events.
 Drivers add, drop and reconnect to nodes on these events instead of
 waiting for their own reconnection schedule (gocql, for one, retries a
 down node every minute by default). Nodes of an earlier version do not gossip

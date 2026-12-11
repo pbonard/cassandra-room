@@ -82,8 +82,55 @@ func (d *DB) SetServing(serving bool) {
 	g := d.proxy.g
 	if g.Local().Serving != serving {
 		g.Update(func(s *cluster.EndpointState) { s.Serving = serving })
+		// Tell every node now rather than at the next gossip rounds: a node
+		// that stops serving is usually about to stop, and its gossip with it.
+		if serving {
+			go g.Announce()
+		} else {
+			g.Announce()
+		}
 	}
 	d.refreshNodeStatus()
+}
+
+// nodeServing reports whether a node is up and serving clients, as its
+// own gossip state says (not that of another node at its address), and is
+// not being replaced.
+func (d *DB) nodeServing(n *cluster.Node) bool {
+	return !d.proxy.replacedNode(n) && d.proxy.g.Serving(n.Addr, n.HostID)
+}
+
+// shadowed reports whether a ring member's client address is also that of
+// another, NORMAL, ring member (a node that joined at the address of one
+// still being removed): events are about addresses, which are the other
+// node's.
+func shadowed(s *Schema, id string, n *cluster.Node) bool {
+	if n.Status == cluster.StatusNormal {
+		return false
+	}
+	addr := nativeInet(n)
+	for oid, o := range s.Nodes {
+		if oid != id && o.Status == cluster.StatusNormal && (o.Addr == n.Addr || sameInet(addr, nativeInet(o))) {
+			return true
+		}
+	}
+	return false
+}
+
+// addressStaysInRing reports whether a node other than id has the client
+// address addr in the ring both in old and in next: drivers keep knowing
+// that address. (A node replacing id at its address in this very change is
+// not one: drivers are told id left, then the replacement joined.)
+func addressStaysInRing(old, next *Schema, id string, addr *primitive.Inet) bool {
+	for oid, o := range next.Nodes {
+		if oid == id || !ringMember(o.Status) || !sameInet(addr, nativeInet(o)) {
+			continue
+		}
+		if p := old.Nodes[oid]; p != nil && ringMember(p.Status) && sameInet(addr, nativeInet(p)) {
+			return true
+		}
+	}
+	return false
 }
 
 // nativeInet is the client address of a node, or nil if it has none.
@@ -145,6 +192,10 @@ func topologyChanges(old, next *Schema) []topologyChange {
 	}
 	// Removals first: a node replacing another at the same address is
 	// announced after the one it replaces is gone. Host ids order the rest.
+	// A node leaving an address another ring member already has (it was
+	// being removed while a new node joined there) is not announced
+	// removed: drivers would drop the address, which is still in the ring.
+	removed = slices.DeleteFunc(removed, func(c topologyChange) bool { return addressStaysInRing(old, next, c.hostID, c.addr) })
 	for _, l := range [][]topologyChange{removed, added, moved} {
 		slices.SortFunc(l, func(a, b topologyChange) int {
 			if a.hostID < b.hostID {
@@ -162,23 +213,26 @@ func topologyChanges(old, next *Schema) []topologyChange {
 // notifyTopologyChanges announces the ring changes from old to next, the
 // metadata this node just installed.
 func (d *DB) notifyTopologyChanges(old, next *Schema) {
-	if old == nil || d.proxy == nil {
+	if d.proxy == nil {
 		return
 	}
-	changes := topologyChanges(old, next)
 	e := &d.nodeEvents
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.announced = next
-	for _, c := range changes {
+	if old == nil {
+		return
+	}
+	for _, c := range topologyChanges(old, next) {
 		if c.addr == nil {
 			continue
 		}
 		switch c.typ {
 		case primitive.TopologyChangeTypeNewNode:
-			if !d.proxy.g.Serving(next.Nodes[c.hostID].Addr) {
-				// This node's own join is not held back: its clients,
-				// once it serves them, find it in the ring.
+			if !d.nodeServing(next.Nodes[c.hostID]) {
+				// This node's own join is not held back (Cassandra announces
+				// it too): its clients, once it serves them, find it in the
+				// ring.
 				if c.hostID == d.local.HostID {
 					continue
 				}
@@ -187,6 +241,10 @@ func (d *DB) notifyTopologyChanges(old, next *Schema) {
 				}
 				e.pendingJoin[c.hostID] = c.addr
 				continue
+			}
+		case primitive.TopologyChangeTypeMovedNode:
+			if _, ok := e.pendingJoin[c.hostID]; ok {
+				continue // announced new, with its tokens, once it serves clients
 			}
 		case primitive.TopologyChangeTypeRemovedNode:
 			delete(e.pendingJoin, c.hostID)
@@ -206,18 +264,28 @@ func (d *DB) refreshNodeStatus() {
 	e := &d.nodeEvents
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	s := e.announced
-	if s == nil {
-		s = d.schema.Load()
+	if e.announced != nil {
+		d.refreshNodeStatusLocked(e.announced)
 	}
-	d.refreshNodeStatusLocked(s)
+}
+
+// initNodeEvents sets the metadata whose ring members are those whose status
+// is announced, before gossip starts calling refreshNodeStatus: until then
+// metadata installed is not yet announced.
+func (d *DB) initNodeEvents() {
+	e := &d.nodeEvents
+	e.mu.Lock()
+	if e.announced == nil {
+		e.announced = d.schema.Load()
+	}
+	e.mu.Unlock()
 }
 
 func (d *DB) refreshNodeStatusLocked(s *Schema) {
 	e := &d.nodeEvents
 	ids := make([]string, 0, len(s.Nodes))
 	for id, n := range s.Nodes {
-		if ringMember(n.Status) {
+		if ringMember(n.Status) && !shadowed(s, id, n) {
 			ids = append(ids, id)
 		}
 	}
@@ -228,7 +296,7 @@ func (d *DB) refreshNodeStatusLocked(s *Schema) {
 		if addr == nil {
 			continue
 		}
-		up := d.proxy.g.Serving(n.Addr)
+		up := d.nodeServing(n)
 		if pending, ok := e.pendingJoin[id]; ok {
 			if !up {
 				continue
@@ -236,7 +304,7 @@ func (d *DB) refreshNodeStatusLocked(s *Schema) {
 			delete(e.pendingJoin, id)
 			d.topologyEventLocked(id, primitive.TopologyChangeTypeNewNode, pending)
 		}
-		if n.Addr == d.proxy.self {
+		if id == d.local.HostID {
 			continue
 		}
 		st := primitive.StatusChangeTypeDown
@@ -249,11 +317,13 @@ func (d *DB) refreshNodeStatusLocked(s *Schema) {
 
 // topologyEventLocked sends a topology event about a node unless it
 // repeats the last one (LatestEvent.forTopologyChange). A node removed is
-// forgotten: if it comes back, it is announced again.
+// forgotten: if it comes back, it is announced again. Moves are always
+// sent: each comes from tokens that changed in the metadata, and a driver
+// that missed the second one would keep the first move's token map.
 func (d *DB) topologyEventLocked(hostID string, t primitive.TopologyChangeType, addr *primitive.Inet) {
 	e := &d.nodeEvents
 	last, ok := e.last[hostID]
-	if ok && last.topology == t {
+	if ok && last.topology == t && t != primitive.TopologyChangeTypeMovedNode {
 		return
 	}
 	if t == primitive.TopologyChangeTypeRemovedNode {
@@ -268,10 +338,12 @@ func (d *DB) topologyEventLocked(hostID string, t primitive.TopologyChangeType, 
 // the last one (LatestEvent.forStatusChange).
 func (d *DB) statusEventLocked(hostID string, st primitive.StatusChangeType, addr *primitive.Inet) {
 	e := &d.nodeEvents
-	if last, ok := e.last[hostID]; ok && last.status == st {
+	last, ok := e.last[hostID]
+	if ok && last.status == st {
 		return
 	}
-	d.setLastLocked(hostID, lastNodeEvent{status: st})
+	last.status = st // the last topology event stays: it is still the last
+	d.setLastLocked(hostID, last)
 	d.sendNodeEventLocked(hostID, addr, &message.StatusChangeEvent{ChangeType: st, Address: addr})
 }
 
