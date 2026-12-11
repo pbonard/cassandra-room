@@ -1478,6 +1478,11 @@ func (p *parser) createTable() (*CreateTable, error) {
 		if !p.punct(",") {
 			break
 		}
+		// Like Cassandra's grammar, '(' tableColumns (',' tableColumns?)* ')',
+		// accept empty definitions: cassandra-stress creates counter1 with
+		// "(key blob PRIMARY KEY,\n, "C0" counter, ...".
+		for p.punct(",") {
+		}
 		if p.isPunct(")") {
 			break
 		}

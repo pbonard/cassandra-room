@@ -318,12 +318,23 @@ func TestMurmur3(t *testing.T) {
 	}
 }
 
+// The Java driver 3.x (cassandra-stress) reads system_virtual_schema on
+// connection, and gives up when it is missing.
+func TestVirtualSchema(t *testing.T) {
+	s := openTest(t, nil)
+	s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+	require.ElementsMatch(t, []string{"system_views", "system_virtual_schema"}, s.rows("SELECT keyspace_name FROM system_virtual_schema.keyspaces"))
+	require.Contains(t, s.rows("SELECT keyspace_name, table_name FROM system_virtual_schema.tables"), "system_views settings")
+	require.Contains(t, s.rows("SELECT table_name, column_name, kind, type FROM system_virtual_schema.columns WHERE keyspace_name = 'system_views'"), "settings name partition_key text")
+	require.Empty(t, s.rows("SELECT * FROM system_virtual_schema.tables WHERE keyspace_name = 'ks'"))
+}
+
 func TestDescribe(t *testing.T) {
 	s := openTest(t, nil)
 	s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
 	s.ok("USE ks")
 	s.ok(`CREATE TABLE "Mixed" (k int, "C" text, v int static, PRIMARY KEY ((k), "C")) WITH CLUSTERING ORDER BY ("C" DESC) AND comment = 'it''s'`)
-	require.Equal(t, []string{"ks keyspace ks", "system keyspace system", "system_schema keyspace system_schema", "system_traces keyspace system_traces", "system_views keyspace system_views"}, s.rows("DESCRIBE KEYSPACES"))
+	require.Equal(t, []string{"ks keyspace ks", "system keyspace system", "system_schema keyspace system_schema", "system_traces keyspace system_traces", "system_views keyspace system_views", "system_virtual_schema keyspace system_virtual_schema"}, s.rows("DESCRIBE KEYSPACES"))
 	require.Equal(t, []string{`ks table "Mixed"`}, s.rows("DESCRIBE TABLES"))
 	out := s.rows(`DESCRIBE TABLE "Mixed"`)
 	require.Len(t, out, 1)

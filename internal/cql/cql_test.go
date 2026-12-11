@@ -19,6 +19,8 @@ func TestParseStatements(t *testing.T) {
 			PRIMARY KEY ((category, points), id)
 		) WITH CLUSTERING ORDER BY (id DESC) AND comment = 'test table' AND gc_grace_seconds = 10;`,
 		`CREATE TABLE t (k int PRIMARY KEY, v text) WITH compaction = {'class': 'UnifiedCompactionStrategy', 'scaling_parameters': 'T4'}`,
+		// cassandra-stress's counter1: empty column definitions are allowed.
+		"CREATE TABLE IF NOT EXISTS keyspace1.counter1 (key blob PRIMARY KEY,\n, \"C0\" counter,, \"C1\" counter,) WITH compression = {}",
 		`SELECT id, WRITETIME(lastname), TTL(lastname), CAST(points AS double), token(category) FROM cycling.cyclist_category WHERE category = ? AND points IN (10, 20, 30) GROUP BY category, points ORDER BY id ASC PER PARTITION LIMIT 5 LIMIT 100 ALLOW FILTERING;`,
 		`SELECT DISTINCT category, points FROM cycling.cyclist_category;`,
 		`SELECT JSON id, lastname FROM cycling.cyclist_category WHERE category = :cat AND points = :pts;`,
