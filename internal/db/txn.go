@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/datastax/go-cassandra-native-protocol/message"
@@ -78,7 +79,18 @@ func (vs *vars) prepareReference(r *cql.Reference, name string, typ *types.Type)
 	if typ != nil && c.Type.String() != typ.String() {
 		return nil, invalidf("Invalid reference %s.%s of type %s for %s of type %s", r.Tuple, r.Column, c.Type, name, typ)
 	}
+	if !vs.returning && !strings.HasPrefix(r.Tuple, "\x00") {
+		vs.refUses = append(vs.refUses, refUse{t: ref.t, c: c})
+	}
 	return &refTerm{tuple: r.Tuple, column: r.Column}, nil
+}
+
+// refUse is a LET column a transaction uses other than to return it.
+// (The reads rewriteIncrements adds, named \x00..., are not uses: c += 1
+// keeps the value in its column.)
+type refUse struct {
+	t *Table
+	c *Column
 }
 
 type txnLet struct {
@@ -105,9 +117,13 @@ type txnStmt struct {
 	lets      []txnLet
 	sel       *selectStmt
 	returning []*refTerm
+	// retCols are the columns of returning, and retTables their tables.
+	retCols   []*Column
+	retTables []*Table
 	branches  []txnBranch
 	updates   []*modification
 	md        []*message.ColumnMetadata
+	uses      []refUse
 }
 
 func (d *DB) prepareTransaction(s *Schema, session string, st *cql.Transaction, vs *vars) (*txnStmt, error) {
@@ -174,6 +190,7 @@ func (d *DB) prepareTransaction(s *Schema, session string, st *cql.Transaction, 
 		}
 		tx.sel, tx.md = sel, sel.metadata()
 	}
+	vs.returning = true
 	for _, r := range st.Returning {
 		if _, err := vs.prepareReference(r, "", nil); err != nil {
 			return nil, err
@@ -181,8 +198,10 @@ func (d *DB) prepareTransaction(s *Schema, session string, st *cql.Transaction, 
 		ref := vs.refs[r.Tuple]
 		c := ref.cols[r.Column]
 		tx.returning = append(tx.returning, &refTerm{tuple: r.Tuple, column: r.Column})
+		tx.retCols, tx.retTables = append(tx.retCols, c), append(tx.retTables, ref.t)
 		tx.md = append(tx.md, &message.ColumnMetadata{Keyspace: ref.t.Keyspace, Table: ref.t.Name, Name: r.Tuple + "." + r.Column, Index: int32(len(tx.md)), Type: c.Type.DataType()})
 	}
+	vs.returning = false
 	prepareMods := func(raws []cql.Statement) ([]*modification, error) {
 		var out []*modification
 		for _, raw := range raws {
@@ -255,6 +274,7 @@ func (d *DB) prepareTransaction(s *Schema, session string, st *cql.Transaction, 
 	if len(tx.lets) == 0 && tx.sel == nil && len(tx.branches) == 0 && len(tx.updates) == 0 {
 		return nil, invalidf(txnEmpty)
 	}
+	tx.uses = vs.refUses
 	return tx, nil
 }
 
@@ -349,6 +369,11 @@ func (tx *txnStmt) readLocal(e *execCtx, key *accord.Key) (txnReads, error) {
 			}
 		}
 		re := &execCtx{d: e.d, values: e.values, now: e.now, nowSec: e.nowSec, cl: primitive.ConsistencyLevelOne, local: true}
+		if i == len(tx.lets) {
+			// The returned SELECT is masked for its user; the LET rows are
+			// not: conditions and updates use the values themselves.
+			re.user = e.user
+		}
 		if !s.t.accordReads() && e.d.proxy != nil {
 			re.cl, re.local = primitive.ConsistencyLevelQuorum, false // interop
 		}
@@ -410,6 +435,12 @@ func (tx *txnStmt) evaluate(e *execCtx, reads txnReads, mu *mutation) ([][][]byt
 		row := make([][]byte, len(tx.returning))
 		for i, r := range tx.returning {
 			row[i], _, _ = r.bind(e)
+			if c := tx.retCols[i]; c.Mask != nil && e.d.masked(tx.retTables[i], e.user) {
+				var err error
+				if row[i], err = c.Mask.apply(row[i]); err != nil {
+					return nil, err
+				}
+			}
 		}
 		return [][][]byte{row}, nil
 	}
@@ -503,6 +534,9 @@ var txnLock sync.Mutex
 
 func (tx *txnStmt) execute(e *execCtx) (message.Message, error) {
 	d := e.d
+	if err := tx.checkMasked(d, e.user); err != nil {
+		return nil, err
+	}
 	if d.proxy == nil {
 		txnLock.Lock()
 		defer txnLock.Unlock()
@@ -534,6 +568,34 @@ func (tx *txnStmt) execute(e *execCtx) (message.Message, error) {
 		return nil, err
 	}
 	return tx.result(rows), nil
+}
+
+// checkMasked refuses a transaction whose reads restrict masked columns,
+// or whose conditions or updates use a masked column of a LET row, to a
+// user with neither UNMASK nor SELECT_MASKED: either would reveal the
+// values. (Cassandra checks the reads only; a condition such as
+// IF r.v = 'secret', or an update copying r.v to an unmasked column,
+// would reveal them as well.)
+func (tx *txnStmt) checkMasked(d *DB, user string) error {
+	for i, l := range tx.lets {
+		if strings.HasPrefix(l.name, "\x00") {
+			continue // the read of c += 1
+		}
+		if err := d.checkMaskedRestrictions(tx.reads()[i], user); err != nil {
+			return err
+		}
+	}
+	if tx.sel != nil {
+		if err := d.checkMaskedRestrictions(tx.sel, user); err != nil {
+			return err
+		}
+	}
+	for _, u := range tx.uses {
+		if u.c.Mask != nil && !d.mayQueryMasked(u.t, user) {
+			return maskedQueryError(u.t, user, []string{u.c.Name})
+		}
+	}
+	return nil
 }
 
 // arithTerm is left op right on numeric types (null if either is null,

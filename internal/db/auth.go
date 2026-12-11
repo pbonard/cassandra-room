@@ -181,6 +181,29 @@ func (st *prepState) required(session string) [][2]string {
 			out = append(out, [2]string{"MODIFY", data(m.t.Keyspace, m.t.Name)})
 		}
 		return out
+	case *txnStmt:
+		// Every read and every update, as TransactionStatement.authorize.
+		var out [][2]string
+		add := func(perm string, t *Table) {
+			need := [2]string{perm, data(t.Keyspace, t.Name)}
+			if !slices.Contains(out, need) {
+				out = append(out, need)
+			}
+		}
+		for _, l := range s.lets {
+			if !strings.HasPrefix(l.name, "\x00") { // the read of c += 1 is the update's
+				add("SELECT", l.sel.t)
+			}
+		}
+		if s.sel != nil {
+			add("SELECT", s.sel.t)
+		}
+		for _, mods := range s.allMods() {
+			for _, m := range mods {
+				add("MODIFY", m.t)
+			}
+		}
+		return out
 	case *ddlStmt:
 		ks := func(k string) string { k, _ = keyspaceOf(k, s.session); return k }
 		switch r := s.raw.(type) {

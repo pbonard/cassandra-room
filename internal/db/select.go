@@ -238,6 +238,9 @@ func prepareSelector(t *Table, raw cql.Selectable, vs *vars) (selector, error) {
 		typ := map[types.LitKind]*types.Type{types.LitString: types.TextType, types.LitInteger: types.IntType,
 			types.LitFloat: types.DoubleType, types.LitBoolean: types.BooleanType, types.LitUUID: types.UUIDType,
 			types.LitHex: types.BlobType, types.LitDuration: types.DurationType}[lit.Kind]
+		if lit.Kind == types.LitInteger || lit.Kind == types.LitFloat {
+			typ = literalType(lit) // int, bigint or varint; double or decimal
+		}
 		tt, err := vs.prepareTerm(lit, lit.Text, typ)
 		if err != nil {
 			return selector{}, err
@@ -1480,7 +1483,20 @@ func (q *query) evaluate(s *selector, r *rowData) ([]byte, error) {
 		}
 		return nil, nil
 	case selToken:
-		return binary.BigEndian.AppendUint64(nil, uint64(Token(serializePartitionKey(r.pk)))), nil
+		pk := r.pk
+		if q.masked && slices.ContainsFunc(s.cols, func(c *Column) bool { return c.Mask != nil }) {
+			// The token of the values the user sees, as any function of
+			// masked columns; a key masked to null has none.
+			pk = make([][]byte, len(s.cols))
+			for i, c := range s.cols {
+				v, err := q.value(c, r)
+				if err != nil || v == nil {
+					return nil, err
+				}
+				pk[i] = v
+			}
+		}
+		return binary.BigEndian.AppendUint64(nil, uint64(Token(serializePartitionKey(pk)))), nil
 	case selTerm:
 		v, _, err := s.t.bind(q.e)
 		return v, err

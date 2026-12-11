@@ -2,6 +2,7 @@ package db
 
 import (
 	"encoding/binary"
+	"math"
 	"math/big"
 	"strconv"
 	"strings"
@@ -36,20 +37,45 @@ func (d decimal) precision() int {
 
 func pow10(n int64) *big.Int { return new(big.Int).Exp(big.NewInt(10), big.NewInt(n), nil) }
 
+// adjusted is BigDecimal's adjusted exponent: ⌊log10 |d|⌋ for d ≠ 0.
+func (d decimal) adjusted() int64 { return int64(d.precision()) - 1 - int64(d.scale) }
+
 // truncate is BigDecimal.toBigInteger: the integer part.
 func (d decimal) truncate() *big.Int {
-	if d.scale <= 0 {
-		return new(big.Int).Mul(d.unscaled, pow10(int64(-d.scale)))
+	switch {
+	case d.unscaled.Sign() == 0:
+		return new(big.Int)
+	case d.scale <= 0:
+		return new(big.Int).Mul(d.unscaled, pow10(-int64(d.scale)))
+	case int64(d.scale) > int64(d.precision()):
+		return new(big.Int) // |d| < 1
 	}
 	return new(big.Int).Quo(d.unscaled, pow10(int64(d.scale)))
 }
 
+// maxExpansion bounds the digits setScaleHalfUp appends to an integer.
+const maxExpansion = 10000
+
 // setScaleHalfUp is BigDecimal.setScale(scale, RoundingMode.HALF_UP).
 func (d decimal) setScaleHalfUp(scale int32) decimal {
-	if scale >= d.scale {
-		return decimal{new(big.Int).Mul(d.unscaled, pow10(int64(scale-d.scale))), scale}
+	diff := int64(scale) - int64(d.scale)
+	if diff >= 0 {
+		if d.unscaled.Sign() == 0 {
+			return decimal{new(big.Int), scale}
+		}
+		if diff > maxExpansion {
+			// Already exact at that scale: kept as it is rather than spelt
+			// out in an unbounded number of digits.
+			return d
+		}
+		return decimal{new(big.Int).Mul(d.unscaled, pow10(diff)), scale}
 	}
-	div := pow10(int64(d.scale - scale))
+	if -diff > int64(d.precision()) {
+		// Every digit is discarded and the value is under a tenth of the
+		// last digit kept: it rounds to zero.
+		return decimal{new(big.Int), scale}
+	}
+	div := pow10(-diff)
 	q, r := new(big.Int).QuoRem(d.unscaled, div, new(big.Int))
 	// Away from zero when the discarded part is at least half.
 	if new(big.Int).Mul(new(big.Int).Abs(r), big.NewInt(2)).Cmp(div) >= 0 {
@@ -62,12 +88,13 @@ func (d decimal) setScaleHalfUp(scale int32) decimal {
 	return decimal{q, scale}
 }
 
+// float converts d to a big.Float; its scale must be of a reasonable size.
 func (d decimal) float(prec uint) *big.Float {
 	f := new(big.Float).SetPrec(prec).SetInt(d.unscaled)
 	if d.scale > 0 {
 		f.Quo(f, new(big.Float).SetPrec(prec).SetInt(pow10(int64(d.scale))))
 	} else if d.scale < 0 {
-		f.Mul(f, new(big.Float).SetPrec(prec).SetInt(pow10(int64(-d.scale))))
+		f.Mul(f, new(big.Float).SetPrec(prec).SetInt(pow10(-int64(d.scale))))
 	}
 	return f
 }
@@ -77,36 +104,72 @@ func (d decimal) float(prec uint) *big.Float {
 // rounded half-even (as BigDecimalMath with that MathContext).
 func decimalMath(name string, d decimal) (decimal, error) {
 	digits := min(max(d.precision(), 32), 10000)
-	if name != "exp" && d.unscaled.Sign() <= 0 {
+	if name == "exp" {
+		return decimalExp(d, digits)
+	}
+	if d.unscaled.Sign() <= 0 {
 		if name == "log" {
 			return decimal{}, arithmeticFailure("Natural log of number zero or less")
 		}
 		return decimal{}, arithmeticFailure("Log10 of number zero or less")
 	}
-	// Exact results BigDecimalMath returns as such.
-	one := decimal{big.NewInt(1), 0}
-	switch {
-	case name == "exp" && d.unscaled.Sign() == 0:
-		return one, nil
-	case name != "exp" && d.float(64).Cmp(big.NewFloat(1)) == 0:
+	// The log of exactly 1 is exactly 0.
+	p := d.precision()
+	if d.scale >= 0 && int64(p) == int64(d.scale)+1 && d.unscaled.Cmp(pow10(int64(d.scale))) == 0 {
 		return decimal{big.NewInt(0), 0}, nil
 	}
-	prec := uint(float64(digits)*3.33) + 64
-	x := d.float(prec)
-	var r *big.Float
-	switch name {
-	case "exp":
-		// e^x overflows any representation long before x reaches 2^31.
-		if x.MantExp(nil) > 31 {
-			return decimal{}, arithmeticFailure("Overflow")
-		}
-		r = bigExp(x, prec)
-	case "log":
-		r = bigLog(x, prec)
-	case "log10":
-		r = new(big.Float).SetPrec(prec).Quo(bigLog(x, prec), bigLog(new(big.Float).SetPrec(prec).SetInt64(10), prec))
+	// ln(u·10^-s) = ln(u) - s·ln(10), with enough bits that the difference
+	// keeps its digits when the two nearly cancel (d close to 1).
+	work := uint(float64(digits)*3.33) + uint(float64(p)*3.33) + 128
+	lnu := bigLog(new(big.Float).SetPrec(work).SetInt(d.unscaled), work)
+	ln10 := bigLog(new(big.Float).SetPrec(work).SetInt64(10), work)
+	s := new(big.Float).SetPrec(work).SetInt64(int64(d.scale))
+	r := new(big.Float).SetPrec(work)
+	if name == "log" {
+		r.Sub(lnu, s.Mul(s, ln10))
+	} else {
+		r.Sub(r.Quo(lnu, ln10), s)
 	}
 	return roundSignificant(r, digits), nil
+}
+
+// decimalExp is BigDecimalMath.exp: e^x, which fails with "Overflow" when
+// x's integer part is not an int (BigDecimal.intValueExact), and with
+// "Overflow" or "Underflow" when its result's scale is not one either.
+func decimalExp(d decimal, digits int) (decimal, error) {
+	if d.unscaled.Sign() == 0 {
+		return decimal{big.NewInt(1), 0}, nil
+	}
+	adj := d.adjusted()
+	if adj < -int64(digits)-2 {
+		// 1 + x, with x far below the last digit kept.
+		return decimal{pow10(int64(digits - 1)), int32(digits - 1)}, nil
+	}
+	if adj > 10 || !d.truncate().IsInt64() || d.truncate().Int64() > math.MaxInt32 || d.truncate().Int64() < math.MinInt32 {
+		return decimal{}, arithmeticFailure("Overflow")
+	}
+	// e^x = 10^(x/ln 10) = 10^n · e^(f·ln 10), with n an integer and f in
+	// [0, 1), so that only the mantissa is computed and rounded.
+	work := uint(float64(digits)*3.33) + 128
+	x := d.float(work)
+	ln10 := bigLog(new(big.Float).SetPrec(work).SetInt64(10), work)
+	y := new(big.Float).SetPrec(work).Quo(x, ln10)
+	n, _ := y.Int64() // toward zero
+	if y.Sign() < 0 && new(big.Float).SetInt64(n).Cmp(y) != 0 {
+		n--
+	}
+	f := y.Sub(y, new(big.Float).SetPrec(work).SetInt64(n))
+	m := bigExp(f.Mul(f, ln10), work)
+	r := roundSignificant(m, digits)
+	scale := int64(r.scale) - n
+	switch {
+	case scale > math.MaxInt32:
+		return decimal{}, arithmeticFailure("Underflow")
+	case scale < math.MinInt32:
+		return decimal{}, arithmeticFailure("Overflow")
+	}
+	r.scale = int32(scale)
+	return r, nil
 }
 
 // roundSignificant rounds a value to a number of significant digits, half

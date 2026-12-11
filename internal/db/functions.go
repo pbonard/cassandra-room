@@ -118,7 +118,7 @@ func resolveScalar(name string, args []fnArg, receiver *types.Type) (*scalarFn, 
 			switch t.Kind {
 			case types.Int, types.Bigint, types.Varint:
 				t = receiver
-			default:
+			case types.Double, types.Decimal:
 				if k := receiver.Kind; k == types.Float || k == types.Double || k == types.Decimal {
 					t = receiver
 				}
@@ -572,7 +572,8 @@ func exactAboveOrAtTie(f float64, tie string) bool {
 var formatTimeUnits = map[string]float64{"d": 86400e9, "h": 3600e9, "m": 60e9, "s": 1e9, "ms": 1e6, "us": 1e3, "µs": 1e3, "ns": 1}
 
 func formatFunction(bytesFn bool, t *types.Type, a [][]byte) ([]byte, error) {
-	if a[0] == nil {
+	// An empty number is null (its type's compose gives null).
+	if a[0] == nil || len(a[0]) == 0 && t.Kind != types.Ascii && t.Kind != types.Text {
 		return nil, nil
 	}
 	for _, x := range a {
@@ -688,6 +689,8 @@ func formatTime(value int64, units [][]byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The unit as written, whatever its case (FormatFcts echoes
+	// targetUnitAsString).
 	return []byte(javaFormat2(float64(value)*(from/to)) + " " + target), nil
 }
 
@@ -746,13 +749,14 @@ func partialMask(name string, inner bool, t *types.Type, a [][]byte) ([]byte, er
 	if a[0] == nil {
 		return nil, nil
 	}
-	var begin, end int32
-	if a[1] != nil {
-		begin = int32(binary.BigEndian.Uint32(a[1]))
+	// A null or empty bound is 0 (an empty int composes to null).
+	bound := func(v []byte) int32 {
+		if len(v) != 4 {
+			return 0
+		}
+		return int32(binary.BigEndian.Uint32(v))
 	}
-	if a[2] != nil {
-		end = int32(binary.BigEndian.Uint32(a[2]))
-	}
+	begin, end := bound(a[1]), bound(a[2])
 	padding := uint16('*')
 	if len(a) == 4 && a[3] != nil {
 		p := utf16.Encode([]rune(string(a[3])))
@@ -762,8 +766,8 @@ func partialMask(name string, inner bool, t *types.Type, a [][]byte) ([]byte, er
 		padding = p[0]
 	}
 	units := utf16.Encode([]rune(string(a[0])))
-	size := int32(len(units))
-	endIndex := size - 1 - end
+	// In int arithmetic, wrapping as Java's does (PartialMaskingFunction).
+	endIndex := int32(len(units)) - 1 - end
 	for i := range units {
 		pos := int32(i)
 		masked := pos >= begin && pos <= endIndex
@@ -884,6 +888,29 @@ func literalType(l *cql.Literal) *types.Type {
 	return nil
 }
 
+// negatedLiteral folds the negation of a number into the number, so that
+// it keeps its preferred type: -9000000000 is a bigint.
+func negatedLiteral(raw cql.Selectable) cql.Selectable {
+	op, ok := raw.(*cql.OpSel)
+	if !ok || op.Op != 'n' {
+		return raw
+	}
+	inner := negatedLiteral(op.Left)
+	ts, ok := inner.(*cql.TermSel)
+	if !ok {
+		return raw
+	}
+	lit, ok := ts.Term.(*cql.Literal)
+	if !ok || lit.Kind != types.LitInteger && lit.Kind != types.LitFloat {
+		return raw
+	}
+	text := "-" + lit.Text
+	if strings.HasPrefix(lit.Text, "-") {
+		text = lit.Text[1:]
+	}
+	return &cql.TermSel{Term: &cql.Literal{Kind: lit.Kind, Text: text}}
+}
+
 // prepareFuncSelector prepares a native scalar function in a selection.
 // Its arguments are selectors, untyped constants (of their preferred type
 // unless the function takes another), bind markers and null.
@@ -892,6 +919,7 @@ func prepareFuncSelector(t *Table, name string, r *cql.FuncSel, vs *vars) (selec
 	sels := make([]selector, len(r.Args))
 	terms := make([]cql.Term, len(r.Args))
 	for i, raw := range r.Args {
+		raw = negatedLiteral(raw)
 		if ts, ok := raw.(*cql.TermSel); ok {
 			switch term := ts.Term.(type) {
 			case *cql.Literal:

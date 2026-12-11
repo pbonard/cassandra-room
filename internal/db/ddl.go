@@ -209,6 +209,9 @@ func (s *ddlStmt) plan(e *execCtx, next *Schema) (res message.Message, changed b
 		if err != nil {
 			return nil, false, err
 		}
+		if nt == nil {
+			return &message.VoidResult{}, false, nil
+		}
 		next.Keyspaces[ksName].Tables[st.Table] = nt
 		res = schemaChange(primitive.SchemaChangeTypeUpdated, ksName, st.Table)
 	case *cql.DropTable:
@@ -269,7 +272,8 @@ func (d *DB) dropStorage(ids ...lsm.TableID) error {
 	return nil
 }
 
-// alterTable applies ALTER TABLE to a copy of t (AlterTableStatement).
+// alterTable applies ALTER TABLE to a copy of t (AlterTableStatement). It
+// returns nil when the statement changes nothing.
 func alterTable(k *Keyspace, t *Table, st *cql.AlterTable) (*Table, error) {
 	nt := *t
 	nt.PartitionKey = cloneColumns(t.PartitionKey)
@@ -297,7 +301,7 @@ func alterTable(k *Keyspace, t *Table, st *cql.AlterTable) (*Table, error) {
 			}
 			kind = Static
 		}
-		mask, err := prepareMask(def.Name, typ, def.Mask)
+		mask, err := prepareMask(def.Name, typ, def.Mask, k.resolve)
 		if err != nil {
 			return nil, err
 		}
@@ -338,13 +342,16 @@ func alterTable(k *Keyspace, t *Table, st *cql.AlterTable) (*Table, error) {
 			if !a.IfExists {
 				return nil, invalidf("Column with name '%s' doesn't exist on table '%s'", a.Name, t.Name)
 			}
-		} else {
-			mask, err := prepareMask(c.Name, c.Type, a.Mask)
-			if err != nil {
-				return nil, err
-			}
-			c.Mask = mask
+			return nil, nil
 		}
+		mask, err := prepareMask(c.Name, c.Type, a.Mask, k.resolve)
+		if err != nil {
+			return nil, err
+		}
+		if mask.equal(c.Mask) {
+			return nil, nil // the same mask: no change
+		}
+		c.Mask = mask
 	}
 	if len(st.Properties) > 0 {
 		if err := applyTableProperties(&nt.Params, st.Properties); err != nil {

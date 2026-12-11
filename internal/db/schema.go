@@ -363,7 +363,7 @@ func buildTable(ks string, resolve func(string) (*types.Type, error), st *cql.Cr
 		case def.Static:
 			return nil, invalidf("Static column '%s' cannot be part of the PRIMARY KEY", name)
 		}
-		mask, err := prepareMask(name, typ, def.Mask)
+		mask, err := prepareMask(name, typ, def.Mask, resolve)
 		if err != nil {
 			return nil, err
 		}
@@ -413,7 +413,7 @@ func buildTable(ks string, resolve func(string) (*types.Type, error), st *cql.Cr
 			}
 			kind = Static
 		}
-		mask, err := prepareMask(name, typ, def.Mask)
+		mask, err := prepareMask(name, typ, def.Mask, resolve)
 		if err != nil {
 			return nil, err
 		}
@@ -1011,7 +1011,7 @@ func unmarshalTable(b []byte, resolve func(string) (*types.Type, error)) (*Table
 			}
 			col := &Column{Name: c.Name, Type: typ, Kind: kind, Position: i, ID: c.ID, Desc: c.Desc}
 			if c.Mask != nil {
-				if col.Mask, err = c.Mask.resolve(typ); err != nil {
+				if col.Mask, err = c.Mask.resolve(typ, resolve); err != nil {
 					return nil, err
 				}
 			}

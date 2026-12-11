@@ -511,18 +511,66 @@ func (p *parser) unary() (Selectable, error) {
 }
 
 func (p *parser) isTypeHint() bool {
+	_, _, ok := p.typeHint()
+	return ok
+}
+
+// typeHint reads the "(type)" of a cast at the parser's position, without
+// moving: the type's text and the number of tokens the hint spans. A
+// parametric type ("set<int>", "frozen<u>") is read as such; a bare name
+// must be a native type, as "(k)" may be a parenthesised expression.
+func (p *parser) typeHint() (string, int, bool) {
+	if !p.isPunct("(") {
+		return "", 0, false
+	}
 	t := p.peekAt(1)
-	return t.kind == tIdent && p.isPunctAt(2, ")")
+	if t.kind != tIdent {
+		return "", 0, false
+	}
+	n, end := 2, t.pos+len(t.text)
+	if p.isPunctAt(2, "<") {
+		for depth := 0; ; n++ {
+			u := p.peekAt(n)
+			if u.kind == tEOF {
+				return "", 0, false
+			}
+			if u.kind == tPunct && u.text == "<" {
+				depth++
+			}
+			if u.kind == tPunct && u.text == ">" {
+				if depth--; depth == 0 {
+					end = u.pos + 1
+					n++
+					break
+				}
+			}
+		}
+	} else if _, err := types.Parse(t.text); err != nil {
+		return "", 0, false
+	}
+	if !p.isPunctAt(n, ")") {
+		return "", 0, false
+	}
+	return p.src[t.pos:end], n + 1, true
 }
 
 func (p *parser) selectable() (Selectable, error) {
 	t := p.peek()
-	if (t.kind == tIdent || t.kind == tQuoted) && p.isPunctAt(1, "(") {
+	// A function: name( or keyspace.name(
+	qualified := (t.kind == tIdent || t.kind == tQuoted) && p.isPunctAt(1, ".") &&
+		(p.peekAt(2).kind == tIdent || p.peekAt(2).kind == tQuoted) && p.isPunctAt(3, "(")
+	if (t.kind == tIdent || t.kind == tQuoted) && p.isPunctAt(1, "(") || qualified {
 		name := t.text
+		fn := t
+		if qualified {
+			fn = p.peekAt(2)
+			name += "." + fn.text
+			p.i += 2
+		}
 		p.i += 2
 		f := &FuncSel{Name: name}
-		if t.kind == tIdent {
-			switch name {
+		if fn.kind == tIdent && (!qualified || strings.EqualFold(t.text, "system")) {
+			switch strings.ToLower(fn.text) {
 			case "count":
 				if p.punct("*") {
 					f.Star = true
@@ -850,15 +898,11 @@ func (p *parser) primaryTerm() (Term, error) {
 
 // castType recognizes "(nativetype)" at a term position.
 func (p *parser) castType() (string, bool) {
-	t := p.peekAt(1)
-	if t.kind != tIdent || !p.isPunctAt(2, ")") {
-		return "", false
+	typ, n, ok := p.typeHint()
+	if ok {
+		p.i += n
 	}
-	if _, err := types.Parse(t.text); err != nil {
-		return "", false
-	}
-	p.i += 3
-	return t.text, true
+	return typ, ok
 }
 
 func (p *parser) functionCall() (Term, error) {
