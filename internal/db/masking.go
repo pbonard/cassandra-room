@@ -26,11 +26,12 @@ type ColumnMask struct {
 }
 
 // resolve returns a copy of m with its function resolved for a column of
-// type t.
-func (m *ColumnMask) resolve(t *types.Type) (*ColumnMask, error) {
+// type t; resolve resolves the keyspace's user types in its arguments'
+// types.
+func (m *ColumnMask) resolve(t *types.Type, resolve func(string) (*types.Type, error)) (*ColumnMask, error) {
 	args := []fnArg{{typ: t}}
 	for _, at := range m.ArgTypes {
-		typ, err := types.Parse(at)
+		typ, err := types.ParseWith(at, resolve)
 		if err != nil {
 			return nil, err
 		}
@@ -107,8 +108,10 @@ func termText(t cql.Term) string {
 }
 
 // prepareMask prepares a column's MASKED WITH clause
-// (ColumnMask.Raw.prepare); a nil raw mask is no mask.
-func prepareMask(column string, typ *types.Type, raw *cql.ColumnMask) (*ColumnMask, error) {
+// (ColumnMask.Raw.prepare); a nil raw mask is no mask. resolve resolves
+// the keyspace's user types. The arguments must be constants (Cassandra
+// reads them back from their text, Term.asBytes).
+func prepareMask(column string, typ *types.Type, raw *cql.ColumnMask, resolve func(string) (*types.Type, error)) (*ColumnMask, error) {
 	if raw == nil {
 		return nil, nil
 	}
@@ -125,16 +128,16 @@ func prepareMask(column string, typ *types.Type, raw *cql.ColumnMask) (*ColumnMa
 		switch a := a.(type) {
 		case *cql.Literal:
 			args = append(args, fnArg{typ: literalType(a), lit: true})
-		case *cql.Null:
-			args = append(args, fnArg{})
 		case *cql.Cast:
-			t, err := types.Parse(a.Type)
+			t, err := types.ParseWith(a.Type, resolve)
 			if err != nil {
 				return nil, invalidf("%v", err)
 			}
 			args = append(args, fnArg{typ: t})
-		default:
+		case *cql.Marker, *cql.FunctionCall, *cql.Reference, *cql.BinaryTerm:
 			return nil, invalidf("Invalid argument %s of masking function %s: only constants are supported", termText(a), text)
+		default:
+			args = append(args, fnArg{}) // null, or a collection, tuple or UDT constant
 		}
 	}
 	if !scalarFunctions[name] {
@@ -152,23 +155,28 @@ func prepareMask(column string, typ *types.Type, raw *cql.ColumnMask) (*ColumnMa
 			"Masking functions can only be attached to table columns if they return the same data type as the masked column.", text, fn.ret, column, typ)
 	}
 	m := &ColumnMask{Function: name, fn: fn}
+	vs := newVars(nil)
 	for i, a := range raw.Args {
 		at := fn.args[i+1]
 		m.ArgTypes = append(m.ArgTypes, at.String())
-		if c, ok := a.(*cql.Cast); ok {
-			a = c.Term
+		tt, err := vs.prepareTerm(a, fmt.Sprintf("arg%d", i+1), at)
+		if err != nil {
+			return nil, err
 		}
-		switch a := a.(type) {
-		case *cql.Literal:
-			v, err := types.FromLiteral(at, a.Kind, a.Text)
-			if err != nil {
-				return nil, invalidf("Invalid %s constant (%s) for \"%s\" of type %s", a.Kind, a.Text, fmt.Sprintf("arg%d", i+1), at)
-			}
-			m.Args = append(m.Args, v)
-		case *cql.Null:
-			m.Args = append(m.Args, nil)
-		default:
-			return nil, invalidf("Invalid argument %s of masking function %s: only constants are supported", termText(a), text)
+		v, st, err := tt.bind(&execCtx{})
+		if err != nil {
+			return nil, err
+		}
+		if st != vSet {
+			v = nil
+		}
+		m.Args = append(m.Args, v)
+	}
+	// Arguments the function refuses (a padding of two characters, an
+	// unknown hash algorithm) are refused now rather than on each read.
+	if sample, err := maskedValue(typ); err == nil && sample != nil {
+		if _, err := m.apply(sample); err != nil {
+			return nil, invalidf("%v", err)
 		}
 	}
 	return m, nil
@@ -202,11 +210,7 @@ func (q *query) value(c *Column, r *rowData) ([]byte, error) {
 // their values (SelectStatement.authorize).
 func (d *DB) checkMaskedRestrictions(s *selectStmt, user string) error {
 	t := s.t
-	if t.virtual != nil || !t.hasMasks() || user == "" {
-		return nil
-	}
-	resource := "data/" + t.Keyspace + "/" + t.Name
-	if d.authorize(user, "UNMASK", resource) == nil || d.authorize(user, "SELECT_MASKED", resource) == nil {
+	if d.mayQueryMasked(t, user) {
 		return nil
 	}
 	var names []string
@@ -218,8 +222,23 @@ func (d *DB) checkMaskedRestrictions(s *selectStmt, user string) error {
 	if len(names) == 0 {
 		return nil
 	}
+	return maskedQueryError(t, user, names)
+}
+
+// mayQueryMasked reports whether user may restrict t's masked columns:
+// with UNMASK or SELECT_MASKED, or with masking disabled (the values are
+// then not masked either).
+func (d *DB) mayQueryMasked(t *Table, user string) bool {
+	if !d.opts.DynamicDataMasking || t.virtual != nil || !t.hasMasks() || user == "" {
+		return true
+	}
+	resource := "data/" + t.Keyspace + "/" + t.Name
+	return d.authorize(user, "UNMASK", resource) == nil || d.authorize(user, "SELECT_MASKED", resource) == nil
+}
+
+func maskedQueryError(t *Table, user string, columns []string) error {
 	return unauthorizedf("User %s has no UNMASK nor SELECT_MASKED permission on table %s.%s, cannot query masked columns [%s]",
-		user, t.Keyspace, t.Name, strings.Join(names, ", "))
+		user, t.Keyspace, t.Name, strings.Join(columns, ", "))
 }
 
 // restricts reports whether the WHERE clause restricts c.

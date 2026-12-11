@@ -218,9 +218,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.closed = true
 	s.shuttingDown = true
-	// Other nodes tell their clients this node is down, so drivers move
-	// their requests elsewhere while it drains (Cassandra's drain).
-	s.db.SetServing(false)
 	for ln := range s.listeners {
 		_ = ln.Close()
 	}
@@ -228,6 +225,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		_ = c.SetReadDeadline(now)
 	}
 	s.mu.Unlock()
+	// Other nodes tell their clients this node is down, so drivers move
+	// their requests elsewhere while it drains (Cassandra's drain). This
+	// waits for them to hear it: not holding the server's lock.
+	s.db.SetServing(false)
 
 	done := make(chan struct{})
 	go func() {

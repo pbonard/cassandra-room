@@ -273,11 +273,22 @@ applies to the sstables written from then on.
   ALTER TABLE ADD, `ALTER TABLE ... ALTER col MASKED WITH ... | DROP
   MASKED`, `system_schema.column_masks` and DESCRIBE. A user without
   UNMASK on the table reads the masked values, which functions and
-  aggregates also see (ordering uses the real values); restricting a
-  masked column in WHERE needs UNMASK or SELECT_MASKED. Superusers, and
-  everyone without `CassandraAuthorizer`, see the values. Accord reads
-  carry the user to the replicas that evaluate them. Masks can be dropped
-  while masking is disabled, but not created.
+  aggregates also see (ordering uses the real values; `token()` hashes
+  the masked key); restricting a masked column in WHERE needs UNMASK or
+  SELECT_MASKED, unless masking is disabled. Superusers, and everyone
+  without `CassandraAuthorizer`, see the values. Accord reads carry the
+  user to the replicas that evaluate them. Mask arguments are constants
+  (collection, tuple and UDT literals included), checked against the
+  function when the mask is created. Masks can be dropped while masking is
+  disabled, but not created.
+
+  In a transaction, the user needs SELECT on every table read and MODIFY
+  on every table written; the returned SELECT and the LET values it
+  returns are masked. Stricter than Cassandra, which does not check LET
+  values used in conditions and updates: a LET restriction, condition or
+  update that uses a masked column needs UNMASK or SELECT_MASKED, so that
+  a masked value can't be tested or copied out. Increments read the real
+  value.
 - **Authentication and authorization**: PasswordAuthenticator (SASL PLAIN,
   bcrypt), roles, GRANT/REVOKE on keyspaces/tables/roles, LIST
   ROLES/USERS/PERMISSIONS.
@@ -328,8 +339,10 @@ cqlsh that read them work.
   through every query shape against the unpaged result, TTL and timestamps,
   schema persistence across restarts and the system tables, LWT, DESCRIBE,
   Murmur3 against Cassandra's Java implementation; the native functions
-  (`functions_test.go`) and dynamic data masking with permissions,
-  restarts and Accord reads (`TestDynamicDataMasking`, `TestClusterMasking`).
+  (`functions_test.go`, `decimal_math_test.go`) and dynamic data masking
+  with permissions, restarts, transactions and Accord reads
+  (`TestDynamicDataMasking`, `TestClusterMasking`, `TestTransactionMasking`,
+  `TestMaskArguments`).
 - `internal/server`: protocol tests on a real (in-memory) database, schema
   change events (`TestSchemaChangeEvents`), and `TestGocql`, which runs the
   gocql driver (`github.com/apache/cassandra-gocql-driver/v2`) over TCP

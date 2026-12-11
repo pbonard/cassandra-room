@@ -1,6 +1,7 @@
 package db
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -48,6 +49,13 @@ func TestMathFunctions(t *testing.T) {
 	require.Equal(t, []string{"2.3513752571634776 2 7.3890560989306502272304348496311"},
 		s.cqlRows("SELECT log(10.5), exp(1), exp(2.000000000000000000000001) FROM n"))
 	require.Equal(t, []string{"system.exp(2.000000000000000000000001) decimal"}, colNames(t, s, "SELECT exp(2.000000000000000000000001) FROM n"))
+	// Negative constants keep their preferred type; functions may be
+	// qualified; casts may be to parametric types.
+	require.Equal(t, []string{"system.abs(-9000000000) bigint", "system.exp(-2.000000000000000000000001) decimal", "system.abs(i) int", "-9000000000 bigint"},
+		colNames(t, s, "SELECT abs(-9000000000), exp(-2.000000000000000000000001), system.abs(i), -9000000000 FROM n"))
+	require.Equal(t, []string{"9000000000 0.13533528323661269189399935963720 7 -9000000000"},
+		s.cqlRows("SELECT abs(-9000000000), exp(-2.000000000000000000000001), system.abs(i), -9000000000 FROM n"))
+	require.Equal(t, []string{"9000000000 2 9"}, s.cqlRows("SELECT abs(- 9000000000), collection_count((set<int>){1, 2}), collection_max((list<int>)[4, 9]) FROM n"))
 	s.fails("SELECT exp(vi) FROM n", "java.lang.ArithmeticException: Overflow")
 	s.fails("SELECT log(de) FROM n", "java.lang.ArithmeticException: Natural log of number zero or less")
 	s.fails("SELECT log10(vi) FROM n", "java.lang.ArithmeticException: Log10 of number zero or less")
@@ -59,6 +67,9 @@ func TestMathFunctions(t *testing.T) {
 	s.ok("CREATE TABLE w (k int PRIMARY KEY, v int, d decimal)")
 	s.ok("INSERT INTO w (k, v, d) VALUES (abs(-3), round(?), exp(0))", 4)
 	require.Equal(t, []string{"3 1 4"}, s.cqlRows("SELECT k, d, v FROM w WHERE k = abs(-3)"))
+	s.fails("INSERT INTO w (k, v) VALUES (1, abs(abs('hello')))", "Invalid call to function abs, none of its type signatures match")
+	s.ok("INSERT INTO w (k, v) VALUES (5, abs(abs(?)))", -6)
+	s.fails("INSERT INTO w (k, v) VALUES (1, abs('hello'))", "Invalid call to function abs, none of its type signatures match")
 	s.fails("INSERT INTO w (k, v) VALUES (1, abs(1.5))", "Type error: cannot assign result of function system.abs (type double) to v (type int)")
 }
 
@@ -87,6 +98,16 @@ func TestFormatFunctions(t *testing.T) {
 	require.Equal(t, []string{"300 B 300000 us"}, s.cqlRows("SELECT format_bytes(si), format_time(si, 'ms', 'us') FROM n"))
 	require.Equal(t, []string{"system.format_time(si, 'ms', 'us') varchar"}, colNames(t, s, "SELECT format_time(si, 'ms', 'us') FROM n"))
 	require.Equal(t, []string{"1 GiB 1 d"}, s.cqlRows("SELECT format_bytes(1073741825), format_time(86400000) FROM n"))
+	// The unit is echoed as written, as Cassandra does; empty numbers are
+	// null, empty bounds 0; bounds wrap as Java ints do.
+	require.Equal(t, []string{"1.5 M"}, s.cqlRows("SELECT format_time(90, 'S', 'M') FROM n"))
+	v, err := formatFunction(false, types.BigintType, [][]byte{{}})
+	require.NoError(t, err)
+	require.Nil(t, v)
+	v, err = partialMask("mask_outer", false, types.TextType, [][]byte{[]byte("abc"), {}, {0, 0, 0, 1}})
+	require.NoError(t, err)
+	require.Equal(t, "ab*", string(v))
+	require.Equal(t, []string{"abc ***"}, s.cqlRows("SELECT mask_inner('abc', -5, -2147483648), mask_inner('abc', -5, -2) FROM n"))
 	require.Equal(t, []string{"2.5 KiB"}, s.cqlRows("SELECT format_bytes('2560') FROM n"))
 	s.ok("INSERT INTO n (k) VALUES (3)")
 	require.Equal(t, []string{"null"}, s.cqlRows("SELECT format_bytes(b) FROM n WHERE k = 3"))
@@ -130,7 +151,13 @@ func dmRows(t *testing.T, d *DB, user, q string) []string {
 	res := d.Execute(p, &RequestOptions{User: user})
 	rows, ok := res.(*message.RowsResult)
 	require.True(t, ok, "%s: %v", q, res)
-	sels := p.state.Load().stmt.(*selectStmt).sels
+	var sels []selector
+	switch st := p.state.Load().stmt.(type) {
+	case *selectStmt:
+		sels = st.sels
+	case *txnStmt:
+		sels = st.sel.sels
+	}
 	var out []string
 	for _, r := range rows.Data {
 		var cols []string
@@ -174,7 +201,9 @@ func TestDynamicDataMasking(t *testing.T) {
 		"Masking function mask_hash() return type is blob. This is different to the type of the masked column n of type int.")
 	admin.fails("ALTER TABLE ks.t ALTER n MASKED WITH foo(1)", "Unable to find masking function for n, no declared function matches the signature foo(1)")
 	admin.fails("ALTER TABLE ks.t ALTER x MASKED WITH DEFAULT", "Column with name 'x' doesn't exist on table 't'")
-	admin.ok("ALTER TABLE ks.t ALTER IF EXISTS x MASKED WITH DEFAULT")
+	// No change, no schema change event.
+	require.IsType(t, &message.VoidResult{}, admin.run("ALTER TABLE ks.t ALTER IF EXISTS x MASKED WITH DEFAULT"))
+	require.IsType(t, &message.VoidResult{}, admin.run("ALTER TABLE ks.t ALTER c MASKED WITH DEFAULT"))
 	admin.ok("INSERT INTO ks.t (k, c, v, n, e) VALUES (1, 10, 'secret', 5, 'abc')")
 	admin.ok("INSERT INTO ks.t (k, c, v, n, e) VALUES (1, 20, 'hidden', 7, 'def')")
 
@@ -188,6 +217,14 @@ func TestDynamicDataMasking(t *testing.T) {
 	require.Equal(t, []string{`{"k": 1, "c": 0, "e": "xxx", "n": 5, "v": "s*****"}`, `{"k": 1, "c": 0, "e": "xxx", "n": 7, "v": "h*****"}`},
 		dmRows(t, d, "alice", "SELECT JSON * FROM ks.t"))
 	require.Equal(t, []string{"s****#"}, dmRows(t, d, "alice", "SELECT mask_outer(v, 0, 1, '#') FROM ks.t WHERE k = 1 LIMIT 1"))
+	// token() hashes the key the user sees.
+	admin.ok("ALTER TABLE ks.t ALTER k MASKED WITH DEFAULT")
+	zero := fmt.Sprint(Token(serializePartitionKey([][]byte{{0, 0, 0, 0}})))
+	require.Equal(t, []string{zero, zero}, dmRows(t, d, "alice", "SELECT token(k) FROM ks.t"))
+	require.NotEqual(t, []string{zero, zero}, dmRows(t, d, "cassandra", "SELECT token(k) FROM ks.t"))
+	admin.ok("ALTER TABLE ks.t ALTER k MASKED WITH mask_null()")
+	require.Equal(t, []string{"null", "null"}, dmRows(t, d, "alice", "SELECT token(k) FROM ks.t"))
+	admin.ok("ALTER TABLE ks.t ALTER k DROP MASKED")
 	// Restricting a masked column could reveal its values.
 	as("alice").fails("SELECT * FROM ks.t WHERE k = 1 AND c = 10",
 		"User alice has no UNMASK nor SELECT_MASKED permission on table ks.t, cannot query masked columns [c]")
@@ -218,7 +255,10 @@ func TestDynamicDataMasking(t *testing.T) {
 	require.Equal(t, []string{"1 0 xxx 5 s*****"}, dmRows(t, d, "alice", "SELECT * FROM ks.t WHERE k = 1 AND c = 10"))
 	as("cassandra").ok("ALTER TABLE ks.t ALTER v DROP MASKED")
 	require.Equal(t, []string{"1 0 xxx 5 secret"}, dmRows(t, d, "alice", "SELECT * FROM ks.t WHERE k = 1 AND c = 10"))
+	as("cassandra").ok("REVOKE SELECT_MASKED ON ks.t FROM alice")
+	as("alice").fails("SELECT * FROM ks.t WHERE k = 1 AND c = 10", "cannot query masked columns [c]")
 	require.NoError(t, d.Close())
+	// Disabled, masks have no effect: neither on values nor on restrictions.
 	d, err = Open("db", Options{FS: fs, Authenticator: true, Authorizer: true})
 	require.NoError(t, err)
 	defer d.Close()
@@ -275,4 +315,92 @@ func TestClusterMasking(t *testing.T) {
 	require.Equal(t, []string{"value 42"}, text(ok("cassandra", "SELECT v, n FROM ks.t WHERE k = 1")))
 	require.Len(t, ok("alice", "SELECT max(n) FROM ks.t").Data, 1)
 	require.Equal(t, []byte{0, 0, 0, 0}, ok("alice", "SELECT max(n) FROM ks.t").Data[0][0])
+	// Transactions, which replicas evaluate too.
+	require.Equal(t, []string{"v***e 0"}, text(ok("alice", "BEGIN TRANSACTION SELECT v, n FROM ks.t WHERE k = 1; COMMIT TRANSACTION")))
+	require.Equal(t, []string{"v***e 0"}, text(ok("alice", "BEGIN TRANSACTION LET r = (SELECT v, n FROM ks.t WHERE k = 1); SELECT r.v, r.n; COMMIT TRANSACTION")))
+	require.Equal(t, []string{"value 42"}, text(ok("cassandra", "BEGIN TRANSACTION LET r = (SELECT v, n FROM ks.t WHERE k = 1); SELECT r.v, r.n; COMMIT TRANSACTION")))
+}
+
+// TestTransactionMasking: transactions check permissions like their
+// statements, return masked values to users without UNMASK, keep the real
+// values for their conditions and updates, and refuse uses of masked
+// columns that would reveal them.
+func TestTransactionMasking(t *testing.T) {
+	d, err := Open("db", Options{FS: vfs.NewMem(), Authenticator: true, Authorizer: true, DynamicDataMasking: true})
+	require.NoError(t, err)
+	defer d.Close()
+	as := func(user string) *authSession { return &authSession{t: t, d: d, user: user} }
+	admin := as("cassandra")
+	admin.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+	admin.ok("CREATE TABLE ks.t (k int PRIMARY KEY, v text MASKED WITH mask_inner(1, 1), n int MASKED WITH DEFAULT, o int) WITH transactional_mode = 'full'")
+	admin.ok("CREATE TABLE ks.u (k int PRIMARY KEY, v text) WITH transactional_mode = 'full'")
+	admin.ok("INSERT INTO ks.t (k, v, n, o) VALUES (1, 'secret', 5, 7)")
+	admin.ok("CREATE ROLE alice WITH PASSWORD = 'pw' AND LOGIN = true")
+	alice := as("alice")
+	txn := func(body string) string { return "BEGIN TRANSACTION " + body + " COMMIT TRANSACTION" }
+
+	alice.fails(txn("SELECT v FROM ks.t WHERE k = 1;"), "User alice has no SELECT permission on <table ks.t>")
+	admin.ok("GRANT SELECT ON ks.t TO alice")
+	alice.fails(txn("LET r = (SELECT o FROM ks.t WHERE k = 1); UPDATE ks.u SET v = 'x' WHERE k = 1;"), "no MODIFY permission on <table ks.u>")
+	admin.ok("GRANT MODIFY ON ks.u TO alice")
+	admin.ok("GRANT MODIFY ON ks.t TO alice")
+
+	// Returned values are masked, as a SELECT's.
+	require.Equal(t, []string{"s****t 0"}, dmRows(t, d, "alice", txn("SELECT v, n FROM ks.t WHERE k = 1;")))
+	p, err := d.Prepare("", txn("LET r = (SELECT v, n, o FROM ks.t WHERE k = 1); SELECT r.v, r.n, r.o;"))
+	require.NoError(t, err)
+	rows := d.Execute(p, &RequestOptions{User: "alice"}).(*message.RowsResult).Data
+	require.Equal(t, "s****t", string(rows[0][0]))
+	require.Equal(t, []byte{0, 0, 0, 0}, rows[0][1])
+	require.Equal(t, []byte{0, 0, 0, 7}, rows[0][2])
+	// ... but not to the superuser.
+	require.Equal(t, []string{"secret 5"}, dmRows(t, d, "cassandra", txn("SELECT v, n FROM ks.t WHERE k = 1;")))
+
+	// Uses that would reveal masked values need UNMASK or SELECT_MASKED.
+	alice.fails(txn("LET r = (SELECT o FROM ks.t WHERE k = 1 AND n = 5 ALLOW FILTERING); SELECT r.o;"), "cannot query masked columns [n]")
+	alice.fails(txn("LET r = (SELECT v FROM ks.t WHERE k = 1); IF r.v = 'secret' THEN UPDATE ks.u SET v = 'y' WHERE k = 1; END IF"),
+		"User alice has no UNMASK nor SELECT_MASKED permission on table ks.t, cannot query masked columns [v]")
+	alice.fails(txn("LET r = (SELECT v FROM ks.t WHERE k = 1); UPDATE ks.u SET v = r.v WHERE k = 1;"), "cannot query masked columns [v]")
+	// An unmasked column may be used; an increment of a masked column
+	// works on its real value.
+	alice.ok(txn("LET r = (SELECT o FROM ks.t WHERE k = 1); IF r.o = 7 THEN UPDATE ks.t SET n += 1 WHERE k = 1; END IF"))
+	require.Equal(t, []string{"6"}, dmRows(t, d, "cassandra", "SELECT n FROM ks.t WHERE k = 1"))
+	// A reference types a function's argument.
+	alice.ok(txn("LET r = (SELECT o FROM ks.t WHERE k = 1); UPDATE ks.u SET v = format_time(r.o + 1) WHERE k = 2;"))
+	require.Equal(t, []string{"8 ms"}, dmRows(t, d, "cassandra", "SELECT v FROM ks.u WHERE k = 2"))
+	admin.ok("GRANT SELECT_MASKED ON ks.t TO alice")
+	alice.ok(txn("LET r = (SELECT v FROM ks.t WHERE k = 1); UPDATE ks.u SET v = r.v WHERE k = 1;"))
+	require.Equal(t, []string{"secret"}, dmRows(t, d, "cassandra", "SELECT v FROM ks.u WHERE k = 1"))
+}
+
+func TestMaskArguments(t *testing.T) {
+	fs := vfs.NewMem()
+	opts := Options{FS: fs, DynamicDataMasking: true}
+	d, err := Open("db", opts)
+	require.NoError(t, err)
+	s := &session{t: t, d: d}
+	s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+	s.ok("CREATE TYPE ks.u (a int, b text)")
+	s.ok("CREATE TABLE ks.t (k int PRIMARY KEY, u frozen<u> MASKED WITH mask_replace(null), s set<int> MASKED WITH mask_replace({1, 2}), " +
+		"w frozen<u> MASKED WITH mask_replace({a: 7, b: 'x'}), p tuple<int, text> MASKED WITH mask_replace((3, 'y')), v text)")
+	// Arguments the function refuses fail now, not on every read.
+	s.fails("ALTER TABLE ks.t ALTER v MASKED WITH mask_inner(1, 2, 'ab')", "")
+	s.fails("ALTER TABLE ks.t ALTER v MASKED WITH mask_inner(1, 2, '')", "")
+	s.fails("ALTER TABLE ks.t ALTER v MASKED WITH mask_hash('BOGUS')", "")
+	s.fails("ALTER TABLE ks.t ALTER v MASKED WITH mask_replace(now())", "only constants are supported")
+	require.NoError(t, d.Close())
+	// Masks over user types load again.
+	d, err = Open("db", opts)
+	require.NoError(t, err)
+	defer d.Close()
+	col := func(n string) *Column {
+		tb, err := d.schema.Load().table("ks", "t")
+		require.NoError(t, err)
+		return tb.Column(n)
+	}
+	require.NotNil(t, col("u").Mask)
+	require.NotNil(t, col("s").Mask)
+	v, err := col("s").Mask.apply([]byte{0, 0, 0, 0})
+	require.NoError(t, err)
+	require.NotEmpty(t, v)
 }

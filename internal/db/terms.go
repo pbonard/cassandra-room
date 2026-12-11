@@ -48,6 +48,10 @@ type vars struct {
 	// nondet: a term calls a function whose value differs from node to
 	// node (uuid, now): only one node may evaluate the statement.
 	nondet bool
+	// refUses are the LET columns the transaction's terms use (in WHERE
+	// clauses, conditions and updates), unless returning is set.
+	refUses   []refUse
+	returning bool
 }
 
 func newVars(markers []string) *vars {
@@ -461,7 +465,10 @@ func (vs *vars) prepareFunction(f *cql.FunctionCall, name string, typ *types.Typ
 	if scalarFunctions[fname] {
 		args := make([]fnArg, len(f.Args))
 		for i, a := range f.Args {
-			args[i] = vs.termArgType(a)
+			var err error
+			if args[i], err = vs.termArgType(a); err != nil {
+				return nil, err
+			}
 		}
 		fn, err := resolveScalar(fname, args, typ)
 		if err != nil {
@@ -485,27 +492,36 @@ func (vs *vars) prepareFunction(f *cql.FunctionCall, name string, typ *types.Typ
 
 // termArgType is the type of a function argument in a term, as far as it
 // is known before the function is resolved.
-func (vs *vars) termArgType(a cql.Term) fnArg {
+func (vs *vars) termArgType(a cql.Term) (fnArg, error) {
 	switch a := a.(type) {
 	case *cql.Literal:
-		return fnArg{typ: literalType(a), lit: true}
-	case *cql.Cast:
-		if t, err := types.Parse(a.Type); err == nil {
-			return fnArg{typ: t}
-		}
+		return fnArg{typ: literalType(a), lit: true}, nil
+	case *cql.Reference, *cql.BinaryTerm, *cql.Cast:
+		return fnArg{typ: vs.termType(a)}, nil
 	case *cql.FunctionCall:
 		name := strings.TrimPrefix(strings.ToLower(a.Name), "system.")
 		if scalarFunctions[name] {
 			args := make([]fnArg, len(a.Args))
 			for i, x := range a.Args {
-				args[i] = vs.termArgType(x)
+				var err error
+				if args[i], err = vs.termArgType(x); err != nil {
+					return fnArg{}, err
+				}
 			}
-			if fn, err := resolveScalar(name, args, nil); err == nil && fn != nil {
-				return fnArg{typ: fn.ret}
+			// A call that can't be resolved fails as such, rather than as
+			// an argument of unknown type; one with untyped arguments (bind
+			// markers) may still resolve once its receiver is known.
+			fn, err := resolveScalar(name, args, nil)
+			if err != nil {
+				if slices.ContainsFunc(args, func(a fnArg) bool { return a.typ == nil }) {
+					return fnArg{}, nil
+				}
+				return fnArg{}, err
 			}
+			return fnArg{typ: fn.ret}, nil
 		}
 	}
-	return fnArg{}
+	return fnArg{}, nil
 }
 
 func millisOf(t *types.Type, v []byte) int64 {
