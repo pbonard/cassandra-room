@@ -83,7 +83,7 @@ func (d *DB) prepareSelect(s *Schema, session string, st *cql.Select, vs *vars) 
 	if err != nil {
 		return nil, err
 	}
-	vs.ks, vs.table = ks, st.Table
+	vs.setTable(s, ks, st.Table)
 	sel := &selectStmt{t: t, distinct: st.Distinct, allowFiltering: st.AllowFiltering, json: st.JSON}
 	keyCols := append(slices.Clone(t.PartitionKey), t.Clustering...)
 	for i, name := range st.GroupBy {

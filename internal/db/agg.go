@@ -202,22 +202,7 @@ func formatValue(t *types.Type, v []byte) string {
 	case types.Varint:
 		return types.VarintValue(v).String()
 	case types.Decimal:
-		scale := int(int32(binary.BigEndian.Uint32(v)))
-		s := types.VarintValue(v[4:]).String()
-		neg := strings.HasPrefix(s, "-")
-		s = strings.TrimPrefix(s, "-")
-		switch {
-		case scale <= 0:
-			s += strings.Repeat("0", -scale)
-		case scale >= len(s):
-			s = "0." + strings.Repeat("0", scale-len(s)) + s
-		default:
-			s = s[:len(s)-scale] + "." + s[len(s)-scale:]
-		}
-		if neg {
-			s = "-" + s
-		}
-		return s
+		return types.DecimalString(types.VarintValue(v[4:]), int32(binary.BigEndian.Uint32(v)))
 	case types.UUID, types.Timeuuid:
 		return types.FormatUUID(v)
 	case types.Timestamp:

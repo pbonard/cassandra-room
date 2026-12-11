@@ -80,7 +80,7 @@ func (vs *vars) prepareReference(r *cql.Reference, name string, typ *types.Type)
 		return nil, invalidf("Invalid reference %s.%s of type %s for %s of type %s", r.Tuple, r.Column, c.Type, name, typ)
 	}
 	if !vs.returning && !strings.HasPrefix(r.Tuple, "\x00") {
-		vs.refUses = append(vs.refUses, refUse{t: ref.t, c: c})
+		vs.refUses = append(vs.refUses, refUse{t: ref.t, c: c, copy: vs.copying})
 	}
 	return &refTerm{tuple: r.Tuple, column: r.Column}, nil
 }
@@ -89,8 +89,24 @@ func (vs *vars) prepareReference(r *cql.Reference, name string, typ *types.Type)
 // (The reads rewriteIncrements adds, named \x00..., are not uses: c += 1
 // keeps the value in its column.)
 type refUse struct {
-	t *Table
-	c *Column
+	t    *Table
+	c    *Column
+	copy bool // in an update, which may copy the value out
+}
+
+// letColumns are, per selector of a LET, the column it selects as such
+// (nil for any other selector).
+func letColumns(sel *selectStmt) []*Column {
+	out := make([]*Column, len(sel.sels))
+	if sel.json {
+		return nil
+	}
+	for i, s := range sel.sels {
+		if s.kind == selColumn {
+			out[i] = s.col
+		}
+	}
+	return out
 }
 
 type txnLet struct {
@@ -171,10 +187,12 @@ func (d *DB) prepareTransaction(s *Schema, session string, st *cql.Transaction, 
 		if err := readCheck(l.Select, sel, "LET assignment", true); err != nil {
 			return nil, err
 		}
+		// A reference names a column of the table that the LET selects as
+		// such: not an alias, nor an expression over columns.
 		ref := &txnRef{t: sel.t, cols: map[string]*Column{}}
-		for _, c := range sel.metadata() {
-			if col := sel.t.Column(c.Name); col != nil {
-				ref.cols[c.Name] = col
+		for _, c := range letColumns(sel) {
+			if c != nil {
+				ref.cols[c.Name] = c
 			}
 		}
 		vs.refs[l.Name] = ref
@@ -203,6 +221,8 @@ func (d *DB) prepareTransaction(s *Schema, session string, st *cql.Transaction, 
 	}
 	vs.returning = false
 	prepareMods := func(raws []cql.Statement) ([]*modification, error) {
+		vs.copying = true
+		defer func() { vs.copying = false }()
 		var out []*modification
 		for _, raw := range raws {
 			m, err := d.prepareModification(s, session, raw, vs)
@@ -397,8 +417,10 @@ func (tx *txnStmt) evaluate(e *execCtx, reads txnReads, mu *mutation) ([][][]byt
 			continue
 		}
 		row := map[string][]byte{}
-		for j, c := range l.sel.metadata() {
-			row[c.Name] = reads[i][0][j]
+		for j, c := range letColumns(l.sel) {
+			if c != nil {
+				row[c.Name] = reads[i][0][j]
+			}
 		}
 		e.txnRefs[l.name] = row
 	}
@@ -591,8 +613,16 @@ func (tx *txnStmt) checkMasked(d *DB, user string) error {
 		}
 	}
 	for _, u := range tx.uses {
-		if u.c.Mask != nil && !d.mayQueryMasked(u.t, user) {
+		if u.c.Mask == nil {
+			continue
+		}
+		if !d.mayQueryMasked(u.t, user) {
 			return maskedQueryError(u.t, user, []string{u.c.Name})
+		}
+		// SELECT_MASKED allows testing a masked value, not copying it.
+		if u.copy && d.masked(u.t, user) {
+			return unauthorizedf("User %s has no UNMASK permission on table %s.%s, cannot copy masked columns [%s]",
+				user, u.t.Keyspace, u.t.Name, u.c.Name)
 		}
 	}
 	return nil
@@ -632,7 +662,7 @@ func (vs *vars) termType(raw cql.Term) *types.Type {
 			return t
 		}
 	case *cql.Cast:
-		if t, err := types.Parse(r.Type); err == nil {
+		if t, err := vs.parseType(r.Type); err == nil {
 			return t
 		}
 	}

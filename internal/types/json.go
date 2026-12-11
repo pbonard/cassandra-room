@@ -136,17 +136,36 @@ func decimalString(v []byte) string {
 	if len(v) < 4 {
 		return "null"
 	}
-	scale := int(int32(binary.BigEndian.Uint32(v)))
-	s := VarintValue(v[4:]).String()
+	return DecimalString(VarintValue(v[4:]), int32(binary.BigEndian.Uint32(v)))
+}
+
+// DecimalString is BigDecimal.toString: plain notation, unless the scale
+// is negative or the value under 10^-6, which use scientific notation
+// ("1E+3", "1.5E-7").
+func DecimalString(unscaled *big.Int, scale int32) string {
+	s := unscaled.String()
 	neg := strings.HasPrefix(s, "-")
 	s = strings.TrimPrefix(s, "-")
+	adjusted := -int64(scale) + int64(len(s)-1)
 	switch {
-	case scale <= 0:
-		s += strings.Repeat("0", -scale)
-	case scale >= len(s):
-		s = "0." + strings.Repeat("0", scale-len(s)) + s
+	case scale == 0:
+	case scale > 0 && adjusted >= -6:
+		if int64(scale) >= int64(len(s)) {
+			s = "0." + strings.Repeat("0", int(scale)-len(s)) + s
+		} else {
+			s = s[:len(s)-int(scale)] + "." + s[len(s)-int(scale):]
+		}
 	default:
-		s = s[:len(s)-scale] + "." + s[len(s)-scale:]
+		if len(s) > 1 {
+			s = s[:1] + "." + s[1:]
+		}
+		if adjusted != 0 {
+			s += "E"
+			if adjusted > 0 {
+				s += "+"
+			}
+			s += strconv.FormatInt(adjusted, 10)
+		}
 	}
 	if neg {
 		s = "-" + s
