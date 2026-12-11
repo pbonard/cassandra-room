@@ -57,6 +57,7 @@ const (
 	selCast
 	selOp     // arithmetic
 	selToJSON // toJson(x)
+	selFunc   // a native scalar function (functions.go)
 )
 
 type selector struct {
@@ -69,6 +70,8 @@ type selector struct {
 	inner *selector // cast, toJson, the left operand of arithmetic
 	right *selector // the right operand of arithmetic
 	op    byte
+	fn    *scalarFn  // selFunc
+	args  []selector // selFunc's arguments
 }
 
 func (d *DB) prepareSelect(s *Schema, session string, st *cql.Select, vs *vars) (*selectStmt, error) {
@@ -362,6 +365,9 @@ func prepareSelector(t *Table, raw cql.Selectable, vs *vars) (selector, error) {
 		case "totimestamp", "todate", "tounixtimestamp":
 			return selector{}, invalidf("function %s is not supported in selections", name)
 		}
+		if scalarFunctions[name] {
+			return prepareFuncSelector(t, name, r, vs)
+		}
 		return selector{}, invalidf("Unknown function '%s'", r.Name)
 	}
 	return selector{}, invalidf("unsupported selector")
@@ -569,6 +575,11 @@ var errNotFound = lsm.ErrNotFound
 
 func (s *selectStmt) execute(e *execCtx) (message.Message, error) {
 	d := e.d
+	if !e.local {
+		if err := d.checkMaskedRestrictions(s, e.user); err != nil {
+			return nil, err
+		}
+	}
 	var src source
 	if s.t.virtual != nil {
 		src = newVirtualSource(d, s.t)
@@ -640,7 +651,7 @@ func (s *selectStmt) execute(e *execCtx) (message.Message, error) {
 			e.trace.event("Reading %s.%s locally", s.t.Keyspace, s.t.Name)
 		}
 	}
-	q := &query{s: s, e: e, src: src}
+	q := &query{s: s, e: e, src: src, masked: d.masked(s.t, e.user)}
 	return q.run()
 }
 
@@ -667,6 +678,8 @@ type query struct {
 	exhausted bool
 	part      partState
 	groupKey  []byte
+	// masked applies the columns' masks to the values read.
+	masked bool
 }
 
 func (q *query) run() (message.Message, error) {
@@ -1455,7 +1468,7 @@ func (q *query) output(r *rowData, key []byte, staticOnly bool) error {
 func (q *query) evaluate(s *selector, r *rowData) ([]byte, error) {
 	switch s.kind {
 	case selColumn:
-		return r.value(s.col), nil
+		return q.value(s.col, r)
 	case selWritetime:
 		if c := r.cell(s.col); c != nil {
 			return binary.BigEndian.AppendUint64(nil, uint64(c.Timestamp)), nil
@@ -1493,6 +1506,16 @@ func (q *query) evaluate(s *selector, r *rowData) ([]byte, error) {
 			return v, err
 		}
 		return castValue(s.inner.typ, s.typ, v)
+	case selFunc:
+		args := make([][]byte, len(s.args))
+		for i := range s.args {
+			v, err := q.evaluate(&s.args[i], r)
+			if err != nil {
+				return nil, err
+			}
+			args[i] = v
+		}
+		return s.fn.apply(args)
 	}
 	return nil, nil
 }

@@ -42,6 +42,8 @@ type Column struct {
 	// the row's primary key liveness (row marker).
 	ID   uint32
 	Desc bool // clustering order
+	// Mask is the column's dynamic data mask, if any.
+	Mask *ColumnMask
 }
 
 // Table is a table's metadata (TableMetadata).
@@ -361,11 +363,15 @@ func buildTable(ks string, resolve func(string) (*types.Type, error), st *cql.Cr
 		case def.Static:
 			return nil, invalidf("Static column '%s' cannot be part of the PRIMARY KEY", name)
 		}
+		mask, err := prepareMask(name, typ, def.Mask)
+		if err != nil {
+			return nil, err
+		}
 		if i < len(st.PartitionKey) {
-			t.PartitionKey = append(t.PartitionKey, &Column{Name: name, Type: typ, Kind: PartitionKey, Position: i})
+			t.PartitionKey = append(t.PartitionKey, &Column{Name: name, Type: typ, Kind: PartitionKey, Position: i, Mask: mask})
 		} else {
 			p := i - len(st.PartitionKey)
-			t.Clustering = append(t.Clustering, &Column{Name: name, Type: typ, Kind: Clustering, Position: p, Desc: order[name]})
+			t.Clustering = append(t.Clustering, &Column{Name: name, Type: typ, Kind: Clustering, Position: p, Desc: order[name], Mask: mask})
 		}
 	}
 	for i, o := range st.ClusteringOrder {
@@ -407,7 +413,11 @@ func buildTable(ks string, resolve func(string) (*types.Type, error), st *cql.Cr
 			}
 			kind = Static
 		}
-		t.Columns = append(t.Columns, &Column{Name: name, Type: typ, Kind: kind, Position: -1, ID: t.NextColumnID})
+		mask, err := prepareMask(name, typ, def.Mask)
+		if err != nil {
+			return nil, err
+		}
+		t.Columns = append(t.Columns, &Column{Name: name, Type: typ, Kind: kind, Position: -1, ID: t.NextColumnID, Mask: mask})
 		t.NextColumnID++
 	}
 	if err := checkCounters(t); err != nil {
@@ -964,7 +974,8 @@ type columnJSON struct {
 	Type   string
 	Static bool `json:",omitempty"`
 	ID     uint32
-	Desc   bool `json:",omitempty"`
+	Desc   bool        `json:",omitempty"`
+	Mask   *ColumnMask `json:",omitempty"`
 }
 
 func marshalTable(t *Table) ([]byte, error) {
@@ -973,7 +984,7 @@ func marshalTable(t *Table) ([]byte, error) {
 	conv := func(cs []*Column) []columnJSON {
 		var out []columnJSON
 		for _, c := range cs {
-			out = append(out, columnJSON{Name: c.Name, Type: c.Type.String(), Static: c.Kind == Static, ID: c.ID, Desc: c.Desc})
+			out = append(out, columnJSON{Name: c.Name, Type: c.Type.String(), Static: c.Kind == Static, ID: c.ID, Desc: c.Desc, Mask: c.Mask})
 		}
 		return out
 	}
@@ -999,6 +1010,11 @@ func unmarshalTable(b []byte, resolve func(string) (*types.Type, error)) (*Table
 				return nil, err
 			}
 			col := &Column{Name: c.Name, Type: typ, Kind: kind, Position: i, ID: c.ID, Desc: c.Desc}
+			if c.Mask != nil {
+				if col.Mask, err = c.Mask.resolve(typ); err != nil {
+					return nil, err
+				}
+			}
 			if kind == Regular {
 				col.Position = -1
 				if c.Static {

@@ -92,6 +92,9 @@ type accordUpdate struct {
 	Paging []byte `json:",omitempty"`
 	// AggPartial asks a range read's sub-ranges for partial aggregates.
 	AggPartial bool `json:",omitempty"`
+	// User is the role a read runs as: replicas mask what it may not
+	// see unmasked.
+	User string `json:",omitempty"`
 	// blind: plain writes every node computes alike (not serialized:
 	// decides Txn.Blind).
 	blind bool
@@ -507,7 +510,7 @@ func (d *DB) accordStatement(sc *Schema, txn *accord.Txn) (statement, *execCtx, 
 		values[i] = &primitive.Value{Type: primitive.ValueType(v.T), Contents: v.V}
 	}
 	e := &execCtx{d: d, values: values, now: time.Unix(0, u.Now), nowSec: u.NowSec, cl: primitive.ConsistencyLevelOne, local: true, listSeq: new(uint32),
-		page: u.Page, paging: u.Paging}
+		page: u.Page, paging: u.Paging, user: u.User}
 	return ps.stmt, e, &u, nil
 }
 
@@ -826,7 +829,7 @@ func (p *proxy) accordRun(e *execCtx, mode string, keys []accord.Key, writes boo
 	if !writes {
 		kind = accord.Read
 	}
-	u := &accordUpdate{Mode: mode, Stmts: []accordStmt{st}, Now: e.now.UnixNano(), NowSec: e.nowSec}
+	u := &accordUpdate{Mode: mode, Stmts: []accordStmt{st}, Now: e.now.UnixNano(), NowSec: e.nowSec, User: e.user}
 	if mode == "read" {
 		u.Page, u.Paging = e.page, e.paging
 	}
@@ -1066,7 +1069,7 @@ func (p *proxy) accordRangeSelect(s *selectStmt, e *execCtx) (message.Message, e
 				want = left
 			}
 		}
-		u := accordUpdate{Mode: "range", Stmts: []accordStmt{src}, Now: e.now.UnixNano(), NowSec: e.nowSec, Page: want, AggPartial: partial}
+		u := accordUpdate{Mode: "range", Stmts: []accordStmt{src}, Now: e.now.UnixNano(), NowSec: e.nowSec, Page: want, AggPartial: partial, User: e.user}
 		if resume != nil && sh.Lo <= resume.Token {
 			u.Paging = resume.Inner
 		}

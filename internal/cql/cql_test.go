@@ -188,3 +188,31 @@ func TestParseTransaction(t *testing.T) {
 	_, err = Parse("BEGIN TRANSACTION IF 1 = 1 THEN UPDATE ks.t SET v = 1 WHERE k = 1; END IF COMMIT TRANSACTION")
 	require.Error(t, err)
 }
+
+func TestParseColumnMasks(t *testing.T) {
+	p, err := Parse(`CREATE TABLE t (k int MASKED WITH DEFAULT PRIMARY KEY, v text static MASKED WITH system.mask_inner(1, null), n int MASKED WITH mask_null())`)
+	require.NoError(t, err)
+	ct := p.Statement.(*CreateTable)
+	require.Equal(t, &ColumnMask{Function: "mask_default"}, ct.Columns[0].Mask)
+	require.Equal(t, []string{"k"}, ct.PartitionKey)
+	require.True(t, ct.Columns[1].Static)
+	require.Equal(t, "system.mask_inner", ct.Columns[1].Mask.Function)
+	require.Equal(t, []Term{&Literal{Kind: types.LitInteger, Text: "1"}, &Null{}}, ct.Columns[1].Mask.Args)
+	require.Equal(t, &ColumnMask{Function: "mask_null"}, ct.Columns[2].Mask)
+
+	p, err = Parse(`ALTER TABLE ks.t ALTER IF EXISTS v MASKED WITH mask_replace('x')`)
+	require.NoError(t, err)
+	a := p.Statement.(*AlterTable).Alter
+	require.Equal(t, "v", a.Name)
+	require.True(t, a.IfExists)
+	require.Equal(t, "mask_replace", a.Mask.Function)
+	p, err = Parse(`ALTER TABLE t ALTER v DROP MASKED`)
+	require.NoError(t, err)
+	require.Equal(t, &AlterColumn{Name: "v"}, p.Statement.(*AlterTable).Alter)
+	p, err = Parse(`ALTER TABLE t ADD (a int MASKED WITH DEFAULT, b text)`)
+	require.NoError(t, err)
+	require.NotNil(t, p.Statement.(*AlterTable).Add[0].Mask)
+	require.Nil(t, p.Statement.(*AlterTable).Add[1].Mask)
+	_, err = Parse(`ALTER TABLE t ALTER v TYPE int`)
+	require.Error(t, err)
+}

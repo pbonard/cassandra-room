@@ -100,6 +100,8 @@ func (m *markerTerm) bind(e *execCtx) ([]byte, valState, error) {
 type funcTerm struct {
 	args []term
 	fn   func(e *execCtx, args [][]byte) ([]byte, error)
+	// nullSafe functions are called with null arguments.
+	nullSafe bool
 }
 
 func (f *funcTerm) bind(e *execCtx) ([]byte, valState, error) {
@@ -110,6 +112,9 @@ func (f *funcTerm) bind(e *execCtx) ([]byte, valState, error) {
 			return nil, vSet, err
 		}
 		if st != vSet {
+			if f.nullSafe {
+				continue
+			}
 			return nil, vNull, nil // functions here return null on null input
 		}
 		args[i] = v
@@ -453,7 +458,54 @@ func (vs *vars) prepareFunction(f *cql.FunctionCall, name string, typ *types.Typ
 			return a[0], nil
 		}}, nil
 	}
+	if scalarFunctions[fname] {
+		args := make([]fnArg, len(f.Args))
+		for i, a := range f.Args {
+			args[i] = vs.termArgType(a)
+		}
+		fn, err := resolveScalar(fname, args, typ)
+		if err != nil {
+			return nil, err
+		}
+		if err := returns(fn.ret); err != nil {
+			return nil, err
+		}
+		terms := make([]term, len(f.Args))
+		for i, a := range f.Args {
+			if terms[i], err = vs.prepareTerm(a, fmt.Sprintf("arg%d", i), fn.args[i]); err != nil {
+				return nil, err
+			}
+		}
+		return &funcTerm{args: terms, nullSafe: true, fn: func(_ *execCtx, a [][]byte) ([]byte, error) {
+			return fn.apply(a)
+		}}, nil
+	}
 	return nil, invalidf("Unknown function %s called", f.Name)
+}
+
+// termArgType is the type of a function argument in a term, as far as it
+// is known before the function is resolved.
+func (vs *vars) termArgType(a cql.Term) fnArg {
+	switch a := a.(type) {
+	case *cql.Literal:
+		return fnArg{typ: literalType(a), lit: true}
+	case *cql.Cast:
+		if t, err := types.Parse(a.Type); err == nil {
+			return fnArg{typ: t}
+		}
+	case *cql.FunctionCall:
+		name := strings.TrimPrefix(strings.ToLower(a.Name), "system.")
+		if scalarFunctions[name] {
+			args := make([]fnArg, len(a.Args))
+			for i, x := range a.Args {
+				args[i] = vs.termArgType(x)
+			}
+			if fn, err := resolveScalar(name, args, nil); err == nil && fn != nil {
+				return fnArg{typ: fn.ret}
+			}
+		}
+	}
+	return fnArg{}
 }
 
 func millisOf(t *types.Type, v []byte) int64 {

@@ -47,6 +47,9 @@ type Options struct {
 	// Authenticator requires clients to log in (PasswordAuthenticator);
 	// Authorizer checks permissions (CassandraAuthorizer).
 	Authenticator, Authorizer bool
+	// DynamicDataMasking enables column masks (MASKED WITH), as
+	// dynamic_data_masking_enabled does.
+	DynamicDataMasking bool
 	// Now overrides the clock (tests).
 	Now func() time.Time
 	// StreamHook, in tests, runs before each range a resumable streaming

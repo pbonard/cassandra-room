@@ -81,6 +81,10 @@ var systemTables = map[string]map[string]string{
 		"columns": `CREATE TABLE columns (keyspace_name text, table_name text, column_name text,
 			clustering_order text, column_name_bytes blob, kind text, position int, type text,
 			PRIMARY KEY ((keyspace_name), table_name, column_name))`,
+		"column_masks": `CREATE TABLE column_masks (keyspace_name text, table_name text, column_name text,
+			function_keyspace text, function_name text, function_argument_types frozen<list<text>>,
+			function_argument_values frozen<list<text>>, function_argument_nulls frozen<list<boolean>>,
+			PRIMARY KEY ((keyspace_name), table_name, column_name))`,
 		"dropped_columns": `CREATE TABLE dropped_columns (keyspace_name text, table_name text, column_name text,
 			dropped_time timestamp, kind text, type text, PRIMARY KEY ((keyspace_name), table_name, column_name))`,
 		"triggers": `CREATE TABLE triggers (keyspace_name text, table_name text, trigger_name text,
@@ -150,6 +154,8 @@ func virtualRows(ks, table string) func(d *DB) []map[string][]byte {
 		return tableRows
 	case "system_schema.columns":
 		return columnRows
+	case "system_schema.column_masks":
+		return columnMaskRows
 	case "system_schema.types":
 		return typeRows
 	case "system.size_estimates":
@@ -385,6 +391,39 @@ func columnRows(d *DB) []map[string][]byte {
 					"kind":              textV(c.Kind.String()),
 					"position":          intV(pos),
 					"type":              textV(c.Type.String()),
+				})
+			}
+		}
+	}
+	return out
+}
+
+func columnMaskRows(d *DB) []map[string][]byte {
+	var out []map[string][]byte
+	for _, k := range sortedKeyspaces(d) {
+		for _, t := range k.Tables {
+			for _, c := range t.AllColumns() {
+				m := c.Mask
+				if m == nil {
+					continue
+				}
+				values := make([]string, len(m.Args))
+				nulls := make([][]byte, len(m.Args))
+				for i, a := range m.Args {
+					nulls[i] = boolV(a == nil)
+					if a != nil {
+						values[i] = formatValue(m.fn.args[i+1], a)
+					}
+				}
+				out = append(out, map[string][]byte{
+					"keyspace_name":            textV(k.Name),
+					"table_name":               textV(t.Name),
+					"column_name":              textV(c.Name),
+					"function_keyspace":        textV("system"),
+					"function_name":            textV(m.Function),
+					"function_argument_types":  textListV(m.ArgTypes),
+					"function_argument_values": textListV(values),
+					"function_argument_nulls":  types.BuildCollection(len(nulls), nulls),
 				})
 			}
 		}

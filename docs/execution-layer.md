@@ -126,7 +126,7 @@ crash at any point leaves a consistent state. The schema version (in
 `system.local`) is a digest of the definitions.
 
 `system.local`, `system.peers`, `system.peers_v2` and `system_schema.*`
-(keyspaces, tables, columns, and empty dropped_columns, triggers, views,
+(keyspaces, tables, columns, column_masks, and empty dropped_columns, triggers, views,
 types, functions, aggregates, indexes) are virtual tables generated on each
 read and served through the same SELECT path, so drivers' metadata queries
 work unchanged. The node reports release version 5.0.4. A single node owns
@@ -198,7 +198,8 @@ events of their own.
   `-shutdown-timeout` (draining in-flight requests);
 - `-cluster-name`, and `-authenticator` (`AllowAllAuthenticator` or
   `PasswordAuthenticator`, default superuser `cassandra`/`cassandra`) and
-  `-authorizer` (`AllowAllAuthorizer` or `CassandraAuthorizer`);
+  `-authorizer` (`AllowAllAuthorizer` or `CassandraAuthorizer`), and
+  `-dynamic-data-masking` (`dynamic_data_masking_enabled`, off by default);
 - clusters (`docs/cluster.md`): `-listen-address`, `-seeds`, `-dc`,
   `-rack`, `-num-tokens`, `-replace-address`, broadcast addresses,
   internode and client TLS, `-admin-address`, `-flags-file`.
@@ -233,6 +234,36 @@ applies to the sstables written from then on.
   fromJson().
 - **GROUP BY** on a primary key prefix, **arithmetic** in selections,
   **conditional batches** (one partition).
+- **Native functions** of Cassandra 5.0 (`functions.go`), in selections and
+  in terms (INSERT values, SET, WHERE), resolved from their arguments' types
+  as Cassandra's FunctionResolver does (an untyped constant has its
+  preferred type, or the receiver's; a bind marker needs a cast where
+  the function is overloaded):
+  - math: `abs`, `exp`, `log`, `log10`, `round` on every number type,
+    returning the argument's type with Java's conversions (decimal `exp`
+    and `log` to the input's precision, between 32 and 10000 digits;
+    `ArithmeticException`s as server errors, as Cassandra reports them);
+  - collections: `map_keys`, `map_values`, `collection_count`,
+    `collection_min`, `collection_max`, `collection_sum`, `collection_avg`;
+  - formatting: `format_bytes` and `format_time`, with optional source and
+    target units;
+  - masking: `mask_null`, `mask_default`, `mask_replace`, `mask_inner`,
+    `mask_outer`, `mask_hash`.
+
+  By choice, the time-UUID functions are not supported in selections
+  (`dateOf`, `unixTimestampOf`, `toDate`, `toTimestamp`,
+  `toUnixTimestamp`); `toDate`, `toTimestamp` and `toUnixTimestamp` work in
+  terms, as do `now()`, `minTimeuuid` and `maxTimeuuid`.
+- **Dynamic data masking** (`masking.go`), with `-dynamic-data-masking`:
+  `MASKED WITH fn(args)` or `MASKED WITH DEFAULT` in CREATE TABLE and
+  ALTER TABLE ADD, `ALTER TABLE ... ALTER col MASKED WITH ... | DROP
+  MASKED`, `system_schema.column_masks` and DESCRIBE. A user without
+  UNMASK on the table reads the masked values, which functions and
+  aggregates also see (ordering uses the real values); restricting a
+  masked column in WHERE needs UNMASK or SELECT_MASKED. Superusers, and
+  everyone without `CassandraAuthorizer`, see the values. Accord reads
+  carry the user to the replicas that evaluate them. Masks can be dropped
+  while masking is disabled, but not created.
 - **Authentication and authorization**: PasswordAuthenticator (SASL PLAIN,
   bcrypt), roles, GRANT/REVOKE on keyspaces/tables/roles, LIST
   ROLES/USERS/PERMISSIONS.
@@ -271,10 +302,6 @@ The schema tables for these objects (`system_schema.indexes`, `functions`,
 `aggregates`, `views`, `triggers`) exist and stay empty, so drivers and
 cqlsh that read them work.
 
-## Not supported yet
-
-- data masking (`MASKED WITH`)
-
 ## Tests
 
 - `internal/types`: byte-comparable order and round trips for every key
@@ -286,7 +313,9 @@ cqlsh that read them work.
   row and partition deletions, ORDER BY, IN, multi-column slices), paging
   through every query shape against the unpaged result, TTL and timestamps,
   schema persistence across restarts and the system tables, LWT, DESCRIBE,
-  Murmur3 against Cassandra's Java implementation.
+  Murmur3 against Cassandra's Java implementation; the native functions
+  (`functions_test.go`) and dynamic data masking with permissions,
+  restarts and Accord reads (`TestDynamicDataMasking`, `TestClusterMasking`).
 - `internal/server`: protocol tests on a real (in-memory) database, schema
   change events (`TestSchemaChangeEvents`), and `TestGocql`, which runs the
   gocql driver (`github.com/apache/cassandra-gocql-driver/v2`) over TCP

@@ -231,6 +231,9 @@ func tableCQL(t *Table) string {
 		if c.Kind == Static {
 			b.WriteString(" static")
 		}
+		if c.Mask != nil {
+			b.WriteString(" MASKED WITH " + c.Mask.String())
+		}
 		b.WriteString(",\n")
 	}
 	pk := make([]string, len(t.PartitionKey))

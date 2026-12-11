@@ -27,8 +27,10 @@ import (
 type testCluster struct {
 	dcs   []string // data center per node ("" for the default)
 	tweak func(*ClusterOptions)
-	t     testing.TB
-	fs    []vfs.FS
+	// options, if set, adjusts the nodes' options.
+	options func(*Options)
+	t       testing.TB
+	fs      []vfs.FS
 	// dirs are the nodes' data directories on disk (vfs.Default), when
 	// set; otherwise each node has an in-memory file system.
 	dirs  []string
@@ -44,7 +46,12 @@ func freeAddr(t testing.TB) string {
 }
 
 func newTestCluster(t testing.TB, n int, dcs ...string) *testCluster {
-	c := &testCluster{t: t, dcs: dcs}
+	return newTestClusterWith(t, n, nil, dcs...)
+}
+
+// newTestClusterWith is newTestCluster with the nodes' options adjusted.
+func newTestClusterWith(t testing.TB, n int, options func(*Options), dcs ...string) *testCluster {
+	c := &testCluster{t: t, dcs: dcs, options: options}
 	for i := 0; i < n; i++ {
 		c.fs = append(c.fs, vfs.NewMem())
 		c.addrs = append(c.addrs, freeAddr(t))
@@ -121,7 +128,11 @@ func (c *testCluster) open(i int, replace string, hook func(op, unit string) err
 	if c.dirs != nil {
 		dir = c.dirs[i]
 	}
-	return Open(dir, Options{FS: o.FS, Address: o.Address, DataCenter: o.DataCenter, StreamHook: hook, Cluster: co})
+	o = Options{FS: o.FS, Address: o.Address, DataCenter: o.DataCenter, StreamHook: hook, Cluster: co}
+	if c.options != nil {
+		c.options(&o)
+	}
+	return Open(dir, o)
 }
 
 func (c *testCluster) stop(i int) {
