@@ -256,7 +256,10 @@ applies to the sstables written from then on.
   - math: `abs`, `exp`, `log`, `log10`, `round` on every number type,
     returning the argument's type with Java's conversions (decimal `exp`
     and `log` to the input's precision, between 32 and 10000 digits;
-    `ArithmeticException`s as server errors, as Cassandra reports them);
+    `ArithmeticException`s as server errors, as Cassandra reports them;
+    a varint `exp` over about a million digits overflows). Decimals print
+    as `BigDecimal.toString` does, in scientific notation for a negative
+    scale or a value under 10^-6 (`1E+3`), in text and JSON;
   - collections: `map_keys`, `map_values`, `collection_count`,
     `collection_min`, `collection_max`, `collection_sum`, `collection_avg`;
   - formatting: `format_bytes` and `format_time`, with optional source and
@@ -285,10 +288,11 @@ applies to the sstables written from then on.
   In a transaction, the user needs SELECT on every table read and MODIFY
   on every table written; the returned SELECT and the LET values it
   returns are masked. Stricter than Cassandra, which does not check LET
-  values used in conditions and updates: a LET restriction, condition or
-  update that uses a masked column needs UNMASK or SELECT_MASKED, so that
-  a masked value can't be tested or copied out. Increments read the real
-  value.
+  values used in conditions and updates: a LET restriction or condition
+  that uses a masked column needs UNMASK or SELECT_MASKED, and an update
+  that uses one (which could copy it out) needs UNMASK. A reference names a
+  column the LET selects as such, not an alias or an expression.
+  Increments read the real value.
 - **Authentication and authorization**: PasswordAuthenticator (SASL PLAIN,
   bcrypt), roles, GRANT/REVOKE on keyspaces/tables/roles, LIST
   ROLES/USERS/PERMISSIONS.

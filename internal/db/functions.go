@@ -330,6 +330,10 @@ func javaRoundFloat(f float32) int32 {
 	return javaD2I(r)
 }
 
+// maxVarintDigits bounds the varint exp returns: e^x for x up to about
+// 2.3 million.
+const maxVarintDigits = 1 << 20
+
 func mathFunction(name string, t *types.Type, v []byte) ([]byte, error) {
 	if len(v) == 0 {
 		return nil, nil
@@ -410,6 +414,10 @@ func mathFunction(name string, t *types.Type, v []byte) ([]byte, error) {
 		r, err := decimalMath(name, d)
 		if err != nil {
 			return nil, err
+		}
+		if -int64(r.scale) > maxVarintDigits {
+			// The integer would have hundreds of millions of digits.
+			return nil, arithmeticFailure("Overflow")
 		}
 		return types.VarintBytes(r.truncate()), nil
 	case types.Decimal:
@@ -861,9 +869,19 @@ func literalType(l *cql.Literal) *types.Type {
 		}
 		return types.BigintType
 	case types.LitFloat:
+		switch strings.TrimPrefix(l.Text, "-") {
+		case "NaN", "Infinity":
+			return types.DoubleType
+		}
+		// A huge exponent can't be a double (and isn't worth a big.Rat).
+		if _, exp, ok := strings.Cut(strings.ToLower(l.Text), "e"); ok {
+			if n, err := strconv.Atoi(exp); err != nil || n > 400 || n < -400 {
+				return types.DecimalType
+			}
+		}
 		r, ok := new(big.Rat).SetString(l.Text)
 		if !ok {
-			return types.DoubleType // NaN, Infinity
+			return types.DecimalType
 		}
 		f, _ := r.Float64()
 		if math.IsInf(f, 0) {
@@ -930,7 +948,7 @@ func prepareFuncSelector(t *Table, name string, r *cql.FuncSel, vs *vars) (selec
 				terms[i] = term
 				continue
 			case *cql.Cast:
-				typ, err := types.Parse(term.Type)
+				typ, err := vs.parseType(term.Type)
 				if err != nil {
 					return selector{}, invalidf("%v", err)
 				}

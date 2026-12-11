@@ -128,7 +128,7 @@ func (d *DB) prepareModification(s *Schema, session string, raw cql.Statement, v
 	if t.virtual != nil {
 		return nil, invalidf("Modification is not supported on table %s.%s", ks, tName)
 	}
-	vs.ks, vs.table = ks, tName
+	vs.setTable(s, ks, tName)
 	m := &modification{t: t}
 	if using.Timestamp != nil {
 		if m.timestamp, err = vs.prepareTerm(using.Timestamp, "[timestamp]", types.BigintType); err != nil {

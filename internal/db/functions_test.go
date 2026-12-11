@@ -2,6 +2,8 @@ package db
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -38,8 +40,12 @@ func TestMathFunctions(t *testing.T) {
 		"system.abs(f) float", "system.abs(d) double", "system.abs(vi) varint", "system.abs(de) decimal"}, colNames(t, s, q))
 	// abs of the smallest tinyint overflows back to itself, as (byte) Math.abs does.
 	require.Equal(t, []string{"7 -128 300 9000000000 2.5 2.5 123456789012345678901234567890 3.14159"}, s.cqlRows(q))
-	require.Equal(t, []string{"0 12.182494 0.0820849986238988 0.043214032935936826737102548769120"},
-		s.cqlRows("SELECT exp(i), exp(f), exp(d), exp(de) FROM n"))
+	require.Equal(t, []string{"0 12.182494 0.043214032935936826737102548769120"},
+		s.cqlRows("SELECT exp(i), exp(f), exp(de) FROM n"))
+	// math.Exp's last bit differs between architectures.
+	ed, err := strconv.ParseFloat(s.cqlRows("SELECT exp(d) FROM n")[0], 64)
+	require.NoError(t, err)
+	require.InEpsilon(t, math.Exp(-2.5), ed, 1e-15)
 	require.Equal(t, []string{"0.91629076 0.39794 NaN"}, s.cqlRows("SELECT log(f), log10(f), log(d) FROM n"))
 	// Integers convert NaN to 0.
 	require.Equal(t, []string{"0 0 2"}, s.cqlRows("SELECT log10(i), log(b), log10(si) FROM n"))
@@ -57,6 +63,9 @@ func TestMathFunctions(t *testing.T) {
 		s.cqlRows("SELECT abs(-9000000000), exp(-2.000000000000000000000001), system.abs(i), -9000000000 FROM n"))
 	require.Equal(t, []string{"9000000000 2 9"}, s.cqlRows("SELECT abs(- 9000000000), collection_count((set<int>){1, 2}), collection_max((list<int>)[4, 9]) FROM n"))
 	s.fails("SELECT exp(vi) FROM n", "java.lang.ArithmeticException: Overflow")
+	s.fails("SELECT exp((varint) 2000000000) FROM n", "java.lang.ArithmeticException: Overflow")
+	require.Equal(t, []string{"1E+1000000000 1.0E-7 0.000001 1E+3"},
+		s.cqlRows("SELECT round(1e1000000000), abs((decimal) 1.0e-7), abs((decimal) 0.000001), abs((decimal) 1e3) FROM n"))
 	s.fails("SELECT log(de) FROM n", "java.lang.ArithmeticException: Natural log of number zero or less")
 	s.fails("SELECT log10(vi) FROM n", "java.lang.ArithmeticException: Log10 of number zero or less")
 	s.fails("SELECT abs(t) FROM n", "Invalid call to function abs, none of its type signatures match")
@@ -368,7 +377,21 @@ func TestTransactionMasking(t *testing.T) {
 	// A reference types a function's argument.
 	alice.ok(txn("LET r = (SELECT o FROM ks.t WHERE k = 1); UPDATE ks.u SET v = format_time(r.o + 1) WHERE k = 2;"))
 	require.Equal(t, []string{"8 ms"}, dmRows(t, d, "cassandra", "SELECT v FROM ks.u WHERE k = 2"))
+	// A reference names a column selected as such: neither an alias nor
+	// an expression hides a masked column.
+	alice.fails(txn("LET r = (SELECT v AS o FROM ks.t WHERE k = 1); SELECT r.o;"), "r does not select a column o")
+	alice.fails(txn("LET r = (SELECT toJson(v) AS o FROM ks.t WHERE k = 1); SELECT r.o;"), "r does not select a column o")
+	p, err = d.Prepare("", txn("LET r = (SELECT v AS o FROM ks.t WHERE k = 1); SELECT r.v;"))
+	require.NoError(t, err)
+	rows = d.Execute(p, &RequestOptions{User: "alice"}).(*message.RowsResult).Data
+	require.Equal(t, "s****t", string(rows[0][0]))
+	// SELECT_MASKED allows testing masked values, UNMASK copying them.
 	admin.ok("GRANT SELECT_MASKED ON ks.t TO alice")
+	alice.ok(txn("LET r = (SELECT v FROM ks.t WHERE k = 1); IF r.v = 'secret' THEN UPDATE ks.u SET v = 'z' WHERE k = 3; END IF"))
+	require.Equal(t, []string{"z"}, dmRows(t, d, "cassandra", "SELECT v FROM ks.u WHERE k = 3"))
+	alice.fails(txn("LET r = (SELECT v FROM ks.t WHERE k = 1); UPDATE ks.u SET v = r.v WHERE k = 1;"),
+		"User alice has no UNMASK permission on table ks.t, cannot copy masked columns [v]")
+	admin.ok("GRANT UNMASK ON ks.t TO alice")
 	alice.ok(txn("LET r = (SELECT v FROM ks.t WHERE k = 1); UPDATE ks.u SET v = r.v WHERE k = 1;"))
 	require.Equal(t, []string{"secret"}, dmRows(t, d, "cassandra", "SELECT v FROM ks.u WHERE k = 1"))
 }
@@ -388,6 +411,13 @@ func TestMaskArguments(t *testing.T) {
 	s.fails("ALTER TABLE ks.t ALTER v MASKED WITH mask_inner(1, 2, '')", "")
 	s.fails("ALTER TABLE ks.t ALTER v MASKED WITH mask_hash('BOGUS')", "")
 	s.fails("ALTER TABLE ks.t ALTER v MASKED WITH mask_replace(now())", "only constants are supported")
+	s.fails("ALTER TABLE ks.t ALTER v MASKED WITH mask_replace((text) ?)", "")
+	s.fails("ALTER TABLE ks.t ALTER s MASKED WITH mask_replace({?})", "")
+	s.fails("ALTER TABLE ks.t ALTER v MASKED WITH mask_replace((text) now())", "only constants are supported")
+	s.fails("ALTER TABLE ks.t ALTER s MASKED WITH mask_replace({abs(1)})", "only constants are supported")
+	// Casts to user types, in selections and terms.
+	s.ok("INSERT INTO ks.t (k, u) VALUES (1, mask_replace((frozen<u>){a: 1, b: 'q'}, (frozen<u>){a: 2, b: 'r'}))")
+	require.Equal(t, []string{"{a: 2, b: 'r'} {a: 3, b: 's'}"}, s.cqlRows("SELECT u, mask_replace(u, (frozen<u>){a: 3, b: 's'}) FROM ks.t WHERE k = 1"))
 	require.NoError(t, d.Close())
 	// Masks over user types load again.
 	d, err = Open("db", opts)

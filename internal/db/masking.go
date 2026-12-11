@@ -129,14 +129,18 @@ func prepareMask(column string, typ *types.Type, raw *cql.ColumnMask, resolve fu
 		case *cql.Literal:
 			args = append(args, fnArg{typ: literalType(a), lit: true})
 		case *cql.Cast:
+			if !isConstantTerm(a) {
+				return nil, invalidf("Invalid argument %s of masking function %s: only constants are supported", termText(a), text)
+			}
 			t, err := types.ParseWith(a.Type, resolve)
 			if err != nil {
 				return nil, invalidf("%v", err)
 			}
 			args = append(args, fnArg{typ: t})
-		case *cql.Marker, *cql.FunctionCall, *cql.Reference, *cql.BinaryTerm:
-			return nil, invalidf("Invalid argument %s of masking function %s: only constants are supported", termText(a), text)
 		default:
+			if !isConstantTerm(a) {
+				return nil, invalidf("Invalid argument %s of masking function %s: only constants are supported", termText(a), text)
+			}
 			args = append(args, fnArg{}) // null, or a collection, tuple or UDT constant
 		}
 	}
@@ -180,6 +184,36 @@ func prepareMask(column string, typ *types.Type, raw *cql.ColumnMask, resolve fu
 		}
 	}
 	return m, nil
+}
+
+// isConstantTerm reports whether a term is a constant: a literal, null, or
+// a cast, collection, tuple or UDT of constants.
+func isConstantTerm(t cql.Term) bool {
+	all := func(ts []cql.Term) bool {
+		for _, x := range ts {
+			if !isConstantTerm(x) {
+				return false
+			}
+		}
+		return true
+	}
+	switch t := t.(type) {
+	case *cql.Literal, *cql.Null:
+		return true
+	case *cql.Cast:
+		return isConstantTerm(t.Term)
+	case *cql.ListLiteral:
+		return all(t.Elems)
+	case *cql.SetLiteral:
+		return all(t.Elems)
+	case *cql.TupleLiteral:
+		return all(t.Elems)
+	case *cql.MapLiteral:
+		return all(t.Keys) && all(t.Values)
+	case *cql.UDTLiteral:
+		return all(t.Values)
+	}
+	return false
 }
 
 func (t *Table) hasMasks() bool {

@@ -52,6 +52,25 @@ type vars struct {
 	// clauses, conditions and updates), unless returning is set.
 	refUses   []refUse
 	returning bool
+	copying   bool // preparing a transaction's updates
+	// resolve resolves the user types of the statement's keyspace.
+	resolve func(string) (*types.Type, error)
+}
+
+// parseType parses a type in a cast, with the keyspace's user types.
+func (vs *vars) parseType(text string) (*types.Type, error) {
+	if vs.resolve != nil {
+		return types.ParseWith(text, vs.resolve)
+	}
+	return types.Parse(text)
+}
+
+// setTable sets the keyspace and table the statement's terms belong to.
+func (vs *vars) setTable(s *Schema, ks, table string) {
+	vs.ks, vs.table, vs.resolve = ks, table, nil
+	if k := s.Keyspaces[ks]; k != nil {
+		vs.resolve = k.resolve
+	}
 }
 
 func newVars(markers []string) *vars {
