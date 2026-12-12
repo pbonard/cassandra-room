@@ -1,12 +1,22 @@
-// cassandra-migration-tool copies keyspaces from one cluster to another (k8ssandra's cassandra to cassandra-room): the tables,
-// as the source's system_schema has them, then every row, each cell with its write timestamp and the TTL it has left,
-// so last-write-wins and expiry go on as before. The elements of a set keep their own timestamps and TTLs too.
+// cassandra-migration-tool copies keyspaces from one cluster to another, such as from Apache Cassandra to
+// cassandra-room: the tables, as the source's system_schema has them, then every row, each cell with its write
+// timestamp and the TTL it has left, so last-write-wins and expiry go on as before. The elements of a set keep their
+// own timestamps and TTLs too. Each table is then compared on both sides.
 //
 // Run it with the services that write to the source stopped: a write after a table was copied isn't brought over.
 // It can run again: writes carry the source's timestamps, so a row copied twice ends the same.
 //
 // A row with no regular column alive (its columns all in the primary key, or all null) is copied without a TTL: the
-// TTL of a row's primary key can't be read. Tables whose rows all expire this way are left out (-skip).
+// TTL of a row's primary key can't be read. Tables whose rows all expire this way can be left out (-skip).
+//
+// Lists, maps and counters are refused.
+//
+// It connects to the given address of each cluster only, not to the other nodes it learns of, so it works through
+// a port forward. Logins come from SRC_CASSANDRA_USERNAME/SRC_CASSANDRA_PASSWORD and
+// DST_CASSANDRA_USERNAME/DST_CASSANDRA_PASSWORD; with no username, it doesn't log in. For example:
+//
+//	SRC_CASSANDRA_USERNAME=... SRC_CASSANDRA_PASSWORD=... DST_CASSANDRA_USERNAME=... DST_CASSANDRA_PASSWORD=... \
+//	go run ./cmd/cassandra-migration-tool -keyspaces app -src-port 9042 -src-ca ca.crt -dst-port 9043 -dst-ca ca.crt
 package main
 
 import (
@@ -30,6 +40,7 @@ import (
 type endpoint struct {
 	host, serverName, ca, username, password string
 	port                                     int
+	tls                                      bool
 }
 
 type column struct {
@@ -55,17 +66,27 @@ func main() {
 	var src, dst endpoint
 	flag.StringVar(&src.host, "src-host", "127.0.0.1", "source address")
 	flag.IntVar(&src.port, "src-port", 9042, "source CQL port")
-	flag.StringVar(&src.serverName, "src-server-name", "k8ssandra-cluster-dc1-service.k8ssandra.svc.cluster.local", "name the source's certificate is checked against")
-	flag.StringVar(&src.ca, "src-ca", "", "PEM CA of the source's certificate")
+	flag.BoolVar(&src.tls, "src-tls", true, "connect to the source over TLS")
+	flag.StringVar(&src.serverName, "src-server-name", "", "name the source's certificate is checked against (default: -src-host)")
+	flag.StringVar(&src.ca, "src-ca", "", "PEM CA of the source's certificate (default: the system's)")
 	flag.StringVar(&dst.host, "dst-host", "127.0.0.1", "destination address")
-	flag.IntVar(&dst.port, "dst-port", 9043, "destination CQL port")
-	flag.StringVar(&dst.serverName, "dst-server-name", "cassandra-room-dc1-service.cassandra-room.svc.cluster.local", "name the destination's certificate is checked against")
-	flag.StringVar(&dst.ca, "dst-ca", "", "PEM CA of the destination's certificate")
-	keyspaces := flag.String("keyspaces", "production,holidayfriend", "keyspaces to copy")
-	skip := flag.String("skip", "nonce,email_otp_cooldown", "tables left out: short-lived ones whose rows have no regular column to read their TTL from")
+	flag.IntVar(&dst.port, "dst-port", 9042, "destination CQL port")
+	flag.BoolVar(&dst.tls, "dst-tls", true, "connect to the destination over TLS")
+	flag.StringVar(&dst.serverName, "dst-server-name", "", "name the destination's certificate is checked against (default: -dst-host)")
+	flag.StringVar(&dst.ca, "dst-ca", "", "PEM CA of the destination's certificate (default: the system's)")
+	keyspaces := flag.String("keyspaces", "", "comma-separated keyspaces to copy (required)")
+	skip := flag.String("skip", "", "comma-separated tables to leave out, in every keyspace: short-lived ones whose rows have no regular column to read their TTL from")
 	workers := flag.Int("workers", 16, "concurrent writes")
 	dryRun := flag.Bool("dry-run", false, "print the schema and count the source's rows, write nothing")
 	flag.Parse()
+	if strings.TrimSpace(*keyspaces) == "" {
+		fmt.Fprintln(os.Stderr, "-keyspaces is required")
+		flag.Usage()
+		os.Exit(2)
+	}
+	if !*dryRun && src.host == dst.host && src.port == dst.port {
+		log.Fatal("the source and the destination are the same address: give -dst-host or -dst-port")
+	}
 	src.username, src.password = os.Getenv("SRC_CASSANDRA_USERNAME"), os.Getenv("SRC_CASSANDRA_PASSWORD")
 	dst.username, dst.password = os.Getenv("DST_CASSANDRA_USERNAME"), os.Getenv("DST_CASSANDRA_PASSWORD")
 
@@ -92,7 +113,9 @@ func main() {
 
 	failed := false
 	for ks := range strings.SplitSeq(*keyspaces, ",") {
-		ks = strings.TrimSpace(ks)
+		if ks = strings.TrimSpace(ks); ks == "" {
+			continue
+		}
 		tables, ksStmt, err := readSchema(ctx, srcSession, ks)
 		if err != nil {
 			log.Fatalf("reading %s's schema: %v", ks, err)
@@ -154,13 +177,19 @@ func main() {
 func connect(e endpoint) (*gocql.Session, error) {
 	cluster := gocql.NewCluster(e.host)
 	cluster.Port = e.port
-	// through a port forward: only the given address, not the nodes' own (pod) addresses, which aren't reachable
+	// only the given address, not the addresses the nodes advertise, which a port forward can't reach
 	cluster.DisableInitialHostLookup = true
-	cluster.Authenticator = gocql.PasswordAuthenticator{Username: e.username, Password: e.password}
+	if e.username != "" {
+		cluster.Authenticator = gocql.PasswordAuthenticator{Username: e.username, Password: e.password}
+	}
 	cluster.Consistency = gocql.LocalQuorum
 	cluster.Timeout = time.Minute
 	cluster.ConnectTimeout = 30 * time.Second
 	cluster.PageSize = 1000
+	if !e.tls {
+		return gocql.NewSession(*cluster)
+	}
+	// with no ServerName, the driver checks the certificate against the host
 	cfg := &tls.Config{ServerName: e.serverName, MinVersion: tls.VersionTLS12}
 	if e.ca != "" {
 		pem, err := os.ReadFile(e.ca)
