@@ -67,8 +67,6 @@ schema tables for these objects (`system_schema.indexes`, `functions`,
   `IF m['k'] = 1`, `IF addr.zip = 1`
 - `IF ... CONTAINS` and `IF ... CONTAINS KEY`
 - `IF v != ...`
-- `IF v IN (...)` on a regular column fails with
-  `Invalid tuple literal`
 
 ### Functions
 
