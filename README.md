@@ -1,164 +1,180 @@
 # cassandra-room
 
 cassandra-room is a database written in Go that speaks Apache Cassandra's
-CQL and native protocol. Existing drivers (gocql, the Python driver, cqlsh)
-connect to it unchanged. It follows Cassandra 5's behaviour and error
-messages, with the Java code as the reference, and replaces parts of
-Cassandra's design with newer ones:
+CQL and native protocol. This page lists what it does not support compared
+with Apache Cassandra (trunk, 6.0 and 7.0 features included).
 
-- **Storage:** its own LSM engine, organized as Cassandra's is (a commit
-  log per node; a memtable, sstables and Unified Compaction Strategy per
-  table). Data is stored in Pebble's sstable format
-  ([docs/storage-engine.md](docs/storage-engine.md)).
-- **Execution:** a hand-written CQL parser and a port of Cassandra's `cql3`
-  statements and read/write paths
-  ([docs/execution-layer.md](docs/execution-layer.md)).
-- **Clusters:** gossip only tracks liveness (SWIM). Schema, roles and
-  topology go through a linearized metadata log, as in CEP-21
-  (Transactional Cluster Metadata). Replication, consistency levels,
-  hints, read repair and incremental repair work as in Cassandra
-  ([docs/cluster.md](docs/cluster.md)).
-- **Transactions:** lightweight transactions, SERIAL reads and logged
-  multi-partition batches run on Accord (CEP-15). Paxos and the batchlog
-  were removed ([docs/accord.md](docs/accord.md)).
+A feature refused by design gets an `Invalid` error that names it (for
+example, `CREATE INDEX: secondary indexes (including SAI) are not
+supported`). Other unsupported syntax gets a syntax error or an "unknown
+function" error.
 
-The repository also contains a Kubernetes operator
-([operator/README.md](operator/README.md)) and a tool that copies
-keyspaces from Apache Cassandra into cassandra-room
-(`cmd/cassandra-migration-tool`).
-
-## Quick start
-
-```bash
-go build ./cmd/cassandra-room
-```
-
-```bash
-./cassandra-room -data-dir /tmp/cassandra-room
-```
-
-```bash
-cqlsh 127.0.0.1 9042
-```
-
-A node of a cluster:
-
-```bash
-./cassandra-room -addr 10.0.0.1:9042 -listen-address 10.0.0.1:7000 -seeds 10.0.0.1:7000 -admin-address 10.0.0.1:7199
-```
-
-`./cassandra-room -h` lists every flag. Images are published to GHCR:
-`ghcr.io/pbonard/cassandra-room`, `ghcr.io/pbonard/cassandra-room-operator`
-and `ghcr.io/pbonard/cassandra-migration-tool`.
-
-## Compatibility with Apache Cassandra
-
-cassandra-room aims to behave like Cassandra for everything it supports.
-The sections below list where it does not. A feature that is not supported
-is refused with an `Invalid` error that names it (for example,
-`CREATE INDEX: secondary indexes (including SAI) are not supported`), so
-clients can tell it apart from a syntax error.
-
-### Not supported, by design
+## Not supported, by design
 
 These features will not be added:
 
 | Feature | What is refused |
 |---|---|
-| Secondary indexes, including SAI | `CREATE [CUSTOM] INDEX`, `DROP INDEX` |
-| Vector search | `ORDER BY ... ANN OF` |
+| Secondary indexes, including SAI | `CREATE [CUSTOM] INDEX`, `DROP INDEX`, `DESCRIBE INDEX`, custom index expressions (`expr(...)`) |
+| Vector search | `ORDER BY ... ANN OF`, `similarity_cosine`, `similarity_euclidean`, `similarity_dot_product` |
 | Vector types | `vector<type, n>` columns |
 | `LIKE` (an SAI query) | `WHERE ... LIKE` |
-| User-defined functions | `CREATE [OR REPLACE] FUNCTION`, `DROP FUNCTION` |
-| User-defined aggregates | `CREATE [OR REPLACE] AGGREGATE`, `DROP AGGREGATE` |
-| Materialized views | `CREATE`, `ALTER`, `DROP MATERIALIZED VIEW` |
+| User-defined functions | `CREATE [OR REPLACE] FUNCTION`, `DROP FUNCTION`, `DESCRIBE FUNCTION` |
+| User-defined aggregates | `CREATE [OR REPLACE] AGGREGATE`, `DROP AGGREGATE`, `DESCRIBE AGGREGATE` |
+| Materialized views | `CREATE`, `ALTER`, `DROP`, `DESCRIBE MATERIALIZED VIEW` |
 | Triggers | `CREATE TRIGGER`, `DROP TRIGGER` |
 | `COMPACT STORAGE` tables | `CREATE TABLE ... WITH COMPACT STORAGE` |
 
-To query a non-key column, use `ALLOW FILTERING` instead of an index.
-Built-in aggregates (`count`, `min`, `max`, `sum`, `avg`) are supported.
-The schema tables for these objects (`system_schema.indexes`, `functions`,
-`aggregates`, `views`, `triggers`) exist but are always empty, so drivers
-and cqlsh that read them still work.
+To query a non-key column, use `ALLOW FILTERING` instead of an index. The
+schema tables for these objects (`system_schema.indexes`, `functions`,
+`aggregates`, `views`, `triggers`) exist but are always empty.
 
-### Not supported
+## CQL
 
-- **Time-UUID functions in selections:** `dateOf`, `unixTimestampOf`,
-  `toDate`, `toTimestamp` and `toUnixTimestamp` are refused in a SELECT
-  clause. `toDate`, `toTimestamp`, `toUnixTimestamp`, `now()`,
-  `minTimeuuid` and `maxTimeuuid` work in terms (INSERT values, SET,
-  WHERE).
-- **Change data capture:** the `cdc` table option is accepted and stored,
-  but no CDC log is written.
-- **Other partitioners:** only `Murmur3Partitioner` exists.
-  `RandomPartitioner` and `ByteOrderedPartitioner` are not available.
-- **Native protocol v1 and v2:** only v3, v4 and v5 are served.
-- **Range reads in transactions:** as in Cassandra, `BEGIN TRANSACTION`
-  refuses range reads. Range reads outside transactions are consistent per
-  partition, not across the range.
-- **Paging of transaction results:** a transaction's result is returned in
-  one piece, as in Cassandra.
+### Schema statements
 
-### Different from Cassandra
+- `CREATE TABLE ... LIKE` (CEP-43, copying a table's schema)
+- Column constraints: `CHECK` (CEP-42)
+- `COMMENT ON` and `SECURITY LABEL ON` keyspaces, tables, columns, types
+  and fields
+- `ALTER TABLE ... DROP ... USING TIMESTAMP`
+- `DESCRIBE TYPE <name>` (`DESCRIBE TYPES` works)
+- Transient replication (`'datacenter1': '3/1'` in
+  NetworkTopologyStrategy)
+- The Accord `fast_path` keyspace option
 
-- **Files on disk:** sstables use Pebble's format and the commit log is
-  the engine's own. Neither is byte-compatible with Cassandra's, so
-  Cassandra's sstables, commit logs, `sstableloader`, `sstabledump` and
-  other sstable tools cannot be used. To move data from Cassandra, use
-  `cassandra-migration-tool`, which copies tables over CQL and keeps
-  each cell's write timestamp and remaining TTL. It refuses tables with
-  lists, maps or counters.
-- **No Paxos, no batchlog:** conditional statements (`IF ...`), SERIAL and
-  LOCAL_SERIAL reads, and LOGGED batches over several partitions run as
-  Accord transactions. A logged batch is atomic and never seen half
-  applied, and it needs a quorum of each partition's replicas whatever
-  the consistency level. On a single node, conditions use a local lock.
-- **No gossip of state:** tokens, schema and node status are not gossiped.
-  They come from the cluster metadata log, as in Cassandra 5.1's
-  Transactional Cluster Metadata. A cluster runs one internode protocol
-  version, and a peer on another version is refused, so there is no mixed
-  Cassandra/cassandra-room cluster and no rolling upgrade from Cassandra.
-- **No JMX or nodetool:** operations are an HTTP/JSON management API
-  (`-admin-address`) covering what nodetool and the Management API for
-  Apache Cassandra provide (status, ring, flush, decommission, cleanup,
-  removenode, repair, snapshots, import, load, commit log archiving and
-  point-in-time replay). Metrics are exposed in Prometheus format at
-  `/metrics`.
-- **No `cassandra.yaml`:** configuration is command-line flags, or a
-  flags file (`-flags-file`).
-- **Compaction strategies:** every table uses Unified Compaction Strategy.
-  `SizeTieredCompactionStrategy` and `LeveledCompactionStrategy` are
-  accepted and run as UCS with `T4` and `L10`.
-  `TimeWindowCompactionStrategy` runs as UCS partitioned by time window.
-- **Compression:** `LZ4Compressor` maps to MinLZ (Pebble has no LZ4),
-  `ZstdCompressor` and `DeflateCompressor` to Zstandard, and
-  `SnappyCompressor` to Snappy. `chunk_length_in_kb` is accepted, but the
-  block size is the engine's.
-- **Data masking in transactions:** stricter than Cassandra. A LET value
-  that reads a masked column needs `UNMASK` or `SELECT_MASKED` to be used
-  in a condition, and `UNMASK` to be used in an update.
+### WHERE clauses
 
-### Accepted, but with no effect
+- `BETWEEN`, on columns, `token()` and tuples of clustering columns, in
+  SELECT and DELETE
+- `!=`, `NOT IN`, `NOT CONTAINS` and `NOT CONTAINS KEY`
+- Multi-column `IN`: `(c1, c2) IN ((1, 2), (3, 4))` (multi-column `=` and
+  slices work)
 
-These table options are validated, stored and shown by
-`system_schema.tables` and `DESCRIBE`, so schemas from Cassandra load
-unchanged, but they do not change anything:
-`bloom_filter_fp_chance`, `caching`, `cdc`, `crc_check_chance`,
-`min_index_interval`, `max_index_interval`, `memtable_flush_period_in_ms`,
-`additional_write_policy`. `allow_auto_snapshot`, `incremental_backups`,
-`memtable`, `extensions`, `read_repair_chance` and
-`dclocal_read_repair_chance` are accepted and ignored.
+### Selections
 
-## Documentation
+- Collection element and slice selection: `l[0]`, `m['key']`, `m[1..5]`
+- UDT field selection: `addr.street`
+- `writetime` and `ttl` of non-frozen collections and UDTs, and of their
+  elements: `writetime(l)`, `writetime(m[1])`
+- String concatenation: `s + 'x'` (number arithmetic works)
+- Date and time arithmetic: `ts - 1d`, `'2024-01-01' + 1h`
+- `GROUP BY` with a function, including the time-window function `floor`
 
-- [docs/storage-engine.md](docs/storage-engine.md): the LSM engine,
-  compaction, purging, streaming and benchmarks
-- [docs/execution-layer.md](docs/execution-layer.md): CQL statements, data
-  layout, system tables, configuration
-- [docs/cluster.md](docs/cluster.md): membership, cluster metadata,
-  coordination, management API, topology changes
-- [docs/accord.md](docs/accord.md): the Accord protocol and transactions
-- [operator/README.md](operator/README.md): the Kubernetes operator
+### Conditions (`IF`)
+
+- Conditions on collection elements and UDT fields: `IF l[0] = 1`,
+  `IF m['k'] = 1`, `IF addr.zip = 1`
+- `IF ... CONTAINS` and `IF ... CONTAINS KEY`
+- `IF v != ...`
+- `IF v IN (...)` on a regular column fails with
+  `Invalid tuple literal`
+
+### Functions
+
+- Time and UUID functions in a SELECT clause: `now()`, `uuid()`,
+  `currentTimestamp()`, `currentDate()`, `currentTime()`,
+  `currentTimeUUID()`, `toDate`, `toTimestamp`, `toUnixTimestamp`,
+  `dateOf`, `unixTimestampOf`. The legacy names work in terms (INSERT
+  values, SET, WHERE).
+- The snake_case names that Cassandra 5.0 introduced: `to_timestamp`,
+  `to_date`, `to_unix_timestamp`, `current_timestamp`, `current_date`,
+  `current_time`, `current_timeuuid`, `min_timeuuid`, `max_timeuuid`,
+  `to_json`, `from_json`. Use the legacy names (`toTimestamp`, `minTimeuuid`,
+  `toJson`, ...).
+- Blob conversion functions: `intAsBlob`, `blobAsInt`, `textAsBlob`, and
+  the other `<type>AsBlob` / `blobAs<type>` functions, in both naming styles
+- `length` and `octet_length`
+- `floor`
+
+## Roles and permissions
+
+- Role options: `HASHED PASSWORD`, `GENERATED PASSWORD` (CEP-24),
+  `ACCESS TO DATACENTERS` (network authorizer), `ACCESS FROM CIDRS` (CIDR
+  authorizer)
+- `ADD IDENTITY`, `DROP IDENTITY` and `MutualTlsAuthenticator`
+- `LIST SUPERUSERS`
+- Several permissions in one statement: `GRANT SELECT, MODIFY ON ...`
+- The `ALL TABLES IN KEYSPACE` resource
+- Function and MBean resources: `ON ALL FUNCTIONS`, `ON FUNCTION ...`,
+  `ON ALL MBEANS`, `ON MBEAN ...`
+- Authenticators other than `AllowAllAuthenticator` and
+  `PasswordAuthenticator`; authorizers other than `AllowAllAuthorizer` and
+  `CassandraAuthorizer`; role name and password policies (CEP-55)
+
+## System keyspaces and virtual tables
+
+- `system_auth` and `system_distributed` do not exist. Roles and
+  permissions are part of the cluster metadata.
+- `system.batches`, `system.paxos`, `system.compaction_history`
+  and `system.top_partitions` do not exist.
+- The only virtual tables are `system_views.settings`, `thread_pools`,
+  `disk_usage`, `accord_stats`, `accord_txns`,
+  `cluster_metadata_directory` and `cluster_metadata_log`, with
+  `system_virtual_schema`. `clients`, `caches`, `sstable_tasks`,
+  `snapshots`, `system_logs`, `queries`, `pending_hints`, `streaming`,
+  `gossip_info`, the latency tables, `max_partition_size`, the
+  per-read histograms, the auth cache tables, `repairs` and the others do
+  not exist.
+
+## Storage
+
+- Cassandra's sstable and commit log formats. Data is stored in Pebble's
+  sstable format, so Cassandra's sstable files and tools (`sstableloader`,
+  `sstabledump`, `sstablescrub`, `sstablepartitions`, ...) cannot be used.
+  To copy data from Cassandra, use `cmd/cassandra-migration-tool`, which
+  refuses tables with lists, maps or counters.
+- Compaction strategies other than UCS: `SizeTieredCompactionStrategy`,
+  `LeveledCompactionStrategy` and `TimeWindowCompactionStrategy` are
+  accepted but run as UCS.
+- LZ4 compression: `LZ4Compressor` is accepted and uses MinLZ.
+  `chunk_length_in_kb` is ignored.
+- Trie memtables and the BTI sstable format: the `memtable` option is
+  accepted and ignored.
+- Row, key and counter caches: the `caching` option is accepted and
+  ignored.
+- Change data capture: the `cdc` option is accepted and nothing is
+  captured.
+- Other ignored table options: `bloom_filter_fp_chance`,
+  `crc_check_chance`, `min_index_interval`, `max_index_interval`,
+  `memtable_flush_period_in_ms`, `additional_write_policy`,
+  `allow_auto_snapshot`, `incremental_backups`, `extensions`,
+  `read_repair_chance`, `dclocal_read_repair_chance`.
+
+## Cluster
+
+- Partitioners other than `Murmur3Partitioner`
+- Paxos (v1 and v2) and Paxos repair: conditional statements and SERIAL
+  reads run on Accord
+- The batchlog: logged batches over several partitions run as Accord
+  transactions
+- Range reads inside `BEGIN TRANSACTION`, and paging of transaction results
+- Snitches: data center and rack come from `-dc` and `-rack`. Cloud
+  snitches (`Ec2Snitch`, `GoogleCloudSnitch`, `AzureSnitch`, ...) and
+  `PropertyFileSnitch` are not available.
+- Mixed clusters with Apache Cassandra nodes, and rolling upgrades from
+  Cassandra
+- Auto repair (CEP-37): repairs are started through the management API or
+  the operator's `RepairSchedule`
+
+## Operations
+
+- JMX and nodetool. The management API covers status, ring, flush,
+  cleanup, decommission, removenode, repair, snapshots, import, load and
+  commit log archiving. `move`, `rebuild`, `assassinate`, `drain`,
+  `compact`, `scrub`, `verify`, `upgradesstables`, `garbagecollect`,
+  throughput settings and `tablestats`/`tpstats`-style commands have no
+  equivalent (metrics are in Prometheus format at `/metrics`).
+- `cassandra.yaml`: configuration is command-line flags
+- Guardrails
+- Audit logging and full query logging (`fqltool`)
+- Native transport rate limiting
+- Partition denylisting
+- Read and write thresholds that warn or fail queries (tombstones, batch
+  size, partition size)
+- Probabilistic tracing (`nodetool settraceprobability`): only requests
+  with the tracing flag are traced
+- Native protocol v1 and v2: only v3, v4 and v5 are served
 
 ## License
 
