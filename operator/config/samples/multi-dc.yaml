@@ -23,7 +23,7 @@ kind: CassandraRoomCluster
 metadata:
   name: prod
 spec:
-  image: ghcr.io/pbonard/cassandra-room:0.1.0
+  image: ghcr.io/pbonard/cassandra-room:latest
   networking:
     mode: LoadBalancer
     preferLocal: true

@@ -4,7 +4,7 @@ kind: CassandraRoomCluster
 metadata:
   name: demo
 spec:
-  image: ghcr.io/pbonard/cassandra-room:0.1.0
+  image: ghcr.io/pbonard/cassandra-room:latest
   datacenters:
   - name: dc1
     size: 3

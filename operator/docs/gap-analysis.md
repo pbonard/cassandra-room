@@ -32,8 +32,8 @@ What a first real deployment needs:
 1. **Images.** Build and push cassandra-room's image (its `Dockerfile`) and
    the operator's (`operator/Dockerfile`, which also provides node-init and
    the backup agent). Then set them in the chart's `image` value and in the
-   `CassandraRoomCluster`'s `image`. CI publishes both to GHCR (linux/amd64)
-   with each release and each merge to `main`.
+   `CassandraRoomCluster`'s `image`. CI publishes both to GHCR (linux/amd64,
+   `latest` and `sha-<commit>`) at each merge to `main`.
 2. **Install.** `helm install` or `kubectl apply -k config/default`, then
    apply `config/samples/single-dc.yaml`.
 3. **Check on a cloud cluster.** The kind test covers real PVC binding and
@@ -90,7 +90,8 @@ request.
   restarts and image upgrades, replacing a node, TLS from cert-manager,
   repairs, point-in-time and `Load` restores, and two data centers (one
   kind cluster each, through `ClientConfig`).
-- **arm64 images and binaries.** Releases are linux/amd64 only.
+- **Versioned releases and arm64.** Images are published from `main`
+  only (`latest`, `sha-<commit>`), for linux/amd64.
 
 ### 2. Operations users expect
 

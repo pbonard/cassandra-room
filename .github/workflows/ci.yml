@@ -1,29 +1,24 @@
-# CI and releases.
+# CI.
 #
 # kind-e2e: builds the server's and the operator's images and runs the
 #   end-to-end test on kind (operator/hack/kind/e2e.sh): a data center of
 #   three nodes, writes over CQL, scale up and down, a backup to Garage (S3)
 #   and a restore. Every pull request and push.
-# publish: once kind-e2e passes on a push to main or a version tag, pushes
-#   both images to GHCR (linux/amd64): ghcr.io/pbonard/cassandra-room and
-#   ghcr.io/pbonard/cassandra-room-operator. main: tags "main" and
-#   "sha-<commit>"; a tag v1.2.3: "1.2.3" and "latest".
-# release: on a version tag, once published, creates the GitHub release with
-#   the linux/amd64 binaries and the Helm chart. The tag must match the
-#   chart's version and appVersion.
+# publish: once kind-e2e passes on a push to main, pushes both images to
+#   GHCR (linux/amd64), ghcr.io/pbonard/cassandra-room and
+#   ghcr.io/pbonard/cassandra-room-operator, tagged "latest" and
+#   "sha-<commit>".
 name: ci
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
-  # Never cancel a release half-way.
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -83,7 +78,7 @@ jobs:
 
   publish:
     needs: kind-e2e
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -110,10 +105,8 @@ jobs:
         images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
         flavor: latest=false
         tags: |
-          type=ref,event=branch
-          type=sha,enable=${{ github.ref == 'refs/heads/main' }}
-          type=semver,pattern={{version}}
-          type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+          type=raw,value=latest
+          type=sha,format=short
 
     - uses: docker/build-push-action@v6
       with:
@@ -125,63 +118,3 @@ jobs:
         labels: ${{ steps.meta.outputs.labels }}
         cache-from: type=gha,scope=${{ matrix.scope }}
         cache-to: type=gha,mode=max,scope=${{ matrix.scope }}
-
-  release:
-    needs: publish
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-    - uses: actions/checkout@v4
-
-    - uses: actions/setup-go@v5
-      with:
-        go-version-file: go.mod
-
-    - name: Check the version
-      run: |
-        version=${GITHUB_REF_NAME#v}
-        chart=operator/charts/cassandra-room-operator/Chart.yaml
-        grep -qx "version: $version" "$chart" || { echo "::error::$chart: version is not $version"; exit 1; }
-        grep -qx "appVersion: \"$version\"" "$chart" || { echo "::error::$chart: appVersion is not $version"; exit 1; }
-        echo "VERSION=$version" >> "$GITHUB_ENV"
-
-    - name: Build the binaries (linux/amd64)
-      env:
-        CGO_ENABLED: "0"
-        GOOS: linux
-        GOARCH: amd64
-      run: |
-        mkdir -p dist
-        for cmd in cassandra-room cassandra-room-operator; do
-          dir="$cmd-$VERSION-linux-amd64"
-          mkdir -p "dist/$dir"
-          go build -trimpath -ldflags="-s -w" -o "dist/$dir/$cmd" "./cmd/$cmd"
-          cp LICENSE "dist/$dir/"
-          tar -C dist -czf "dist/$dir.tar.gz" "$dir"
-        done
-
-    - name: Package the Helm chart
-      run: helm package operator/charts/cassandra-room-operator -d dist
-
-    - name: Create the release
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        cd dist
-        sha256sum *.tar.gz *.tgz > SHA256SUMS
-        cat > notes.md <<EOF
-        Images (linux/amd64):
-
-        - \`ghcr.io/${{ github.repository_owner }}/cassandra-room:$VERSION\`
-        - \`ghcr.io/${{ github.repository_owner }}/cassandra-room-operator:$VERSION\`
-
-        Install the operator:
-
-        \`\`\`
-        helm install cassandra-room-operator https://github.com/${{ github.repository }}/releases/download/$GITHUB_REF_NAME/cassandra-room-operator-$VERSION.tgz -n cassandra-room-system --create-namespace
-        \`\`\`
-        EOF
-        gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md --generate-notes \
-          *.tar.gz *.tgz SHA256SUMS

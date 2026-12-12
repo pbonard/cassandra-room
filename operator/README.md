@@ -40,37 +40,28 @@ internal/operator/
 
 ## Install
 
-Each release (GitHub releases, `vX.Y.Z` tags) publishes, for linux/amd64:
+CI publishes both images to GHCR (linux/amd64) at every merge to `main`,
+once the kind test passes, tagged `latest` and `sha-<commit>`:
 
-- the images `ghcr.io/pbonard/cassandra-room:X.Y.Z` (the server) and
-  `ghcr.io/pbonard/cassandra-room-operator:X.Y.Z` (the operator, node-init
-  and the backup agent), also tagged `latest`;
-- the Helm chart, `cassandra-room-operator-X.Y.Z.tgz`, whose default image
-  is the operator's of its version;
-- both binaries, `cassandra-room-X.Y.Z-linux-amd64.tar.gz` and
-  `cassandra-room-operator-X.Y.Z-linux-amd64.tar.gz` (static: any Linux
-  distribution), and their `SHA256SUMS`.
+- `ghcr.io/pbonard/cassandra-room`: the server;
+- `ghcr.io/pbonard/cassandra-room-operator`: the operator, node-init and
+  the backup agent.
 
 ```
-helm install cassandra-room-operator https://github.com/pbonard/cassandra-room/releases/download/v0.1.0/cassandra-room-operator-0.1.0.tgz \
-  -n cassandra-room-system --create-namespace
-# or, from a checkout
+helm install cassandra-room-operator operator/charts/cassandra-room-operator -n cassandra-room-system --create-namespace
+# or
 kubectl apply -k operator/config/default
 ```
 
-Then set the server's image in the `CassandraRoomCluster`
-(`ghcr.io/pbonard/cassandra-room:0.1.0`, as in `config/samples`). Every
-merge to `main` also publishes both images, tagged `main` and
-`sha-<commit>`, once the kind test passes.
+Both use `latest`, as do the samples (the `CassandraRoomCluster`'s
+`image`). To pin a build, use its `sha-<commit>` tag
+(`--set image.tag=sha-1a2b3c4`, and the same tag for the server); a pinned
+tag is also the way to get a newer build onto nodes that already pulled
+`latest`, the chart's pull policy being `IfNotPresent`.
 
 The images are built from `operator/Dockerfile` (`make docker-build` in
 `operator/`, with the repository's root as the build context) and the root
 `Dockerfile`.
-
-To release: set `version` and `appVersion` in the chart's `Chart.yaml`
-(and the images of `config/manager` and `config/samples`), merge, then push
-the tag `vX.Y.Z` on `main`. CI runs the kind test, publishes the images and
-creates the release; it refuses a tag that does not match the chart.
 
 ## A data center
 
