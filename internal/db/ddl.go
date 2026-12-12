@@ -283,10 +283,17 @@ func alterTable(k *Keyspace, t *Table, st *cql.AlterTable) (*Table, error) {
 	nt.Params.Compression = maps.Clone(t.Params.Compression)
 	nt.Params.Caching = maps.Clone(t.Params.Caching)
 	nt.index()
+	// changed is false when IF [NOT] EXISTS skipped every column: the
+	// statement changes nothing
+	changed := st.Alter != nil || len(st.Properties) > 0
 	for _, def := range st.Add {
 		if nt.byName[def.Name] != nil {
+			if st.AddIfNotExists {
+				continue
+			}
 			return nil, invalidf("Column with name '%s' already exists", def.Name)
 		}
+		changed = true
 		typ, err := types.ParseWith(def.Type, k.resolve)
 		if err != nil {
 			return nil, invalidf("%v", err)
@@ -312,6 +319,9 @@ func alterTable(k *Keyspace, t *Table, st *cql.AlterTable) (*Table, error) {
 	for _, name := range st.Drop {
 		c := nt.byName[name]
 		if c == nil {
+			if st.DropIfExists {
+				continue
+			}
 			return nil, invalidf("Column %s was not found in table %s", name, t.Name)
 		}
 		if c.Kind == PartitionKey || c.Kind == Clustering {
@@ -321,10 +331,14 @@ func alterTable(k *Keyspace, t *Table, st *cql.AlterTable) (*Table, error) {
 		// gets a new id.
 		nt.Columns = slices.DeleteFunc(nt.Columns, func(x *Column) bool { return x.Name == name })
 		nt.index()
+		changed = true
 	}
 	for _, rn := range st.Rename {
 		c := nt.byName[rn[0]]
 		if c == nil {
+			if st.RenameIfExists {
+				continue
+			}
 			return nil, invalidf("Column %s was not found in table %s", rn[0], t.Name)
 		}
 		if c.Kind != PartitionKey && c.Kind != Clustering {
@@ -335,6 +349,10 @@ func alterTable(k *Keyspace, t *Table, st *cql.AlterTable) (*Table, error) {
 		}
 		c.Name = rn[1]
 		nt.index()
+		changed = true
+	}
+	if !changed {
+		return nil, nil
 	}
 	if a := st.Alter; a != nil {
 		c := nt.byName[a.Name]

@@ -1544,7 +1544,9 @@ func (p *parser) alterTable() (*AlterTable, error) {
 	}
 	switch {
 	case p.word("add"):
-		p.ifNotExists()
+		if s.AddIfNotExists, err = p.ifNotExists(); err != nil {
+			return nil, err
+		}
 		paren := p.punct("(")
 		for {
 			name, err := p.ident()
@@ -1568,7 +1570,9 @@ func (p *parser) alterTable() (*AlterTable, error) {
 			return s, p.expectPunct(")")
 		}
 	case p.word("drop"):
-		p.ifExists()
+		if s.DropIfExists, err = p.ifExists(); err != nil {
+			return nil, err
+		}
 		if p.punct("(") {
 			s.Drop, err = p.identList()
 			return s, err
@@ -1579,7 +1583,9 @@ func (p *parser) alterTable() (*AlterTable, error) {
 		}
 		s.Drop = []string{c}
 	case p.word("rename"):
-		p.ifExists()
+		if s.RenameIfExists, err = p.ifExists(); err != nil {
+			return nil, err
+		}
 		for {
 			from, err := p.ident()
 			if err != nil {
