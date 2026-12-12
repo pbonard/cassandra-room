@@ -25,7 +25,7 @@ spec:
         runAsNonRoot: true
       containers:
       - name: manager
-        image: ghcr.io/pbonard/cassandra-room-operator:latest
+        image: ghcr.io/pbonard/cassandra-room-operator:0.1.0
         args:
         - manager
         - --leader-elect
@@ -33,7 +33,7 @@ spec:
         # - --control-plane=false
         env:
         - name: OPERATOR_IMAGE
-          value: ghcr.io/pbonard/cassandra-room-operator:latest
+          value: ghcr.io/pbonard/cassandra-room-operator:0.1.0
         - name: POD_NAMESPACE
           valueFrom:
             fieldRef:
