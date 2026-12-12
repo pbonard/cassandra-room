@@ -137,6 +137,10 @@ type MessagingOptions struct {
 	// TLS, if set, encrypts every connection; the same configuration
 	// serves and dials, so nodes authenticate each other.
 	TLS *tls.Config
+	// VerifyHostname checks that a peer's certificate names its address
+	// (require_endpoint_verification): the address dialed, or the one an
+	// inbound peer claims.
+	VerifyHostname bool
 	// Compress compresses frame payloads over 512 bytes with LZ4, as
 	// Cassandra's internode_compression: all.
 	Compress bool
@@ -667,7 +671,7 @@ func negotiate(peerVersion, peerMin uint16) (uint16, error) {
 // connections check the name they dial): otherwise any holder of a
 // certificate from the CA could speak as any node.
 func (m *Messaging) verifyPeer(c net.Conn, from string) error {
-	if m.opts.TLS == nil || m.opts.TLS.InsecureSkipVerify {
+	if m.opts.TLS == nil || !m.opts.VerifyHostname {
 		return nil
 	}
 	tc, ok := c.(*tls.Conn)
@@ -1006,6 +1010,21 @@ func (m *Messaging) dial(to string, class int) (net.Conn, error) {
 		cfg := m.opts.TLS.Clone()
 		if cfg.ServerName == "" {
 			cfg.ServerName, _, _ = net.SplitHostPort(addr)
+		}
+		if m.opts.VerifyHostname {
+			// The peer's certificate must name the address dialed.
+			name, verify := cfg.ServerName, cfg.VerifyConnection
+			cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+				if verify != nil {
+					if err := verify(cs); err != nil {
+						return err
+					}
+				}
+				if len(cs.PeerCertificates) == 0 {
+					return errors.New("cluster: peer sent no certificate")
+				}
+				return cs.PeerCertificates[0].VerifyHostname(name)
+			}
 		}
 		c = tls.Client(c, cfg)
 	}

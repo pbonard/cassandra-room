@@ -9,8 +9,11 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/pem"
 	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -49,7 +52,7 @@ func TestMessagingTLSAndCompression(t *testing.T) {
 	pool := x509.NewCertPool()
 	pool.AddCert(ca)
 	opts := func() MessagingOptions {
-		return MessagingOptions{TLS: NewTLSConfig(testNodeCert(t, ca, caKey), pool, false), Compress: true}
+		return MessagingOptions{TLS: NewTLSConfig(testNodeCert(t, ca, caKey), pool), Compress: true}
 	}
 	a, err := NewMessagingWith("127.0.0.1:0", opts())
 	require.NoError(t, err)
@@ -71,7 +74,7 @@ func TestMessagingTLSAndCompression(t *testing.T) {
 	otherCA, otherKey := testCA(t)
 	otherPool := x509.NewCertPool()
 	otherPool.AddCert(otherCA)
-	c, err := NewMessagingWith("127.0.0.1:0", MessagingOptions{TLS: NewTLSConfig(testNodeCert(t, otherCA, otherKey), otherPool, false)})
+	c, err := NewMessagingWith("127.0.0.1:0", MessagingOptions{TLS: NewTLSConfig(testNodeCert(t, otherCA, otherKey), otherPool)})
 	require.NoError(t, err)
 	c.Start()
 	defer c.Close()
@@ -89,7 +92,7 @@ func TestMessagingTLSPeerIdentity(t *testing.T) {
 	pool := x509.NewCertPool()
 	pool.AddCert(ca)
 	local := net.ParseIP("127.0.0.1")
-	b, err := NewMessagingWith("127.0.0.1:0", MessagingOptions{TLS: NewTLSConfig(testNodeCert(t, ca, caKey, local), pool, true)})
+	b, err := NewMessagingWith("127.0.0.1:0", MessagingOptions{TLS: NewTLSConfig(testNodeCert(t, ca, caKey, local), pool), VerifyHostname: true})
 	require.NoError(t, err)
 	b.Handle(VerbMutation, func(_ context.Context, _ string, p []byte) ([]byte, error) { return p, nil })
 	b.Start()
@@ -97,7 +100,7 @@ func TestMessagingTLSPeerIdentity(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	good, err := NewMessagingWith("127.0.0.1:0", MessagingOptions{TLS: NewTLSConfig(testNodeCert(t, ca, caKey, local), pool, true)})
+	good, err := NewMessagingWith("127.0.0.1:0", MessagingOptions{TLS: NewTLSConfig(testNodeCert(t, ca, caKey, local), pool), VerifyHostname: true})
 	require.NoError(t, err)
 	good.Start()
 	defer good.Close()
@@ -105,10 +108,56 @@ func TestMessagingTLSPeerIdentity(t *testing.T) {
 	require.NoError(t, err)
 
 	// A certificate from the CA, but for another address.
-	other, err := NewMessagingWith("127.0.0.1:0", MessagingOptions{TLS: NewTLSConfig(testNodeCert(t, ca, caKey, net.ParseIP("10.9.9.9")), pool, true)})
+	other, err := NewMessagingWith("127.0.0.1:0", MessagingOptions{TLS: NewTLSConfig(testNodeCert(t, ca, caKey, net.ParseIP("10.9.9.9")), pool), VerifyHostname: true})
 	require.NoError(t, err)
 	other.Start()
 	defer other.Close()
 	_, err = other.Request(ctx, b.Addr(), VerbMutation, []byte("x"))
 	require.Error(t, err, "refused: the certificate does not name 127.0.0.1")
+}
+
+// TestInternodeTLSReload: a node's internode files renewed (new CA, new
+// certificate) are used by the next connections, without a restart.
+func TestInternodeTLSReload(t *testing.T) {
+	dir := t.TempDir()
+	certFile, keyFile, caFile := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key"), filepath.Join(dir, "ca.crt")
+	put := func(ca *x509.Certificate, cert tls.Certificate, at time.Time) {
+		keyDER, err := x509.MarshalECPrivateKey(cert.PrivateKey.(*ecdsa.PrivateKey))
+		require.NoError(t, err)
+		for p, b := range map[string][]byte{
+			certFile: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}),
+			keyFile:  pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
+			caFile:   pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.Raw}),
+		} {
+			require.NoError(t, os.WriteFile(p, b, 0o600))
+			require.NoError(t, os.Chtimes(p, at, at))
+		}
+	}
+	ca1, key1 := testCA(t)
+	put(ca1, testNodeCert(t, ca1, key1), time.Now().Add(-time.Minute))
+	cfg, err := TLSConfig(certFile, keyFile, caFile)
+	require.NoError(t, err)
+	b, err := NewMessagingWith("127.0.0.1:0", MessagingOptions{TLS: cfg})
+	require.NoError(t, err)
+	b.Handle(VerbMutation, func(_ context.Context, _ string, p []byte) ([]byte, error) { return p, nil })
+	b.Start()
+	defer b.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	request := func(ca *x509.Certificate, caKey *ecdsa.PrivateKey) error {
+		pool := x509.NewCertPool()
+		pool.AddCert(ca)
+		a, err := NewMessagingWith("127.0.0.1:0", MessagingOptions{TLS: NewTLSConfig(testNodeCert(t, ca, caKey), pool)})
+		require.NoError(t, err)
+		a.Start()
+		defer a.Close()
+		_, err = a.Request(ctx, b.Addr(), VerbMutation, []byte("x"))
+		return err
+	}
+	require.NoError(t, request(ca1, key1))
+
+	ca2, key2 := testCA(t)
+	put(ca2, testNodeCert(t, ca2, key2), time.Now())
+	require.NoError(t, request(ca2, key2), "the renewed CA and certificate are used")
+	require.Error(t, request(ca1, key1), "the old CA no longer is")
 }

@@ -31,6 +31,10 @@ type stamp struct {
 	size int64
 }
 
+// Load returns the certificate (nil without CertFile) and CA pool (nil
+// without CAFile) as the files are now: see load.
+func (f *Files) Load() (*tls.Certificate, *x509.CertPool, error) { return f.load() }
+
 // load returns the files' contents, read again if any of them changed
 // (modification time or size). A change that cannot be read (a rotation
 // half written, say) keeps what was loaded before, and is read again at

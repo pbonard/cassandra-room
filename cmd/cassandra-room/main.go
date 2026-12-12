@@ -114,11 +114,11 @@ func main() {
 		}
 		opts.Cluster.Messaging.Compress = *internodeCompression
 		if *internodeCert != "" {
-			cfg, err := cluster.TLSConfig(*internodeCert, *internodeKey, *internodeCA, *internodeVerifyHost)
+			cfg, err := cluster.TLSConfig(*internodeCert, *internodeKey, *internodeCA)
 			if err != nil {
 				log.Fatal(err)
 			}
-			opts.Cluster.Messaging.TLS = cfg
+			opts.Cluster.Messaging.TLS, opts.Cluster.Messaging.VerifyHostname = cfg, *internodeVerifyHost
 		}
 		for _, s := range strings.Split(*seeds, ",") {
 			if s = strings.TrimSpace(s); s != "" {

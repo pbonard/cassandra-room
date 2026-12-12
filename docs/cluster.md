@@ -73,7 +73,8 @@ is a linearized log of epochs**.
     writes, gossip, metadata, streaming, statements) has a bounded number
     of workers;
   - optionally mutually authenticated TLS (`-internode-cert/-key/-ca`,
-    checking the CA chain, and names with `-internode-verify-hostname`)
+    checking the CA chain, and names with `-internode-verify-hostname`;
+    the files are read again when they change, for the next connections)
     and LZ4 compression of payloads over 512 bytes
     (`-internode-compression`, on by default).
 - **Membership** (`membership.go`, after hashicorp/memberlist: SWIM with
