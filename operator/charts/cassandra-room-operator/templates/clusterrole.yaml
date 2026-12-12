@@ -48,6 +48,7 @@ rules:
   - cassandraroomdatacenters/finalizers
   - cassandraroomdatacenters/status
   - cassandraroomrestores
+  - cassandraroomrestores/finalizers
   - cassandraroomrestores/status
   - clientconfigs
   - datacenterbackups

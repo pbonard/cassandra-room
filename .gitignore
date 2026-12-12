@@ -203,3 +203,5 @@ raw-secret*.yaml
 *.srl
 *.p12
 *.cnf
+/cassandra-room-operator
+operator/bin/
