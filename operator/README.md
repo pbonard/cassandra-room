@@ -40,12 +40,14 @@ internal/operator/
 
 ## Install
 
-CI publishes both images to GHCR (linux/amd64) at every merge to `main`,
+CI publishes the images to GHCR (linux/amd64) at every merge to `main`,
 once the kind test passes, tagged `latest` and `sha-<commit>`:
 
 - `ghcr.io/pbonard/cassandra-room`: the server;
 - `ghcr.io/pbonard/cassandra-room-operator`: the operator, node-init and
-  the backup agent.
+  the backup agent;
+- `ghcr.io/pbonard/cassandra-migration-tool`: copies keyspaces from a
+  Cassandra cluster into cassandra-room (`cmd/cassandra-migration-tool`).
 
 ```
 helm install cassandra-room-operator operator/charts/cassandra-room-operator -n cassandra-room-system --create-namespace
