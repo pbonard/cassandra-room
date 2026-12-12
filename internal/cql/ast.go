@@ -278,7 +278,10 @@ type AlterTable struct {
 	Add             []ColumnDef
 	Drop            []string
 	Rename          [][2]string
-	Properties      []Property
+	// AddIfNotExists skips the columns to add that exist (ADD IF NOT
+	// EXISTS); DropIfExists and RenameIfExists the columns that don't.
+	AddIfNotExists, DropIfExists, RenameIfExists bool
+	Properties                                   []Property
 	// Alter is ALTER [IF EXISTS] column MASKED WITH ... | DROP MASKED.
 	Alter *AlterColumn
 }

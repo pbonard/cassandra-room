@@ -285,6 +285,37 @@ func TestSchemaPersistsAndSystemTables(t *testing.T) {
 	s.ok("DROP KEYSPACE ks")
 }
 
+// IF [NOT] EXISTS on ALTER TABLE's columns skips them, as in Cassandra, so a
+// migration that adds a column at every start runs again.
+func TestAlterTableColumnIfExists(t *testing.T) {
+	s := openTest(t, nil)
+	s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+	s.ok("USE ks")
+	s.ok("CREATE TABLE t (k int, c int, v text, PRIMARY KEY (k, c))")
+	s.ok("INSERT INTO t (k, c, v) VALUES (1, 1, 'a')")
+	columns := func() []string {
+		return s.rows("SELECT column_name, type FROM system_schema.columns WHERE keyspace_name = 'ks' AND table_name = 't'")
+	}
+
+	s.fails("ALTER TABLE t ADD v text", "already exists")
+	s.ok("ALTER TABLE t ADD IF NOT EXISTS v text")
+	s.ok("ALTER TABLE t ADD IF NOT EXISTS v int") // a no-op: the column's type stays
+	s.ok("ALTER TABLE t ADD IF NOT EXISTS (v text, w int)")
+	require.Equal(t, []string{"c int", "k int", "v text", "w int"}, columns())
+	require.Equal(t, []string{"a null"}, s.rows("SELECT v, w FROM t WHERE k = 1 AND c = 1"))
+
+	s.fails("ALTER TABLE t DROP x", "was not found")
+	s.ok("ALTER TABLE t DROP IF EXISTS x")
+	s.ok("ALTER TABLE t DROP IF EXISTS (w, x)")
+	require.Equal(t, []string{"c int", "k int", "v text"}, columns())
+
+	s.fails("ALTER TABLE t RENAME x TO y", "was not found")
+	s.ok("ALTER TABLE t RENAME IF EXISTS x TO y")
+	s.ok("ALTER TABLE t RENAME IF EXISTS c TO d")
+	require.Equal(t, []string{"d int", "k int", "v text"}, columns())
+	require.Equal(t, []string{"1 1 a"}, s.rows("SELECT k, d, v FROM t"))
+}
+
 func TestLWT(t *testing.T) {
 	s := openTest(t, nil)
 	s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
