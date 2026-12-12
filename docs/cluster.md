@@ -42,7 +42,9 @@ connected to, so it names both.
 a certificate signed by that CA (`require_client_auth`), and with
 `-client-tls-optional` the port also accepts unencrypted connections
 (`optional: true`, told apart by the first byte of a TLS handshake). The
-handshake must complete within 10 seconds.
+handshake must complete within 10 seconds. The certificate, key and CA are
+read again when the files change (renewed certificates, as a mounted secret
+gets them), at the next handshake.
 
 ## Membership and ring
 
@@ -215,7 +217,8 @@ node, the coordinator in a cluster.
 operator needs of a node (Cassandra's Management API and nodetool), as JSON
 over HTTP, optionally with TLS (`-admin-cert`, `-admin-key`) and required
 client certificates (`-admin-ca`; `GET /api/v1/health`, `/api/v1/ready` and
-`/metrics` stay open to probes and scrapers, which present none):
+`/metrics` stay open to probes and scrapers, which present none; the files
+are read again when they change, as the client port's are):
 
 | | |
 |---|---|

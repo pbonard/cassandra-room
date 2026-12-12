@@ -111,8 +111,11 @@ data yet. The operator then streams it there: it creates a one-off
 `RepairSchedule` (`<data center>-rebuild`, `once: true`) of those keyspaces,
 coordinated by the data center's nodes. Every replica of each range, in every
 data center, takes part, and the new replicas receive what they lack (as
-`nodetool rebuild`, which cassandra-room does not have, would stream it). A
-keyspace asked while a run goes on waits for the next run. A failed run is
+`nodetool rebuild`, which cassandra-room does not have, would stream it). The
+run is asked before the keyspaces are altered, and waits until the ring has
+replicas of each in the data center (a `RepairWaiting` event): it never
+finishes without streaming. A keyspace asked while a run goes on waits for
+the next run. A failed run is
 retried after a delay that grows with the attempts. `status.rebuild` shows
 what is being streamed, and the `Replicated` condition becomes true once it
 is done. Meanwhile, reads at `LOCAL_*` consistency in the new data center may
@@ -185,6 +188,11 @@ Secrets in the format cert-manager writes (`tls.crt`, `tls.key`, `ca.crt`):
   too. Without it, the agents' API (port 8090) is plain HTTP, open to
   whatever reaches the pods: restrict it with a NetworkPolicy.
 
+Nodes and agents read the mounted certificates again when they change: a
+renewed secret is taken at the next handshake, without a restart (a renewal
+not yet complete, a key that does not match its certificate, keeps the
+previous one).
+
 In a multi-cluster deployment, the control plane copies the secrets it has
 into the data centers' clusters when they are missing there.
 
@@ -199,9 +207,12 @@ cluster that runs it. The operator in the control plane's cluster:
 - links them: each data center's seeds are the others' `additionalSeeds`;
 - spreads the metadata service's members over the data centers (an odd
   number, at least three, at most seven) and has the first data center
-  maintain them;
+  maintain them (when the first data center is removed, the next one takes
+  over, and the one removed no longer sets them);
 - copies the superuser, TLS and backup credentials secrets;
-- creates the cluster's repair schedules beside the first data center;
+- creates the cluster's repair schedules beside the first data center (and
+  moves them when that changes), and removes the copies of its secrets where
+  no data center of it remains;
 - passes each data center's `replication` on to it, and reports each one's
   keyspaces' factors and the keyspaces being streamed to it;
 - removes a data center dropped from the spec: its nodes are decommissioned,
@@ -245,7 +256,8 @@ schedule's data center; every replica of the range takes part. The scheduler:
 - leaves out ranges with no replica in its data center (an event names the
   keyspaces skipped: repair them from a data center they replicate to), and
   fails the segments left when none of their replicas there has been ready
-  for `segmentTimeout`;
+  for `segmentTimeout` (it looks again every 10 seconds meanwhile); a `once`
+  run (a rebuild) waits instead for the keyspaces to have replicas there;
 - computes the next run again when `schedule` changes (so do backup
   schedules).
 
@@ -301,6 +313,11 @@ log that does not reach the point in time) loses nothing. Then, by `mode`:
 
 Writes to the restored tables meanwhile are lost, so stop writing to them
 first.
+
+An agent removes a restore's downloads when it fails, once imported, when
+no one has asked about it for a day (its restore was deleted), and at start
+(a restarted agent has forgotten its jobs). Agent jobs are named by the
+UID of the backup's or restore's object: a name reused is a new job.
 
 ### Point in time
 

@@ -52,6 +52,9 @@ func TestReplicationAndRebuild(t *testing.T) {
 	f.SetKeyspace("app", map[string]string{"class": nts, "west": "3"})
 	f.SetKeyspace("events", map[string]string{"class": nts, "west": "3", "east": "1"})
 	f.SetKeyspace("legacy", map[string]string{"class": "org.apache.cassandra.locator.SimpleStrategy", "replication_factor": "1"})
+	// The ring takes a while to reflect an alteration: the rebuild,
+	// requested before, must wait for it rather than finish empty.
+	f.SetRingLag(2 * time.Second)
 	require.NoError(t, c.Create(ctx, &v1.CassandraRoomDatacenter{ObjectMeta: metav1.ObjectMeta{Name: "east", Namespace: ns},
 		Spec: v1.CassandraRoomDatacenterSpec{ClusterName: "c1", Image: "x", Size: 3,
 			Replication: map[string]int32{"*": 3, "events": 2}}}))

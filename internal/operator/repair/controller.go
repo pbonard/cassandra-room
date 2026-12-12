@@ -8,6 +8,7 @@ package repair
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"slices"
@@ -155,7 +156,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		switch {
 		case (requested || due) && d.Status.Phase == v1.PhaseReady:
 			status.LastRunRequest = rs.Spec.RunRequestedAt
-			if err := r.start(ctx, rs, d, status, now); err != nil {
+			var waiting *waitError
+			if err := r.start(ctx, rs, d, status, now); errors.As(err, &waiting) {
+				r.Recorder.Event(rs, corev1.EventTypeNormal, "RepairWaiting", waiting.Error())
+				return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+			} else if err != nil {
 				return ctrl.Result{}, err
 			}
 			requeue = time.Second
@@ -255,6 +260,12 @@ func (r *Reconciler) start(ctx context.Context, rs *v1.RepairSchedule, d *v1.Cas
 			return !slices.ContainsFunc(rg.Replicas, func(n string) bool { return local[n] })
 		})
 		if len(ring) == 0 {
+			if rs.Spec.Once {
+				// A one-off run (a data center's rebuild) is asked before
+				// the keyspace replicates here: it waits for the ring to
+				// say it does, rather than streaming nothing.
+				return &waitError{fmt.Sprintf("keyspace %s has no replica in %s yet", ks, d.DCName())}
+			}
 			skipped = append(skipped, ks)
 			continue
 		}
@@ -477,9 +488,22 @@ func (r *Reconciler) step(ctx context.Context, rs *v1.RepairSchedule, d *v1.Cass
 			return 0, err
 		}
 		r.Recorder.Eventf(rs, corev1.EventTypeWarning, "RepairStalled", "no replica in %s was ready for %s: the segments left failed", d.DCName(), timeout)
+		return time.Second, nil
+	}
+	if stalled {
+		// Waiting for a replica to be ready: no need to look every second.
+		return min(stalledPoll, max(timeout-now.Sub(since), 100*time.Millisecond)), nil
 	}
 	return time.Second, nil
 }
+
+// stalledPoll is how often a run with nothing it can launch looks again.
+const stalledPoll = 10 * time.Second
+
+// waitError: the run cannot start yet, and will once the cluster changes.
+type waitError struct{ msg string }
+
+func (e *waitError) Error() string { return e.msg }
 
 func segmentTimeout(rs *v1.RepairSchedule) time.Duration {
 	if rs.Spec.SegmentTimeout != nil && rs.Spec.SegmentTimeout.Duration > 0 {

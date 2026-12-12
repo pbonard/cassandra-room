@@ -118,6 +118,18 @@ func TestDatacenterLifecycle(t *testing.T) {
 		err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: "data-c1-dc1-r1-1"}, &corev1.PersistentVolumeClaim{})
 		return replicas(t, c, ns, "c1-dc1-r1") == 1 && apierrors.IsNotFound(err) && d.Status.Phase == v1.PhaseReady && d.Status.ReadyNodes == 2
 	}, 30*time.Second, 50*time.Millisecond)
+	// A node the status remembers whose pod and volume are gone (it left,
+	// and the status update saying so was lost) is forgotten.
+	require.Eventually(t, func() bool {
+		d := get(t, c, ns, "dc1", &v1.CassandraRoomDatacenter{})
+		d.Status.Nodes = append(d.Status.Nodes, v1.NodeState{Pod: "c1-dc1-r1-1", Rack: "r1", HostID: "ghost", Status: "NORMAL"})
+		return c.Status().Update(ctx, d) == nil
+	}, 5*time.Second, 50*time.Millisecond)
+	update(t, c, ns, "dc1", func(d *v1.CassandraRoomDatacenter) { metav1.SetMetaDataAnnotation(&d.ObjectMeta, "poke", "ghost") })
+	require.Eventually(t, func() bool {
+		d := get(t, c, ns, "dc1", &v1.CassandraRoomDatacenter{})
+		return len(d.Status.Nodes) == 2 && !slices.ContainsFunc(d.Status.Nodes, func(n v1.NodeState) bool { return n.HostID == "ghost" })
+	}, 10*time.Second, 50*time.Millisecond)
 
 	// A rolling restart goes one rack at a time.
 	f.Hold("c1-dc1-r1", true)

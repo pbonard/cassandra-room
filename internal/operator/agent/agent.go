@@ -10,7 +10,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -29,6 +28,7 @@ import (
 	"github.com/pbonard/cassandra-room/internal/operator/catalog"
 	"github.com/pbonard/cassandra-room/internal/operator/mgmt"
 	"github.com/pbonard/cassandra-room/internal/operator/objstore"
+	"github.com/pbonard/cassandra-room/internal/tlsfiles"
 )
 
 // Job phases.
@@ -53,6 +53,9 @@ type Status struct {
 
 // BackupRequest asks for the node's backup.
 type BackupRequest struct {
+	// ID names the backup job on the node (the DatacenterBackup's UID):
+	// a backup of a name reused is a new job. Default: Backup.
+	ID         string   `json:"id,omitempty"`
 	Cluster    string   `json:"cluster"`
 	Datacenter string   `json:"datacenter"`
 	Backup     string   `json:"backup"`
@@ -94,18 +97,32 @@ type Agent struct {
 
 	mu       sync.Mutex
 	clMu     sync.Mutex // one commit log upload round at a time
-	backups  map[string]*Status
+	backups  map[string]*backupJob
 	restores map[string]*restore
+}
+
+type backupJob struct {
+	status   Status
+	finished time.Time
 }
 
 type restore struct {
 	status   Status
 	req      RestoreRequest
 	finished time.Time              // when it succeeded or failed
+	seen     time.Time              // when it was last started or asked about
 	files    map[[2]string][]string // keyspace, table -> local files
 	// For a point in time: the downloaded segments and the tables they name.
 	segments []string
 	storage  map[string]string // storage id -> keyspace.table
+}
+
+// JobID is the backup's job id.
+func (r BackupRequest) JobID() string {
+	if r.ID != "" {
+		return r.ID
+	}
+	return r.Backup
 }
 
 // StartBackup starts the node's backup (or reports the one started).
@@ -113,30 +130,36 @@ func (a *Agent) StartBackup(req BackupRequest) Status {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.backups == nil {
-		a.backups = map[string]*Status{}
+		a.backups = map[string]*backupJob{}
 	}
-	if st, ok := a.backups[req.Backup]; ok {
-		return *st
+	id := req.JobID()
+	if j, ok := a.backups[id]; ok {
+		return j.status
+	}
+	for k, j := range a.backups {
+		if !j.finished.IsZero() && time.Since(j.finished) > jobKeep {
+			delete(a.backups, k)
+		}
 	}
 	if err := req.validate(); err != nil {
 		return Status{Phase: Failed, Error: err.Error()}
 	}
-	st := &Status{Phase: Running}
-	a.backups[req.Backup] = st
-	go a.backup(req, st)
-	return *st
+	j := &backupJob{status: Status{Phase: Running}}
+	a.backups[id] = j
+	go a.backup(req, j)
+	return j.status
 }
 
-// BackupStatus reports a backup's progress; ok is false if this agent
-// has none of that name (it restarted).
-func (a *Agent) BackupStatus(backup string) (Status, bool) {
+// BackupStatus reports a backup job's progress; ok is false if this agent
+// has none of that id (it restarted, or forgot it).
+func (a *Agent) BackupStatus(id string) (Status, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	st, ok := a.backups[backup]
+	j, ok := a.backups[id]
 	if !ok {
 		return Status{}, false
 	}
-	return *st, true
+	return j.status, true
 }
 
 func (a *Agent) update(st *Status, f func(*Status)) {
@@ -145,17 +168,18 @@ func (a *Agent) update(st *Status, f func(*Status)) {
 	a.mu.Unlock()
 }
 
-func (a *Agent) backup(req BackupRequest, st *Status) {
+func (a *Agent) backup(req BackupRequest, j *backupJob) {
 	ctx := context.Background()
-	err := a.runBackup(ctx, req, st)
-	a.update(st, func(s *Status) {
-		if err != nil {
-			s.Phase, s.Error = Failed, err.Error()
-			log.Printf("backup %s: %v", req.Backup, err)
-		} else {
-			s.Phase = Succeeded
-		}
-	})
+	err := a.runBackup(ctx, req, &j.status)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	j.finished = time.Now()
+	if err != nil {
+		j.status.Phase, j.status.Error = Failed, err.Error()
+		log.Printf("backup %s: %v", req.Backup, err)
+	} else {
+		j.status.Phase = Succeeded
+	}
 }
 
 func (a *Agent) runBackup(ctx context.Context, req BackupRequest, st *Status) error {
@@ -288,8 +312,35 @@ func (a *Agent) restoreDir(id string) string {
 	return filepath.Join(a.DataDir, "restores", id)
 }
 
-// restoreKeep is how long a finished restore job is remembered.
-const restoreKeep = 24 * time.Hour
+// jobKeep is how long a finished job is remembered; restoreIdle how long
+// a downloaded restore waits for its import, unasked, before it is
+// dropped with its files (its restore was deleted, or its operator gone).
+const (
+	jobKeep     = 24 * time.Hour
+	restoreIdle = 24 * time.Hour
+)
+
+// CleanRestores removes what restore jobs left on disk: run at start, when
+// the agent has no job (a restart forgets them, and their downloads with
+// them).
+func (a *Agent) CleanRestores() error {
+	return os.RemoveAll(filepath.Join(a.DataDir, "restores"))
+}
+
+// evictRestores forgets the restores finished long ago and those left
+// downloaded, unasked, too long, and removes their files. a.mu is held.
+func (a *Agent) evictRestores(now time.Time) {
+	for k, r := range a.restores {
+		old := !r.finished.IsZero() && now.Sub(r.finished) > jobKeep
+		idle := r.status.Phase == Downloaded && now.Sub(r.seen) > restoreIdle
+		if old || idle {
+			delete(a.restores, k)
+			if err := os.RemoveAll(a.restoreDir(k)); err != nil {
+				log.Printf("restore %s: removing its files: %v", k, err)
+			}
+		}
+	}
+}
 
 // JobID is the restore's job id.
 func (r RestoreRequest) JobID() string {
@@ -324,8 +375,22 @@ func (r RestoreRequest) validate() error {
 	return nil
 }
 
+// isSHA256 reports whether s is a SHA-256 digest in lower-case hex, as
+// backups name their files' objects.
+func isSHA256(s string) bool {
+	if len(s) != sha256.Size*2 {
+		return false
+	}
+	for _, c := range s {
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func (r BackupRequest) validate() error {
-	for _, c := range []struct{ what, name string }{{"cluster", r.Cluster},
+	for _, c := range []struct{ what, name string }{{"id", r.JobID()}, {"cluster", r.Cluster},
 		{"datacenter", r.Datacenter}, {"backup", r.Backup}, {"pod", r.Pod}} {
 		if err := segment(c.what, c.name); err != nil {
 			return err
@@ -344,19 +409,17 @@ func (a *Agent) StartRestore(req RestoreRequest) Status {
 		a.restores = map[string]*restore{}
 	}
 	id := req.JobID()
+	now := time.Now()
 	if r, ok := a.restores[id]; ok {
+		r.seen = now
 		return r.status
 	}
-	for k, r := range a.restores {
-		if !r.finished.IsZero() && time.Since(r.finished) > restoreKeep {
-			delete(a.restores, k)
-		}
-	}
+	a.evictRestores(now)
 	if err := req.validate(); err != nil {
 		// Not kept: a bad request is answered, not run.
 		return Status{Phase: Failed, Error: err.Error()}
 	}
-	r := &restore{status: Status{Phase: Downloading}, req: req}
+	r := &restore{status: Status{Phase: Downloading}, req: req, seen: now}
 	a.restores[id] = r
 	go a.download(r)
 	return r.status
@@ -366,10 +429,12 @@ func (a *Agent) StartRestore(req RestoreRequest) Status {
 func (a *Agent) RestoreStatus(id string) (Status, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.evictRestores(time.Now())
 	r, ok := a.restores[id]
 	if !ok {
 		return Status{}, false
 	}
+	r.seen = time.Now()
 	return r.status, true
 }
 
@@ -381,6 +446,9 @@ func (a *Agent) download(r *restore) {
 	if err != nil {
 		r.status.Phase, r.status.Error, r.finished = Failed, err.Error(), time.Now()
 		log.Printf("restore %s (%s): %v", r.req.JobID(), r.req.Backup, err)
+		if err := os.RemoveAll(a.restoreDir(r.req.JobID())); err != nil {
+			log.Printf("restore %s: removing its files: %v", r.req.JobID(), err)
+		}
 	} else {
 		r.status.Phase = Downloaded
 	}
@@ -437,6 +505,9 @@ func (a *Agent) runDownload(ctx context.Context, r *restore) error {
 			for _, f := range t.Files {
 				if err := segment("file", f.Name); err != nil {
 					return fmt.Errorf("the manifest of %s: %w", src, err)
+				}
+				if !isSHA256(f.SHA256) {
+					return fmt.Errorf("the manifest of %s: bad checksum %q of %s", src, f.SHA256, f.Name)
 				}
 				p := filepath.Join(dir, src, t.Keyspace, t.Table, f.Name)
 				items = append(items, item{k, f, p})
@@ -635,12 +706,16 @@ func (a *Agent) Import(id string) error {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		r.finished = time.Now()
+		// Imported or not, the files go: a failed import is restored
+		// again, by a new job.
+		if err := os.RemoveAll(a.restoreDir(id)); err != nil {
+			log.Printf("restore %s: removing its files: %v", id, err)
+		}
 		if err != nil {
 			r.status.Phase, r.status.Error = Failed, err.Error()
 			return
 		}
 		r.status.Phase = Succeeded
-		_ = os.RemoveAll(a.restoreDir(id))
 	}()
 	return nil
 }
@@ -680,7 +755,7 @@ func (a *Agent) runImport(r *restore) error {
 // Handler serves the agent's API:
 //
 //	POST /v1/backups                 BackupRequest -> Status
-//	GET  /v1/backups/{backup}
+//	GET  /v1/backups/{id}
 //	POST /v1/restores                RestoreRequest -> Status (download)
 //	GET  /v1/restores/{id}
 //	POST /v1/restores/{id}/import
@@ -698,8 +773,8 @@ func (a *Agent) Handler() http.Handler {
 		}
 		writeJSON(w, http.StatusAccepted, a.StartBackup(req))
 	})
-	mux.HandleFunc("GET /v1/backups/{backup}", func(w http.ResponseWriter, r *http.Request) {
-		st, ok := a.BackupStatus(r.PathValue("backup"))
+	mux.HandleFunc("GET /v1/backups/{id}", func(w http.ResponseWriter, r *http.Request) {
+		st, ok := a.BackupStatus(r.PathValue("id"))
 		if !ok {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "no such backup"})
 			return
@@ -742,18 +817,20 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// ServerTLS is the agent's TLS configuration with the management API's
-// secret: it serves that certificate and requires clients (the operator)
-// to present one from its CA, as the management API does.
-func ServerTLS(ca, cert, key []byte) (*tls.Config, error) {
-	pair, err := tls.X509KeyPair(cert, key)
-	if err != nil {
-		return nil, fmt.Errorf("the agent's certificate: %w", err)
+// ManagementTLS is the agent's TLS, from the directory of the management
+// API's secret (ca.crt, tls.crt, tls.key): server serves its API with
+// that certificate and requires clients (the operator) to present one
+// from its CA, as the management API does; client reaches the management
+// API with it. The files are read again when they change (the secret was
+// renewed).
+func ManagementTLS(dir string) (server, client *tls.Config, err error) {
+	f := &tlsfiles.Files{CertFile: filepath.Join(dir, "tls.crt"), KeyFile: filepath.Join(dir, "tls.key"),
+		CAFile: filepath.Join(dir, "ca.crt")}
+	if server, err = f.ServerConfig(tls.RequireAndVerifyClientCert); err != nil {
+		return nil, nil, fmt.Errorf("the agent's TLS (it needs ca.crt to authenticate its clients): %w", err)
 	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(ca) {
-		return nil, errors.New("the agent needs ca.crt to authenticate its clients")
+	if client, err = f.ClientConfig(); err != nil {
+		return nil, nil, err
 	}
-	return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair},
-		ClientCAs: pool, ClientAuth: tls.RequireAndVerifyClientCert}, nil
+	return server, client, nil
 }

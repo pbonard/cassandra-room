@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -216,25 +215,21 @@ func runAgent(args []string) error {
 	cl := mgmt.Client(mgmt.New(nil))
 	var serverTLS *tls.Config
 	if *managementTLS != "" {
-		var pem [3][]byte
-		for i, name := range []string{"ca.crt", "tls.crt", "tls.key"} {
-			if pem[i], err = os.ReadFile(filepath.Join(*managementTLS, name)); err != nil {
-				return fmt.Errorf("management TLS: %w", err)
-			}
+		var clientTLS *tls.Config
+		if serverTLS, clientTLS, err = agent.ManagementTLS(*managementTLS); err != nil {
+			return fmt.Errorf("management TLS: %w", err)
 		}
-		cfg, err := dc.TLSFromPEM(pem[0], pem[1], pem[2])
-		if err != nil {
-			return err
-		}
-		cl = mgmt.New(cfg)
 		// The agent's API is the management API's peer: the same
 		// certificate, and clients must present one from its CA.
-		if serverTLS, err = agent.ServerTLS(pem[0], pem[1], pem[2]); err != nil {
-			return err
-		}
+		cl = mgmt.New(clientTLS)
 	}
 	a := &agent.Agent{Store: store, Mgmt: cl, MgmtAddr: *management, DataDir: *dataDir, Concurrency: *concurrency,
 		Cluster: *cluster, Datacenter: *datacenter, Pod: *pod}
+	// A restarted agent has forgotten its restore jobs: their downloads
+	// would never be imported, nor removed.
+	if err := a.CleanRestores(); err != nil {
+		return fmt.Errorf("removing old restore downloads: %w", err)
+	}
 	if *commitLogEvery > 0 {
 		if *cluster == "" || *datacenter == "" || *pod == "" {
 			return fmt.Errorf("--commitlog-interval needs --cluster, --datacenter and --pod")

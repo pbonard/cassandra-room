@@ -216,6 +216,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if err := r.ensureRepairs(ctx, cl, refs[0]); err != nil {
 			return ctrl.Result{}, err
 		}
+		if err := r.pruneElsewhere(ctx, cl, refs); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	status.CMSMembers = cms
 	status.ObservedGeneration = cl.Generation
@@ -449,6 +452,77 @@ func (r *Reconciler) ensureRepairs(ctx context.Context, cl *v1.CassandraRoomClus
 	return nil
 }
 
+// pruneElsewhere deletes what the cluster left where it no longer needs
+// it: repair schedules elsewhere than beside its first data center (the
+// first one was removed, or moved), and copies of its secrets where none
+// of its data centers (wanted or still being removed) lives.
+func (r *Reconciler) pruneElsewhere(ctx context.Context, cl *v1.CassandraRoomCluster, refs []*dcRef) error {
+	type location struct{ context, namespace string }
+	first := location{refs[0].tmpl.K8sContext, refs[0].key.Namespace}
+	used := map[location]bool{{"", cl.Namespace}: true} // the secrets' originals
+	contexts := map[string]bool{}
+	for _, ref := range refs {
+		used[location{ref.tmpl.K8sContext, ref.key.Namespace}] = true
+		contexts[ref.tmpl.K8sContext] = true
+	}
+	for _, s := range cl.Status.Datacenters {
+		contexts[s.K8sContext] = true
+	}
+	sel := client.MatchingLabels{names.LabelCluster: names.Sanitize(cl.Name)}
+	clients := map[string]client.Client{}
+	for k8sContext := range contexts {
+		c, err := r.Remote.Get(ctx, k8sContext)
+		if err != nil {
+			return err
+		}
+		clients[k8sContext] = c
+		dcs := &v1.CassandraRoomDatacenterList{}
+		if err := c.List(ctx, dcs, sel); err != nil {
+			return err
+		}
+		for i := range dcs.Items {
+			if ownedBy(&dcs.Items[i], cl) {
+				used[location{k8sContext, dcs.Items[i].Namespace}] = true
+			}
+		}
+	}
+	for k8sContext, c := range clients {
+		var stale []client.Object
+		schedules := &v1.RepairScheduleList{}
+		if err := c.List(ctx, schedules, sel); err != nil {
+			return err
+		}
+		for i := range schedules.Items {
+			if rs := &schedules.Items[i]; (location{k8sContext, rs.Namespace}) != first {
+				stale = append(stale, rs)
+			}
+		}
+		secrets := &corev1.SecretList{}
+		if err := c.List(ctx, secrets, sel); err != nil {
+			return err
+		}
+		for i := range secrets.Items {
+			if s := &secrets.Items[i]; !used[location{k8sContext, s.Namespace}] {
+				stale = append(stale, s)
+			}
+		}
+		for _, o := range stale {
+			if !ownedBy(o, cl) || !o.GetDeletionTimestamp().IsZero() {
+				continue
+			}
+			if err := c.Delete(ctx, o); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+			kind := "secret"
+			if _, ok := o.(*v1.RepairSchedule); ok {
+				kind = "repair schedule"
+			}
+			r.Recorder.Eventf(cl, corev1.EventTypeNormal, "Pruned", "removed %s %s/%s, no longer used there", kind, o.GetNamespace(), o.GetName())
+		}
+	}
+	return nil
+}
+
 // ownedBy reports whether the cluster created obj (its owner annotation).
 func ownedBy(obj client.Object, cl *v1.CassandraRoomCluster) bool {
 	return obj.GetAnnotations()[remote.AnnotationOwner] == cl.Namespace+"/"+cl.Name
@@ -488,9 +562,14 @@ func (r *Reconciler) removeDatacenters(ctx context.Context, cl *v1.CassandraRoom
 			left.Size, left.Phase, left.ReadyNodes = 0, dc.Status.Phase, dc.Status.ReadyNodes
 			left.Replication = dc.Status.Replication
 			removing = append(removing, left)
-			if dc.Spec.Size != 0 && dc.Spec.Replication != nil {
-				// It no longer asks keyspaces to replicate to it.
-				dc.Spec.Replication = nil
+			if dc.Spec.Size != 0 && dc.Spec.Replication != nil || len(dc.Spec.CMSMembers) > 0 || dc.Spec.ManageCMS {
+				// It no longer asks keyspaces to replicate to it, nor (the
+				// first data center, removed) manages the metadata
+				// service: the new first one does.
+				if dc.Spec.Size != 0 {
+					dc.Spec.Replication = nil
+				}
+				dc.Spec.CMSMembers, dc.Spec.ManageCMS = nil, false
 				if err := c.Update(ctx, dc); err != nil {
 					return nil, nil, err
 				}
@@ -524,7 +603,6 @@ func (r *Reconciler) removeDatacenters(ctx context.Context, cl *v1.CassandraRoom
 	return removing, blocked, nil
 }
 
-// finalize deletes the data centers in every cluster.
 // inCMS reports whether a data center being removed still has nodes in
 // the metadata service, as the first data center (the one that manages
 // it) reports it.

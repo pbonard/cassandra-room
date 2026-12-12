@@ -174,14 +174,52 @@ func TestMultiClusterDatacenters(t *testing.T) {
 		Labels: map[string]string{names.LabelCluster: "c1"}}, Spec: v1.RepairScheduleSpec{Datacenter: "c1-west"}}
 	require.NoError(t, a.Create(ctx, other))
 
+	// Removing the first data center: the next one takes the metadata
+	// service and the repair schedules over; the old one gives both up,
+	// then leaves.
+	require.Eventually(t, func() bool {
+		c := &v1.CassandraRoomCluster{}
+		if a.Get(ctx, client.ObjectKeyFromObject(cl), c) != nil {
+			return false
+		}
+		c.Spec.Datacenters = c.Spec.Datacenters[1:]
+		return a.Update(ctx, c) == nil
+	}, 5*time.Second, 50*time.Millisecond)
+	moved, flapped := false, false
+	require.Eventually(t, func() bool {
+		c := &v1.CassandraRoomCluster{}
+		_ = a.Get(ctx, client.ObjectKeyFromObject(cl), c)
+		e := &v1.CassandraRoomDatacenter{}
+		_ = b.Get(ctx, east, e)
+		x := &v1.CassandraRoomDatacenter{}
+		if a.Get(ctx, west, x) == nil && len(x.Spec.CMSMembers) > 0 && len(e.Spec.CMSMembers) > 0 {
+			flapped = true // two data centers set the metadata service
+		}
+		if cms := f.CMS(); len(e.Spec.CMSMembers) > 0 && slices.Equal(cms, e.Spec.CMSMembers) {
+			moved = true
+		} else if moved && slices.Equal(cms, w.Spec.CMSMembers) {
+			flapped = true
+		}
+		last = fmt.Sprintf("cluster=%+v east cms=%v cms=%v", c.Status, e.Spec.CMSMembers, f.CMS())
+		return apierrors.IsNotFound(a.Get(ctx, west, &v1.CassandraRoomDatacenter{})) && len(c.Status.Datacenters) == 1 &&
+			len(e.Spec.CMSMembers) > 0 && slices.Equal(f.CMS(), e.Spec.CMSMembers) && c.Status.Phase == v1.PhaseReady
+	}, 60*time.Second, 100*time.Millisecond, "west removed: %s", &last)
+	require.False(t, flapped, "the removed data center no longer sets the metadata service")
+	require.Eventually(t, func() bool {
+		return apierrors.IsNotFound(a.Get(ctx, types.NamespacedName{Namespace: "control", Name: "c1-daily"}, &v1.RepairSchedule{})) &&
+			b.Get(ctx, types.NamespacedName{Namespace: "east", Name: "c1-daily"}, &v1.RepairSchedule{}) == nil
+	}, 10*time.Second, 50*time.Millisecond, "the schedule moved beside east")
+	require.NoError(t, b.Get(ctx, types.NamespacedName{Namespace: "east", Name: "c1-superuser"}, &corev1.Secret{}), "east still uses its copy")
+	require.NoError(t, a.Get(ctx, types.NamespacedName{Namespace: "control", Name: "c1-superuser"}, &corev1.Secret{}), "the original stays")
+
 	// Deleting the cluster deletes its data centers everywhere, its repair
 	// schedules and the copies of its secrets.
 	require.NoError(t, a.Delete(ctx, cl))
 	require.Eventually(t, func() bool {
-		return a.Get(ctx, west, &v1.CassandraRoomDatacenter{}) != nil && b.Get(ctx, east, &v1.CassandraRoomDatacenter{}) != nil &&
+		return b.Get(ctx, east, &v1.CassandraRoomDatacenter{}) != nil &&
 			a.Get(ctx, client.ObjectKeyFromObject(cl), &v1.CassandraRoomCluster{}) != nil
 	}, 30*time.Second, 100*time.Millisecond)
-	require.True(t, apierrors.IsNotFound(a.Get(ctx, types.NamespacedName{Namespace: "control", Name: "c1-daily"}, &v1.RepairSchedule{})))
+	require.True(t, apierrors.IsNotFound(b.Get(ctx, types.NamespacedName{Namespace: "east", Name: "c1-daily"}, &v1.RepairSchedule{})))
 	require.True(t, apierrors.IsNotFound(b.Get(ctx, types.NamespacedName{Namespace: "east", Name: "c1-superuser"}, &corev1.Secret{})))
 	require.NoError(t, a.Get(ctx, client.ObjectKeyFromObject(other), &v1.RepairSchedule{}))
 }
