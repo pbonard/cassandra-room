@@ -40,7 +40,7 @@ type Common struct {
 	client.Client
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
-	Agents   agent.Client
+	Agents   func(ctx context.Context, d *v1.CassandraRoomDatacenter) (agent.Client, error)
 	Store    StoreFunc
 	Roles    dc.RoleManager
 	// CollectGrace protects files younger than this from collection.
@@ -105,6 +105,10 @@ func (r *DatacenterBackupReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	for _, e := range eps {
 		byPod[e.Pod] = e
 	}
+	agents, err := r.Agents(ctx, d)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	if st.Phase == "" || st.Phase == v1.BackupPending {
 		// Every node backs up: the data center must be ready.
 		if d.Status.Phase != v1.PhaseReady || len(eps) == 0 {
@@ -132,9 +136,9 @@ func (r *DatacenterBackupReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		if !ok {
 			continue // the pod is restarting
 		}
-		s, err := r.Agents.BackupStatus(ctx, e.Agent, b.BackupName())
+		s, err := agents.BackupStatus(ctx, e.Agent, b.BackupName())
 		if errors.Is(err, agent.ErrNoJob) {
-			s, err = r.Agents.StartBackup(ctx, e.Agent, agent.BackupRequest{Cluster: d.Spec.ClusterName, Datacenter: d.DCName(),
+			s, err = agents.StartBackup(ctx, e.Agent, agent.BackupRequest{Cluster: d.Spec.ClusterName, Datacenter: d.DCName(),
 				Backup: b.BackupName(), Pod: n.Pod, Keyspaces: b.Spec.Keyspaces})
 		}
 		if err != nil {
@@ -234,6 +238,18 @@ func (r *DatacenterBackupReconciler) delete(ctx context.Context, b *v1.Datacente
 		if err := catalog.DeleteDatacenter(ctx, store, d.Spec.ClusterName, b.BackupName(), d.DCName()); err != nil {
 			return err
 		}
+		// Collecting reads every manifest of the cluster: the last data
+		// center whose part goes does it, once for the backup. (Two
+		// deleting at once may both leave it: the next deletion collects
+		// what they left.)
+		rest, err := store.List(ctx, catalog.BackupPrefix(d.Spec.ClusterName, b.BackupName()))
+		if err != nil {
+			return err
+		}
+		if len(rest) > 0 {
+			controllerutil.RemoveFinalizer(b, finalizer)
+			return r.Update(ctx, b)
+		}
 		grace := r.CollectGrace
 		if grace == 0 {
 			grace = 6 * time.Hour
@@ -328,6 +344,13 @@ func (r *DatacenterRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	agents, err := r.Agents(ctx, d)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	// The nodes' jobs are this restore's: a later restore of the same
+	// backup must not find this one's (done) jobs.
+	job := string(rs.UID)
 	if st.Phase == "" || st.Phase == v1.BackupPending {
 		if d.Status.Phase != v1.PhaseReady {
 			st.Phase, st.Message = v1.BackupPending, "waiting for the data center to be ready"
@@ -366,7 +389,9 @@ func (r *DatacenterRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			hosts = append(hosts, ipOf(e.Management))
 		}
 	}
-	// Downloads, then imports once allowed.
+	// Downloads, then imports once allowed: if this data center truncates,
+	// only after it did (an import truncated would be lost).
+	importing := rs.Spec.Import && (!rs.Spec.Truncate || st.Truncated)
 	downloaded, done := 0, 0
 	for i := range st.Nodes {
 		n := &st.Nodes[i]
@@ -378,15 +403,15 @@ func (r *DatacenterRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			}
 			continue
 		}
-		s, err := r.Agents.RestoreStatus(ctx, e.Agent, rs.Spec.Backup)
+		s, err := agents.RestoreStatus(ctx, e.Agent, job)
 		if errors.Is(err, agent.ErrNoJob) {
-			req := agent.RestoreRequest{Cluster: srcCluster, Datacenter: srcDC,
+			req := agent.RestoreRequest{ID: job, Cluster: srcCluster, Datacenter: srcDC,
 				Backup: rs.Spec.Backup, Pod: n.Pod, Keyspaces: rs.Spec.Keyspaces,
 				Load: rs.Spec.Load, Sources: sources[n.Pod], Consistency: rs.Spec.Consistency}
 			if rs.Spec.PointInTime != nil {
 				req.PointInTime = &rs.Spec.PointInTime.Time
 			}
-			s, err = r.Agents.StartRestore(ctx, e.Agent, req)
+			s, err = agents.StartRestore(ctx, e.Agent, req)
 		}
 		if err != nil {
 			n.Error = err.Error()
@@ -399,8 +424,8 @@ func (r *DatacenterRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		case agent.Downloaded:
 			downloaded++
 			n.Phase = v1.BackupRunning
-			if rs.Spec.Import {
-				if err := r.Agents.Import(ctx, e.Agent, rs.Spec.Backup); err != nil {
+			if importing {
+				if err := agents.Import(ctx, e.Agent, job); err != nil {
 					n.Error = err.Error()
 				}
 			}
@@ -415,7 +440,13 @@ func (r *DatacenterRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			n.Phase = v1.BackupRunning
 		}
 	}
-	if rs.Spec.Truncate && !st.Truncated {
+	if len(st.Nodes) > 0 && downloaded == len(st.Nodes) {
+		st.Downloaded = true
+	}
+	// Truncate only once every file is here: a download that fails (a
+	// missing object, a commit log that does not reach the point in time)
+	// then fails the restore before any data is gone.
+	if rs.Spec.Truncate && !st.Truncated && st.Downloaded {
 		tables, err := backupTables(ctx, store, srcCluster, rs.Spec.Backup, srcDC, idx.Pods, rs.Spec.Keyspaces)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -446,8 +477,11 @@ func (r *DatacenterRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		st.Truncated, st.Message = true, ""
 		r.Recorder.Eventf(rs, corev1.EventTypeNormal, "Truncated", "truncated %d tables", len(tables))
 	}
-	if rs.Spec.Import {
+	switch {
+	case importing:
 		st.Phase = v1.RestoreImporting
+	case !st.Downloaded:
+		st.Phase = v1.RestoreDownloading
 	}
 	if done == len(st.Nodes) {
 		st.Phase, st.FinishedAt = v1.BackupSucceeded, &metav1.Time{Time: time.Now()}

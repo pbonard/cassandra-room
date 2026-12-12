@@ -388,6 +388,7 @@ func (r *Reconciler) copySecrets(ctx context.Context, cl *v1.CassandraRoomCluste
 		case apierrors.IsNotFound(err):
 			dst = &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ref.key.Namespace,
 				Labels: map[string]string{names.LabelCluster: names.Sanitize(cl.Name)}}, Type: src.Type, Data: src.Data}
+			remote.SetOwner(dst, cl) // a copy: deleted with the cluster
 			if err := ref.c.Create(ctx, dst); err != nil {
 				return err
 			}
@@ -406,8 +407,10 @@ func (r *Reconciler) copySecrets(ctx context.Context, cl *v1.CassandraRoomCluste
 // ensureRepairs creates the cluster's repair schedules beside its first
 // data center.
 func (r *Reconciler) ensureRepairs(ctx context.Context, cl *v1.CassandraRoomCluster, first *dcRef) error {
+	wanted := map[string]bool{}
 	for _, rt := range cl.Spec.Repairs {
 		name := names.Sanitize(cl.Name + "-" + rt.Name)
+		wanted[name] = true
 		want := v1.RepairScheduleSpec{Datacenter: first.key.Name, RepairScheduleSettings: rt.Spec}
 		rs := &v1.RepairSchedule{}
 		err := first.c.Get(ctx, types.NamespacedName{Namespace: first.key.Namespace, Name: name}, rs)
@@ -415,19 +418,40 @@ func (r *Reconciler) ensureRepairs(ctx context.Context, cl *v1.CassandraRoomClus
 		case apierrors.IsNotFound(err):
 			rs = &v1.RepairSchedule{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: first.key.Namespace,
 				Labels: map[string]string{names.LabelCluster: names.Sanitize(cl.Name)}}, Spec: want}
+			remote.SetOwner(rs, cl)
 			if err := first.c.Create(ctx, rs); err != nil {
 				return err
 			}
 		case err != nil:
 			return err
-		case !equalJSON(rs.Spec, want):
+		case !equalJSON(rs.Spec, want) || remote.SetOwner(rs, cl):
 			rs.Spec = want
 			if err := first.c.Update(ctx, rs); err != nil {
 				return err
 			}
 		}
 	}
+	// The schedules no longer in the spec go.
+	list := &v1.RepairScheduleList{}
+	if err := first.c.List(ctx, list, client.InNamespace(first.key.Namespace), client.MatchingLabels{names.LabelCluster: names.Sanitize(cl.Name)}); err != nil {
+		return err
+	}
+	for i := range list.Items {
+		rs := &list.Items[i]
+		if wanted[rs.Name] || !ownedBy(rs, cl) {
+			continue
+		}
+		if err := first.c.Delete(ctx, rs); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		r.Recorder.Eventf(cl, corev1.EventTypeNormal, "RepairScheduleRemoved", "removed repair schedule %s", rs.Name)
+	}
 	return nil
+}
+
+// ownedBy reports whether the cluster created obj (its owner annotation).
+func ownedBy(obj client.Object, cl *v1.CassandraRoomCluster) bool {
+	return obj.GetAnnotations()[remote.AnnotationOwner] == cl.Namespace+"/"+cl.Name
 }
 
 // removeDatacenters retires the data centers no longer in the spec: their
@@ -447,14 +471,18 @@ func (r *Reconciler) removeDatacenters(ctx context.Context, cl *v1.CassandraRoom
 		if err != nil {
 			return nil, nil, err
 		}
+		// Its changes (nodes leaving) wake the cluster up.
+		if err := r.watchRemote(ctx, sum.K8sContext); err != nil {
+			return nil, nil, err
+		}
 		list := &v1.CassandraRoomDatacenterList{}
 		if err := c.List(ctx, list, client.MatchingLabels{names.LabelCluster: names.Sanitize(cl.Name)}); err != nil {
 			return nil, nil, err
 		}
 		for i := range list.Items {
 			dc := &list.Items[i]
-			if dc.Spec.DatacenterName != sum.Name {
-				continue
+			if dc.Spec.DatacenterName != sum.Name || !ownedBy(dc, cl) {
+				continue // another cluster's, of the same name in another namespace
 			}
 			left := sum
 			left.Size, left.Phase, left.ReadyNodes = 0, dc.Status.Phase, dc.Status.ReadyNodes
@@ -475,6 +503,11 @@ func (r *Reconciler) removeDatacenters(ctx context.Context, cl *v1.CassandraRoom
 				r.Recorder.Event(cl, corev1.EventTypeWarning, "DatacenterRemovalBlocked", msg)
 				continue
 			}
+			if dc.Spec.Size != 0 && inCMS(refs, dc) {
+				// Its nodes leave once the metadata service moved off them
+				// (the first data center reconfigures it).
+				continue
+			}
 			if dc.Spec.Size != 0 {
 				dc.Spec.Size = 0
 				if err := c.Update(ctx, dc); err != nil {
@@ -492,25 +525,78 @@ func (r *Reconciler) removeDatacenters(ctx context.Context, cl *v1.CassandraRoom
 }
 
 // finalize deletes the data centers in every cluster.
+// inCMS reports whether a data center being removed still has nodes in
+// the metadata service, as the first data center (the one that manages
+// it) reports it.
+func inCMS(refs []*dcRef, dc *v1.CassandraRoomDatacenter) bool {
+	if len(refs) == 0 || refs[0].obj == nil {
+		return false
+	}
+	members := refs[0].obj.Status.CMSMembers
+	for _, n := range dc.Status.Nodes {
+		if n.Address != "" && slices.Contains(members, n.Address) {
+			return true
+		}
+	}
+	return false
+}
+
+// finalize deletes what the cluster created in every Kubernetes cluster it
+// used: its data centers (those of the spec and those being removed), its
+// repair schedules and the copies of its secrets.
 func (r *Reconciler) finalize(ctx context.Context, cl *v1.CassandraRoomCluster) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(cl, finalizer) {
 		return ctrl.Result{}, nil
 	}
-	remaining := false
+	contexts := map[string]bool{}
 	for _, t := range cl.Spec.Datacenters {
-		c, err := r.Remote.Get(ctx, t.K8sContext)
+		contexts[t.K8sContext] = true
+	}
+	for _, s := range cl.Status.Datacenters {
+		contexts[s.K8sContext] = true
+	}
+	remaining := false
+	sel := client.MatchingLabels{names.LabelCluster: names.Sanitize(cl.Name)}
+	for k8sContext := range contexts {
+		c, err := r.Remote.Get(ctx, k8sContext)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		ns := t.Namespace
-		if ns == "" {
-			ns = cl.Namespace
-		}
-		dc := &v1.CassandraRoomDatacenter{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: DatacenterObject(cl.Name, t.Name)}}
-		if err := c.Delete(ctx, dc); err == nil {
-			remaining = true
-		} else if !apierrors.IsNotFound(err) {
+		var objs []client.Object
+		dcs := &v1.CassandraRoomDatacenterList{}
+		if err := c.List(ctx, dcs, sel); err != nil {
 			return ctrl.Result{}, err
+		}
+		for i := range dcs.Items {
+			objs = append(objs, &dcs.Items[i])
+		}
+		schedules := &v1.RepairScheduleList{}
+		if err := c.List(ctx, schedules, sel); err != nil {
+			return ctrl.Result{}, err
+		}
+		for i := range schedules.Items {
+			objs = append(objs, &schedules.Items[i])
+		}
+		secrets := &corev1.SecretList{}
+		if err := c.List(ctx, secrets, sel); err != nil {
+			return ctrl.Result{}, err
+		}
+		for i := range secrets.Items {
+			objs = append(objs, &secrets.Items[i])
+		}
+		for _, o := range objs {
+			if !ownedBy(o, cl) {
+				continue
+			}
+			if _, isDC := o.(*v1.CassandraRoomDatacenter); isDC {
+				remaining = true // gone once its own finalizer ran
+			}
+			if !o.GetDeletionTimestamp().IsZero() {
+				continue
+			}
+			if err := c.Delete(ctx, o); err != nil && !apierrors.IsNotFound(err) {
+				return ctrl.Result{}, err
+			}
 		}
 	}
 	if remaining {

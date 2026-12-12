@@ -214,7 +214,8 @@ node, the coordinator in a cluster.
 `-admin-address` serves the management API (`internal/manage`), what an
 operator needs of a node (Cassandra's Management API and nodetool), as JSON
 over HTTP, optionally with TLS (`-admin-cert`, `-admin-key`) and required
-client certificates (`-admin-ca`):
+client certificates (`-admin-ca`; `GET /api/v1/health`, `/api/v1/ready` and
+`/metrics` stay open to probes and scrapers, which present none):
 
 | | |
 |---|---|

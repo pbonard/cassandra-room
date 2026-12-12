@@ -1,9 +1,11 @@
 package backup_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -123,8 +125,9 @@ func TestBackupRestoreSchedule(t *testing.T) {
 	c := testenv.StartManager(t, env, s, f, func(mgr ctrl.Manager) error {
 		rem := &remote.Clients{Local: mgr.GetClient(), Scheme: s, Namespace: "bk"}
 		cp := backup.ControlPlane{Client: mgr.GetClient(), Scheme: s, Recorder: mgr.GetEventRecorderFor("backup"), Remote: rem}
-		common := backup.Common{Client: mgr.GetClient(), Scheme: s, Recorder: mgr.GetEventRecorderFor("backup"), Agents: ag,
-			Store: func(context.Context, *v1.CassandraRoomDatacenter) (objstore.Store, error) { return store, nil }, Roles: f.Roles(),
+		common := backup.Common{Client: mgr.GetClient(), Scheme: s, Recorder: mgr.GetEventRecorderFor("backup"),
+			Agents: func(context.Context, *v1.CassandraRoomDatacenter) (agent.Client, error) { return ag, nil },
+			Store:  func(context.Context, *v1.CassandraRoomDatacenter) (objstore.Store, error) { return store, nil }, Roles: f.Roles(),
 			CollectGrace: time.Nanosecond}
 		for _, r := range []interface{ SetupWithManager(ctrl.Manager) error }{
 			&cluster.Reconciler{Client: mgr.GetClient(), Scheme: s, Recorder: mgr.GetEventRecorderFor("cluster"), Remote: rem},
@@ -191,6 +194,26 @@ func TestBackupRestoreSchedule(t *testing.T) {
 	}
 	ag.mu.Unlock()
 
+	// Deleting a restore deletes its data centers' parts.
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: ns, Name: "r1-dc1"}, &v1.DatacenterRestore{}))
+	require.NoError(t, c.Delete(ctx, &v1.CassandraRoomRestore{ObjectMeta: metav1.ObjectMeta{Name: "r1", Namespace: ns}}))
+	require.Eventually(t, func() bool {
+		return apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: ns, Name: "r1-dc1"}, &v1.DatacenterRestore{})) &&
+			apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: ns, Name: "r1"}, &v1.CassandraRoomRestore{}))
+	}, 10*time.Second, 50*time.Millisecond)
+
+	// Restoring the same backup again restores it again: the agents' jobs
+	// are the restore's, not the backup's (which would find r1's done).
+	require.NoError(t, c.Create(ctx, &v1.CassandraRoomRestore{ObjectMeta: metav1.ObjectMeta{Name: "r1-again", Namespace: ns},
+		Spec: v1.CassandraRoomRestoreSpec{Cluster: "c1", Backup: "b1"}}))
+	waitPhase(t, c, &v1.CassandraRoomRestore{}, ns, "r1-again", v1.BackupSucceeded, func(o client.Object) v1.BackupPhase { return o.(*v1.CassandraRoomRestore).Status.Phase })
+	require.Equal(t, []string{"ks.t1", "ks.t1"}, f.Truncated())
+	ag.mu.Lock()
+	for addr, n := range ag.nodes {
+		require.Equal(t, []string{"ks.t1:data of " + addr, "ks.t1:data of " + addr}, n.imported, "%s imported again", addr)
+	}
+	ag.mu.Unlock()
+
 	// A restore of a backup that does not exist fails.
 	require.NoError(t, c.Create(ctx, &v1.CassandraRoomRestore{ObjectMeta: metav1.ObjectMeta{Name: "r2", Namespace: ns},
 		Spec: v1.CassandraRoomRestoreSpec{Cluster: "c1", Backup: "nope"}}))
@@ -227,15 +250,15 @@ func TestBackupRestoreSchedule(t *testing.T) {
 	for _, l := range loaded {
 		require.True(t, strings.HasPrefix(l, "ks.t1:data of "), l)
 	}
-	require.Equal(t, []string{"ks.t1", "ks.t1"}, f.Truncated(), "c2's table was truncated first")
+	require.Equal(t, []string{"ks.t1", "ks.t1", "ks.t1"}, f.Truncated(), "c2's table was truncated first")
 	created = f.CreatedSchemas()
-	require.Len(t, created, 2, "c2's schema was created from c1's backup")
-	require.Equal(t, map[string]int32{"east": 3}, created[1].Replication)
+	require.Len(t, created, 3, "c2's schema was created from c1's backup")
+	require.Equal(t, map[string]int32{"east": 3}, created[2].Replication)
 	// With the schema as it is, none is created.
 	require.NoError(t, c.Create(ctx, &v1.CassandraRoomRestore{ObjectMeta: metav1.ObjectMeta{Name: "r7", Namespace: ns},
 		Spec: v1.CassandraRoomRestoreSpec{Cluster: "c2", Backup: "b1", SourceCluster: "c1", Mode: v1.RestoreLoad, Schema: v1.SchemaExisting}}))
 	waitPhase(t, c, &v1.CassandraRoomRestore{}, ns, "r7", v1.BackupSucceeded, func(o client.Object) v1.BackupPhase { return o.(*v1.CassandraRoomRestore).Status.Phase })
-	require.Len(t, f.CreatedSchemas(), 2)
+	require.Len(t, f.CreatedSchemas(), 3)
 	// A schema the cluster cannot have fails the restore, before truncating.
 	f.SetCreateSchemaError(&dc.SchemaError{Msg: "keyspace ks replicates to data center dc1, which the cluster does not have"})
 	require.NoError(t, c.Create(ctx, &v1.CassandraRoomRestore{ObjectMeta: metav1.ObjectMeta{Name: "r8", Namespace: ns},
@@ -244,8 +267,25 @@ func TestBackupRestoreSchedule(t *testing.T) {
 	r8 := &v1.CassandraRoomRestore{}
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: ns, Name: "r8"}, r8))
 	require.Contains(t, r8.Status.Message, "replicates to data center dc1")
-	require.Len(t, f.Truncated(), 3, "r7 truncated, r8 did not")
+	require.Len(t, f.Truncated(), 4, "r7 truncated, r8 did not")
 	f.SetCreateSchemaError(nil)
+
+	// A file of the backup is missing: the restore fails while
+	// downloading, before anything is truncated.
+	var m catalog.Manifest
+	require.NoError(t, catalog.GetJSON(ctx, store, catalog.ManifestKey("c1", "b1", "dc1", "c1-dc1-rack1-0"), &m))
+	key := catalog.DataKey("c1", m.Tables[0].Files[0].SHA256)
+	rc, err := store.Get(ctx, key)
+	require.NoError(t, err)
+	data, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	rc.Close()
+	require.NoError(t, store.Delete(ctx, key))
+	require.NoError(t, c.Create(ctx, &v1.CassandraRoomRestore{ObjectMeta: metav1.ObjectMeta{Name: "r9", Namespace: ns},
+		Spec: v1.CassandraRoomRestoreSpec{Cluster: "c1", Backup: "b1"}}))
+	waitPhase(t, c, &v1.CassandraRoomRestore{}, ns, "r9", v1.BackupFailed, func(o client.Object) v1.BackupPhase { return o.(*v1.CassandraRoomRestore).Status.Phase })
+	require.Len(t, f.Truncated(), 4, "nothing truncated")
+	require.NoError(t, store.Put(ctx, key, bytes.NewReader(data), int64(len(data))))
 	// Importing another cluster's backup is refused by the API server.
 	err = c.Create(ctx, &v1.CassandraRoomRestore{ObjectMeta: metav1.ObjectMeta{Name: "r6", Namespace: ns},
 		Spec: v1.CassandraRoomRestoreSpec{Cluster: "c2", Backup: "b1", SourceCluster: "c1"}})
@@ -280,6 +320,23 @@ func TestBackupRestoreSchedule(t *testing.T) {
 	}, 20*time.Second, 200*time.Millisecond)
 	backups, _ := catalog.Backups(ctx, store, "c1")
 	require.Contains(t, backups, "b1", "backups not of the schedule are kept")
+
+	// A schedule changed runs on its new schedule, not at the old one's
+	// next time.
+	require.NoError(t, c.Create(ctx, &v1.CassandraRoomBackupSchedule{ObjectMeta: metav1.ObjectMeta{Name: "rare", Namespace: ns},
+		Spec: v1.CassandraRoomBackupScheduleSpec{Cluster: "c1", Schedule: "@yearly", Keep: 1}}))
+	require.Eventually(t, func() bool {
+		s := &v1.CassandraRoomBackupSchedule{}
+		return c.Get(ctx, types.NamespacedName{Namespace: ns, Name: "rare"}, s) == nil && s.Status.NextRunAt != nil
+	}, 10*time.Second, 100*time.Millisecond)
+	rare := &v1.CassandraRoomBackupSchedule{}
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: ns, Name: "rare"}, rare))
+	rare.Spec.Schedule = "@every 1s"
+	require.NoError(t, c.Update(ctx, rare))
+	require.Eventually(t, func() bool {
+		s := &v1.CassandraRoomBackupSchedule{}
+		return c.Get(ctx, types.NamespacedName{Namespace: ns, Name: "rare"}, s) == nil && s.Status.LastBackup != ""
+	}, 20*time.Second, 100*time.Millisecond)
 	fmt.Println("backups in the store:", backups)
 }
 

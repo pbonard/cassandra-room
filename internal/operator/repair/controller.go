@@ -70,6 +70,10 @@ type runState struct {
 	running   map[int]bool
 	results   []result
 	notBefore time.Time // the intensity's pause
+	// stalledSince is when the run last found nothing to run (no segment
+	// running, none with a ready replica here): past the segment timeout,
+	// its segments fail rather than wait forever.
+	stalledSince time.Time
 }
 
 // Reconciler runs RepairSchedules.
@@ -121,7 +125,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	now := r.Now()
 	status := rs.Status.DeepCopy()
-	sched, err := parser.Parse(orDefault(rs.Spec.Schedule, "@weekly"))
+	schedule := orDefault(rs.Spec.Schedule, "@weekly")
+	sched, err := parser.Parse(schedule)
 	if err != nil {
 		meta.SetStatusCondition(&status.Conditions, metav1.Condition{Type: v1.ConditionFailed, Status: metav1.ConditionTrue,
 			Reason: "BadSchedule", Message: err.Error()})
@@ -141,9 +146,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			status.NextRunAt = nil
 			due = len(status.History) == 0
 		} else {
-			if status.NextRunAt == nil {
+			if status.NextRunAt == nil || status.Schedule != schedule {
 				status.NextRunAt = &metav1.Time{Time: sched.Next(now)}
 			}
+			status.Schedule = schedule
 			due = !now.Before(status.NextRunAt.Time)
 		}
 		switch {
@@ -224,11 +230,33 @@ func (r *Reconciler) start(ctx context.Context, rs *v1.RepairSchedule, d *v1.Cas
 	if perNode <= 0 {
 		perNode = 16
 	}
+	// This data center's nodes: a range with no replica here is not this
+	// schedule's to repair (its coordinator would be in another data
+	// center), and would wait forever for one.
+	local := map[string]bool{}
+	for _, e := range eps {
+		if e.Address != "" {
+			local[e.Address] = true
+		}
+	}
+	for _, n := range d.Status.Nodes {
+		if n.Address != "" {
+			local[n.Address] = true
+		}
+	}
+	var skipped []string
 	p := plan{Run: now.UTC().Format("20060102-150405")}
 	for _, ks := range keyspaces {
 		ring, err := cl.Ring(ctx, coordinator, ks)
 		if err != nil {
 			return fmt.Errorf("ring of %s: %w", ks, err)
+		}
+		ring = slices.DeleteFunc(ring, func(rg mgmt.Range) bool {
+			return !slices.ContainsFunc(rg.Replicas, func(n string) bool { return local[n] })
+		})
+		if len(ring) == 0 {
+			skipped = append(skipped, ks)
+			continue
 		}
 		nodes := map[string]bool{}
 		for _, rg := range ring {
@@ -248,6 +276,10 @@ func (r *Reconciler) start(ctx context.Context, rs *v1.RepairSchedule, d *v1.Cas
 	}
 	status.Current = &v1.RepairRun{ID: p.Run, State: v1.RepairRunning, StartedAt: metav1.Time{Time: now}, Segments: int32(len(p.Segments))}
 	r.Recorder.Eventf(rs, corev1.EventTypeNormal, "RepairStarted", "run %s: %d segments of %v", p.Run, len(p.Segments), keyspaces)
+	if len(skipped) > 0 {
+		r.Recorder.Eventf(rs, corev1.EventTypeWarning, "KeyspacesSkipped",
+			"%v have no replica in %s: repair them from a data center they replicate to", skipped, d.DCName())
+	}
 	return nil
 }
 
@@ -418,31 +450,64 @@ func (r *Reconciler) step(ctx context.Context, rs *v1.RepairSchedule, d *v1.Cass
 	if wait > 0 {
 		return wait, nil
 	}
-	return time.Second, r.launch(ctx, rs, d, p, st, key)
+	launched, err := r.launch(ctx, rs, d, p, st, key)
+	if err != nil {
+		return 0, err
+	}
+	// Nothing runs and nothing can: no ready replica here for any segment
+	// left. Past the segment timeout, they fail.
+	timeout := segmentTimeout(rs)
+	r.mu.Lock()
+	stalled := launched == 0 && len(st.running) == 0
+	if !stalled {
+		st.stalledSince = time.Time{}
+	} else if st.stalledSince.IsZero() {
+		st.stalledSince = now
+	}
+	since := st.stalledSince
+	r.mu.Unlock()
+	if stalled && now.Sub(since) >= timeout {
+		for i := range p.Segments {
+			if p.Segments[i].State == "" {
+				p.Segments[i].State = "failed"
+				p.Segments[i].Error = fmt.Sprintf("no replica in %s was ready for %s", d.DCName(), timeout)
+			}
+		}
+		if err := r.savePlan(ctx, rs, p); err != nil {
+			return 0, err
+		}
+		r.Recorder.Eventf(rs, corev1.EventTypeWarning, "RepairStalled", "no replica in %s was ready for %s: the segments left failed", d.DCName(), timeout)
+	}
+	return time.Second, nil
+}
+
+func segmentTimeout(rs *v1.RepairSchedule) time.Duration {
+	if rs.Spec.SegmentTimeout != nil && rs.Spec.SegmentTimeout.Duration > 0 {
+		return rs.Spec.SegmentTimeout.Duration
+	}
+	return 30 * time.Minute
 }
 
 // launch starts segments while parallelism allows, each on replicas no
 // running segment uses, coordinated by a ready replica of the data center.
-func (r *Reconciler) launch(ctx context.Context, rs *v1.RepairSchedule, d *v1.CassandraRoomDatacenter, p *plan, st *runState, key string) error {
+func (r *Reconciler) launch(ctx context.Context, rs *v1.RepairSchedule, d *v1.CassandraRoomDatacenter, p *plan, st *runState, key string) (int, error) {
 	parallelism := int(max(rs.Spec.Parallelism, 1))
 	cl, err := r.Mgmt(ctx, d)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	eps, err := dc.Endpoints(ctx, r.Client, d)
 	if err != nil {
-		return err
+		return 0, err
 	}
+	launched := 0
 	byAddr := map[string]dc.Endpoint{}
 	for _, e := range eps {
 		if e.Ready && e.Address != "" {
 			byAddr[e.Address] = e
 		}
 	}
-	timeout := 30 * time.Minute
-	if rs.Spec.SegmentTimeout != nil {
-		timeout = rs.Spec.SegmentTimeout.Duration
-	}
+	timeout := segmentTimeout(rs)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	busy := map[string]bool{}
@@ -470,6 +535,7 @@ func (r *Reconciler) launch(ctx context.Context, rs *v1.RepairSchedule, d *v1.Ca
 			continue // no replica of this data center ready
 		}
 		st.running[i] = true
+		launched++
 		for _, n := range s.Replicas {
 			busy[n] = true
 		}
@@ -486,7 +552,7 @@ func (r *Reconciler) launch(ctx context.Context, rs *v1.RepairSchedule, d *v1.Ca
 			}
 		}(i, s, coord.Management)
 	}
-	return nil
+	return launched, nil
 }
 
 // finish ends the run and schedules the next.
@@ -504,6 +570,7 @@ func (r *Reconciler) finish(rs *v1.RepairSchedule, status *v1.RepairScheduleStat
 	}
 	status.Current = nil
 	status.NextRunAt = &metav1.Time{Time: sched.Next(now)}
+	status.Schedule = orDefault(rs.Spec.Schedule, "@weekly")
 	if rs.Spec.Once {
 		status.NextRunAt = nil
 	}

@@ -646,6 +646,14 @@ spec:
                 description: ReplacedNodes maps pods being replaced to the host id
                   they replace.
                 type: object
+              replacedVolumes:
+                additionalProperties:
+                  type: string
+                description: |-
+                  ReplacedVolumes maps pods being replaced to the UID of the volume
+                  claim deleted for them: until a new claim replaces it, the pod is
+                  recreated (a pod recreated too soon holds the old claim).
+                type: object
               replication:
                 additionalProperties:
                   format: int32

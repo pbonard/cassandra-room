@@ -101,6 +101,48 @@ func TestRepairSchedule(t *testing.T) {
 	require.Equal(t, v1.RepairErrored, run.State)
 	require.Equal(t, int32(6), run.Failed)
 	require.Len(t, f.RepairsDone(), 12, "no more repairs succeeded")
+	f.SetRepairError(nil)
+
+	// A keyspace without a replica in the data center is not its to
+	// repair: the run skips it instead of waiting forever.
+	f.SetReplicas("remote", []string{"10.99.0.1:7000", "10.99.0.2:7000"})
+	x = get()
+	x.Spec.RunRequestedAt, x.Spec.Keyspaces = "third", []string{"remote"}
+	require.NoError(t, c.Update(ctx, x))
+	require.Eventually(t, func() bool { return len(get().Status.History) == 3 }, 20*time.Second, 100*time.Millisecond)
+	run = get().Status.History[0]
+	require.Equal(t, v1.RepairDone, run.State)
+	require.Zero(t, run.Segments)
+
+	// A keyspace whose replicas here are all down: its segments fail after
+	// the segment timeout.
+	d := &v1.CassandraRoomDatacenter{}
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: ns, Name: "dc1"}, d))
+	var local, pod string
+	for _, n := range d.Status.Nodes {
+		local, pod = n.Address, n.Pod
+	}
+	f.SetReplicas("down", []string{local, "10.99.0.1:7000"})
+	f.Kill(pod)
+	x = get()
+	x.Spec.RunRequestedAt, x.Spec.Keyspaces = "fourth", []string{"down"}
+	x.Spec.SegmentTimeout = &metav1.Duration{Duration: 2 * time.Second}
+	require.NoError(t, c.Update(ctx, x))
+	require.Eventually(t, func() bool { return len(get().Status.History) == 4 }, 30*time.Second, 100*time.Millisecond)
+	run = get().Status.History[0]
+	require.Equal(t, v1.RepairErrored, run.State)
+	require.Equal(t, run.Segments, run.Failed)
+	require.NotZero(t, run.Segments)
+
+	// A new schedule: the next run is its own, not the old one's.
+	require.Equal(t, 3, get().Status.NextRunAt.UTC().Hour())
+	x = get()
+	x.Spec.Schedule = "0 5 * * *"
+	require.NoError(t, c.Update(ctx, x))
+	require.Eventually(t, func() bool {
+		st := get().Status
+		return st.NextRunAt != nil && st.NextRunAt.UTC().Hour() == 5 && st.Schedule == "0 5 * * *"
+	}, 10*time.Second, 100*time.Millisecond)
 }
 
 func fmtSscan(s string, v *int64) error {

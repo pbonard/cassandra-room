@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
@@ -18,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/pbonard/cassandra-room/internal/operator/cluster"
+	"github.com/pbonard/cassandra-room/internal/operator/names"
 	"github.com/pbonard/cassandra-room/internal/operator/remote"
 	"github.com/pbonard/cassandra-room/internal/operator/testenv"
 	v1 "github.com/pbonard/cassandra-room/operator/api/v1alpha1"
@@ -154,12 +156,34 @@ func TestMultiClusterDatacenters(t *testing.T) {
 		return d.Size == 2 && d.ReadyNodes == 2 && d.Phase == v1.PhaseReady && c.Status.Phase == v1.PhaseReady
 	}, 30*time.Second, 100*time.Millisecond, "the cluster saw the remote data center shrink")
 
-	// Deleting the cluster deletes its data centers everywhere.
+	// A repair template replaced: its schedule goes, the new one comes.
+	require.Eventually(t, func() bool {
+		c := &v1.CassandraRoomCluster{}
+		if a.Get(ctx, client.ObjectKeyFromObject(cl), c) != nil {
+			return false
+		}
+		c.Spec.Repairs = []v1.RepairTemplate{{Name: "daily", Spec: v1.RepairScheduleSettings{Schedule: "@daily"}}}
+		return a.Update(ctx, c) == nil
+	}, 5*time.Second, 50*time.Millisecond)
+	require.Eventually(t, func() bool {
+		gone := apierrors.IsNotFound(a.Get(ctx, types.NamespacedName{Namespace: "control", Name: "c1-weekly"}, &v1.RepairSchedule{}))
+		return gone && a.Get(ctx, types.NamespacedName{Namespace: "control", Name: "c1-daily"}, &v1.RepairSchedule{}) == nil
+	}, 10*time.Second, 50*time.Millisecond)
+	// Another cluster's schedule of the same label is left alone.
+	other := &v1.RepairSchedule{ObjectMeta: metav1.ObjectMeta{Name: "c1-mine", Namespace: "control",
+		Labels: map[string]string{names.LabelCluster: "c1"}}, Spec: v1.RepairScheduleSpec{Datacenter: "c1-west"}}
+	require.NoError(t, a.Create(ctx, other))
+
+	// Deleting the cluster deletes its data centers everywhere, its repair
+	// schedules and the copies of its secrets.
 	require.NoError(t, a.Delete(ctx, cl))
 	require.Eventually(t, func() bool {
 		return a.Get(ctx, west, &v1.CassandraRoomDatacenter{}) != nil && b.Get(ctx, east, &v1.CassandraRoomDatacenter{}) != nil &&
 			a.Get(ctx, client.ObjectKeyFromObject(cl), &v1.CassandraRoomCluster{}) != nil
 	}, 30*time.Second, 100*time.Millisecond)
+	require.True(t, apierrors.IsNotFound(a.Get(ctx, types.NamespacedName{Namespace: "control", Name: "c1-daily"}, &v1.RepairSchedule{})))
+	require.True(t, apierrors.IsNotFound(b.Get(ctx, types.NamespacedName{Namespace: "east", Name: "c1-superuser"}, &corev1.Secret{})))
+	require.NoError(t, a.Get(ctx, client.ObjectKeyFromObject(other), &v1.RepairSchedule{}))
 }
 
 func sorted(s []string) []string {

@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/pbonard/cassandra-room/internal/operator/agent"
 	"github.com/pbonard/cassandra-room/internal/operator/catalog"
 	"github.com/pbonard/cassandra-room/internal/operator/mgmt"
 	v1 "github.com/pbonard/cassandra-room/operator/api/v1alpha1"
@@ -149,11 +150,15 @@ func secretTLS(ctx context.Context, c client.Client, namespace, name string) (*t
 }
 
 // TLSFromPEM builds a client TLS configuration: ca verifies the server's
-// chain (not its name), cert and key (optional) authenticate the client.
+// chain (not its name; without ca, the system's roots do), cert and key
+// (optional) authenticate the client.
 func TLSFromPEM(ca, cert, key []byte) (*tls.Config, error) {
-	pool := x509.NewCertPool()
-	if len(ca) > 0 && !pool.AppendCertsFromPEM(ca) {
-		return nil, errors.New("no CA certificate in ca.crt")
+	var pool *x509.CertPool // nil: the system's roots
+	if len(ca) > 0 {
+		pool = x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(ca) {
+			return nil, errors.New("no CA certificate in ca.crt")
+		}
 	}
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true}
 	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
@@ -198,6 +203,23 @@ func MgmtClients(c client.Client) func(ctx context.Context, dc *v1.CassandraRoom
 			return nil, err
 		}
 		return mgmt.New(cfg), nil
+	}
+}
+
+// AgentClients returns backup agent clients by data center: plain HTTP,
+// or, with management TLS, HTTPS presenting the management secret's
+// certificate (the agents require it then).
+func AgentClients(c client.Client) func(ctx context.Context, dc *v1.CassandraRoomDatacenter) (agent.Client, error) {
+	plain := agent.New(nil)
+	return func(ctx context.Context, dc *v1.CassandraRoomDatacenter) (agent.Client, error) {
+		if dc.Spec.TLS.Management == nil {
+			return plain, nil
+		}
+		cfg, err := secretTLS(ctx, c, dc.Namespace, dc.Spec.TLS.Management.SecretName)
+		if err != nil {
+			return nil, err
+		}
+		return agent.New(cfg), nil
 	}
 }
 

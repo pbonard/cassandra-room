@@ -145,6 +145,11 @@ type CassandraRoomDatacenterStatus struct {
 	// ReplacedNodes maps pods being replaced to the host id they replace.
 	// +optional
 	ReplacedNodes map[string]string `json:"replacedNodes,omitempty"`
+	// ReplacedVolumes maps pods being replaced to the UID of the volume
+	// claim deleted for them: until a new claim replaces it, the pod is
+	// recreated (a pod recreated too soon holds the old claim).
+	// +optional
+	ReplacedVolumes map[string]string `json:"replacedVolumes,omitempty"`
 	// LastRollingRestart is the RollingRestartRequestedAt last done.
 	// +optional
 	LastRollingRestart string `json:"lastRollingRestart,omitempty"`

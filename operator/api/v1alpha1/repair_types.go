@@ -95,6 +95,10 @@ type RepairScheduleStatus struct {
 	History []RepairRun `json:"history,omitempty"`
 	// +optional
 	NextRunAt *metav1.Time `json:"nextRunAt,omitempty"`
+	// Schedule is the schedule NextRunAt was computed from: when the
+	// spec's changes, the next run is computed again.
+	// +optional
+	Schedule string `json:"schedule,omitempty"`
 	// +optional
 	LastRunRequest string `json:"lastRunRequest,omitempty"`
 	// +optional

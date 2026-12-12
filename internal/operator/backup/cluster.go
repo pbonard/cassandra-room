@@ -84,7 +84,7 @@ type BackupReconciler struct {
 	ctrl controller.Controller
 }
 
-// +kubebuilder:rbac:groups=cassandraroom.pbonard.github.io,resources=cassandraroombackups;cassandraroombackups/status;cassandraroombackups/finalizers;cassandraroombackupschedules;cassandraroombackupschedules/status;cassandraroomrestores;cassandraroomrestores/status,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=cassandraroom.pbonard.github.io,resources=cassandraroombackups;cassandraroombackups/status;cassandraroombackups/finalizers;cassandraroombackupschedules;cassandraroombackupschedules/status;cassandraroomrestores;cassandraroomrestores/status;cassandraroomrestores/finalizers,verbs=get;list;watch;create;update;patch;delete
 
 func (r *BackupReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	c, err := ctrl.NewControllerManagedBy(mgr).For(&v1.CassandraRoomBackup{}).
@@ -239,8 +239,10 @@ func (r *ScheduleReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	before := s.Status.DeepCopy()
 	now := r.Now()
-	if s.Status.NextRunAt == nil {
+	if s.Status.NextRunAt == nil || s.Status.Schedule != s.Spec.Schedule {
+		// First, or the schedule changed: the next run is the new one's.
 		s.Status.NextRunAt = &metav1.Time{Time: sched.Next(now)}
+		s.Status.Schedule = s.Spec.Schedule
 	}
 	if !s.Spec.Suspend && !now.Before(s.Status.NextRunAt.Time) {
 		name := names.Sanitize(s.Name + "-" + now.UTC().Format("20060102-150405"))
@@ -308,6 +310,15 @@ func (r *RestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if err := r.Get(ctx, req.NamespacedName, rs); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	if !rs.DeletionTimestamp.IsZero() {
+		return r.delete(ctx, rs)
+	}
+	if !controllerutil.ContainsFinalizer(rs, finalizer) {
+		controllerutil.AddFinalizer(rs, finalizer)
+		if err := r.Update(ctx, rs); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	before := rs.Status.DeepCopy()
 	st := &rs.Status
 	if st.Phase == v1.BackupSucceeded || st.Phase == v1.BackupFailed {
@@ -360,7 +371,7 @@ func (r *RestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if apierrors.IsNotFound(err) {
 			part = &v1.DatacenterRestore{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace,
 				Labels: map[string]string{LabelRestore: rs.Name, names.LabelCluster: names.Sanitize(rs.Spec.Cluster)}},
-				Spec: v1.DatacenterRestoreSpec{Datacenter: t.obj, Backup: rs.Spec.Backup, Keyspaces: rs.Spec.Keyspaces, Truncate: i == 0,
+				Spec: v1.DatacenterRestoreSpec{Datacenter: t.obj, Backup: rs.Spec.Backup, Keyspaces: rs.Spec.Keyspaces,
 					Load: load, SourceCluster: rs.Spec.SourceCluster, SourceDatacenter: rs.Spec.SourceDatacenter,
 					Consistency: rs.Spec.Consistency, PointInTime: rs.Spec.PointInTime,
 					Schema: rs.Spec.Schema, Replication: rs.Spec.Replication}}
@@ -372,6 +383,18 @@ func (r *RestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, err
 		}
 		parts[i] = part
+	}
+	// The first data center truncates the tables once every data center
+	// downloaded its files: until then nothing is lost if one fails.
+	downloaded := len(parts) > 0
+	for _, part := range parts {
+		downloaded = downloaded && part.Status.Downloaded
+	}
+	if downloaded && !parts[0].Spec.Truncate {
+		parts[0].Spec.Truncate = true
+		if err := targets[0].c.Update(ctx, parts[0]); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	truncated := len(parts) > 0 && parts[0].Status.Truncated
 	st.Datacenters = nil
@@ -408,8 +431,10 @@ func (r *RestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		r.Recorder.Event(rs, corev1.EventTypeNormal, "RestoreSucceeded", "every data center restored")
 	case truncated:
 		st.Phase = v1.RestoreImporting
-	default:
+	case downloaded:
 		st.Phase = v1.RestoreTruncating
+	default:
+		st.Phase = v1.RestoreDownloading
 	}
 	if err := saveStatus(ctx, r.Client, rs, before, st); err != nil {
 		return ctrl.Result{}, err
@@ -418,4 +443,29 @@ func (r *RestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, nil
 	}
 	return ctrl.Result{RequeueAfter: time.Minute}, nil // a safety resync: the parts are watched
+}
+
+// delete deletes the restore's data center parts, wherever they are.
+func (r *RestoreReconciler) delete(ctx context.Context, rs *v1.CassandraRoomRestore) (ctrl.Result, error) {
+	if !controllerutil.ContainsFinalizer(rs, finalizer) {
+		return ctrl.Result{}, nil
+	}
+	targets, err := r.targets(ctx, rs.Namespace, rs.Spec.Cluster)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+	remaining := false
+	for _, t := range targets {
+		part := &v1.DatacenterRestore{ObjectMeta: metav1.ObjectMeta{Namespace: t.ns, Name: partName(rs.Name, t.name)}}
+		if err := t.c.Delete(ctx, part); err == nil {
+			remaining = true
+		} else if !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err
+		}
+	}
+	if remaining {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+	controllerutil.RemoveFinalizer(rs, finalizer)
+	return ctrl.Result{}, r.Update(ctx, rs)
 }

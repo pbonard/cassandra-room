@@ -266,3 +266,55 @@ func TestPointInTime(t *testing.T) {
 	require.Eventually(t, func() bool { failed, _ = a2.RestoreStatus("b1"); return failed.Phase == Failed }, 5*time.Second, 10*time.Millisecond)
 	require.Contains(t, failed.Error, "does not reach")
 }
+
+// TestRestoreJobs: restores are jobs by id (two restores of one backup are
+// two downloads and imports), and names that would leave the restore's
+// directory are refused, from a request or from a manifest.
+func TestRestoreJobs(t *testing.T) {
+	ctx := context.Background()
+	data := t.TempDir()
+	write(t, data, "ks.a", "1.sst", "aaaa")
+	node := &fakeNode{dir: data}
+	store := objstore.NewMemory()
+	dataDir := t.TempDir()
+	a := &Agent{Store: store, Mgmt: node, MgmtAddr: "x", DataDir: dataDir}
+	a.StartBackup(BackupRequest{Cluster: "c1", Datacenter: "dc1", Backup: "b1", Pod: "p0"})
+	wait(t, func() (Status, bool) { return a.BackupStatus("b1") }, Succeeded)
+
+	for _, id := range []string{"r1", "r2"} {
+		a.StartRestore(RestoreRequest{ID: id, Cluster: "c1", Datacenter: "dc1", Backup: "b1", Pod: "p0"})
+		wait(t, func() (Status, bool) { return a.RestoreStatus(id) }, Downloaded)
+		require.NoError(t, a.Import(id))
+		wait(t, func() (Status, bool) { return a.RestoreStatus(id) }, Succeeded)
+	}
+	require.Equal(t, []string{"aaaa", "aaaa"}, node.imported["ks.a"], "both restores imported")
+
+	// Requests naming other directories are refused, and nothing is removed.
+	keep := filepath.Join(dataDir, "keep")
+	require.NoError(t, os.WriteFile(keep, []byte("x"), 0o644))
+	for _, req := range []RestoreRequest{
+		{Cluster: "c1", Datacenter: "dc1", Backup: "..", Pod: "p0"},
+		{ID: "..", Cluster: "c1", Datacenter: "dc1", Backup: "b1", Pod: "p0"},
+		{ID: "a/b", Cluster: "c1", Datacenter: "dc1", Backup: "b1", Pod: "p0"},
+		{ID: "r3", Cluster: "c1", Datacenter: "dc1", Backup: "b1", Pod: "../p0"},
+		{ID: "r3", Cluster: "c1", Datacenter: "dc1", Backup: "b1", Pod: "p0", Load: true, Sources: []string{".."}},
+	} {
+		st := a.StartRestore(req)
+		require.Equal(t, Failed, st.Phase, "%+v", req)
+		_, ok := a.RestoreStatus(req.JobID())
+		require.False(t, ok, "not kept: %+v", req)
+	}
+	require.FileExists(t, keep)
+	require.Equal(t, Failed, a.StartBackup(BackupRequest{Cluster: "c1", Datacenter: "dc1", Backup: "../b", Pod: "p0"}).Phase)
+
+	// So are a manifest's.
+	var m catalog.Manifest
+	require.NoError(t, catalog.GetJSON(ctx, store, catalog.ManifestKey("c1", "b1", "dc1", "p0"), &m))
+	m.Tables[0].Files[0].Name = "../../../keep"
+	require.NoError(t, catalog.PutJSON(ctx, store, catalog.ManifestKey("c1", "b1", "dc1", "p0"), &m))
+	a.StartRestore(RestoreRequest{ID: "r4", Cluster: "c1", Datacenter: "dc1", Backup: "b1", Pod: "p0"})
+	var st Status
+	require.Eventually(t, func() bool { st, _ = a.RestoreStatus("r4"); return st.Phase == Failed }, 5*time.Second, 10*time.Millisecond)
+	require.Contains(t, st.Error, "bad file")
+	require.FileExists(t, keep)
+}

@@ -39,9 +39,9 @@ func nodeRBAC(dc *v1.CassandraRoomDatacenter) (*corev1.ServiceAccount, *rbacv1.R
 
 func servicePorts(dc *v1.CassandraRoomDatacenter) []corev1.ServicePort {
 	return []corev1.ServicePort{
-		{Name: "native", Port: names.NativePort, TargetPort: intstr.FromInt32(names.NativePort)},
-		{Name: "internode", Port: names.InternodePort, TargetPort: intstr.FromInt32(names.InternodePort)},
-		{Name: "management", Port: names.MgmtPort(dc), TargetPort: intstr.FromInt32(names.MgmtPort(dc))},
+		{Name: "native", Port: names.NativePort, TargetPort: intstr.FromInt32(names.NativePort), Protocol: corev1.ProtocolTCP},
+		{Name: "internode", Port: names.InternodePort, TargetPort: intstr.FromInt32(names.InternodePort), Protocol: corev1.ProtocolTCP},
+		{Name: "management", Port: names.MgmtPort(dc), TargetPort: intstr.FromInt32(names.MgmtPort(dc)), Protocol: corev1.ProtocolTCP},
 	}
 }
 
@@ -55,20 +55,20 @@ func headlessService(dc *v1.CassandraRoomDatacenter) *corev1.Service {
 func clientService(dc *v1.CassandraRoomDatacenter) *corev1.Service {
 	return &corev1.Service{ObjectMeta: objMeta(dc, names.ClientService(dc)), Spec: corev1.ServiceSpec{
 		Selector: names.Selector(dc),
-		Ports:    []corev1.ServicePort{{Name: "native", Port: names.NativePort, TargetPort: intstr.FromInt32(names.NativePort)}}}}
+		Ports:    []corev1.ServicePort{{Name: "native", Port: names.NativePort, TargetPort: intstr.FromInt32(names.NativePort), Protocol: corev1.ProtocolTCP}}}}
 }
 
 // loadBalancerService is a pod's own address (LoadBalancer networking).
 func loadBalancerService(dc *v1.CassandraRoomDatacenter, pod string) *corev1.Service {
 	m := objMeta(dc, names.LoadBalancer(pod))
-	m.Annotations = dc.Spec.Networking.LoadBalancerAnnotations
+	m.Annotations = mergeAnnotations(nil, dc.Spec.Networking.LoadBalancerAnnotations)
 	sel := names.Selector(dc)
 	sel["statefulset.kubernetes.io/pod-name"] = pod
 	return &corev1.Service{ObjectMeta: m, Spec: corev1.ServiceSpec{
 		Type: corev1.ServiceTypeLoadBalancer, Selector: sel, PublishNotReadyAddresses: true,
 		Ports: []corev1.ServicePort{
-			{Name: "native", Port: names.NativePort, TargetPort: intstr.FromInt32(names.NativePort)},
-			{Name: "internode", Port: names.InternodePort, TargetPort: intstr.FromInt32(names.InternodePort)},
+			{Name: "native", Port: names.NativePort, TargetPort: intstr.FromInt32(names.NativePort), Protocol: corev1.ProtocolTCP},
+			{Name: "internode", Port: names.InternodePort, TargetPort: intstr.FromInt32(names.InternodePort), Protocol: corev1.ProtocolTCP},
 		}}}
 }
 
@@ -133,7 +133,9 @@ func serverArgs(dc *v1.CassandraRoomDatacenter, rack string) []string {
 	}
 	if t.Management != nil {
 		d := names.TLSDir + "/management/"
-		args = append(args, "-admin-cert="+d+"tls.crt", "-admin-key="+d+"tls.key")
+		// The operator and the backup agents present the secret's
+		// certificate; other clients (but probes and scrapers) are refused.
+		args = append(args, "-admin-cert="+d+"tls.crt", "-admin-key="+d+"tls.key", "-admin-ca="+d+"ca.crt")
 	}
 	return append(args, c.ExtraArgs...)
 }

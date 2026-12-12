@@ -37,8 +37,14 @@ type Clients struct {
 }
 
 type cached struct {
-	version string // the secret's resourceVersion
+	version string // of the ClientConfig's spec and its secret
 	c       client.Client
+}
+
+// version identifies what a client is built from: the ClientConfig (its
+// spec: the context) and its secret (the kubeconfig).
+func version(cc *v1.ClientConfig, s *corev1.Secret) string {
+	return fmt.Sprintf("%s/%d/%s/%s", cc.UID, cc.Generation, s.UID, s.ResourceVersion)
 }
 
 // Get returns the client of the cluster a ClientConfig names ("" is the
@@ -53,7 +59,7 @@ func (r *Clients) Get(ctx context.Context, name string) (client.Client, error) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if c, ok := r.cache[name]; ok && c.version == s.ResourceVersion {
+	if c, ok := r.cache[name]; ok && c.version == version(cc, s) {
 		return c.c, nil
 	}
 	rest, err := restConfig(name, cc, s)
@@ -67,7 +73,7 @@ func (r *Clients) Get(ctx context.Context, name string) (client.Client, error) {
 	if r.cache == nil {
 		r.cache = map[string]cached{}
 	}
-	r.cache[name] = cached{version: s.ResourceVersion, c: c}
+	r.cache[name] = cached{version: version(cc, s), c: c}
 	return c, nil
 }
 
@@ -96,8 +102,8 @@ func restConfig(name string, cc *v1.ClientConfig, s *corev1.Secret) (*rest.Confi
 	return rc, nil
 }
 
-// watch is a remote cluster's cache, running while its kubeconfig is the
-// same, and the registrations of the controllers watching it.
+// watch is a remote cluster's cache, running while its ClientConfig and
+// kubeconfig are the same, and the registrations of the controllers watching it.
 type watch struct {
 	version  string
 	stop     context.CancelFunc
@@ -120,7 +126,7 @@ func (r *Clients) Watch(ctx context.Context, name, id string, register func(cach
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	w, ok := r.watches[name]
-	if ok && w.version == s.ResourceVersion {
+	if ok && w.version == version(cc, s) {
 		if _, done := w.register[id]; done {
 			return nil
 		}
@@ -157,7 +163,7 @@ func (r *Clients) Watch(ctx context.Context, name, id string, register func(cach
 	if r.watches == nil {
 		r.watches = map[string]*watch{}
 	}
-	r.watches[name] = &watch{version: s.ResourceVersion, stop: stop, cache: cl.GetCache(), register: regs}
+	r.watches[name] = &watch{version: version(cc, s), stop: stop, cache: cl.GetCache(), register: regs}
 	return nil
 }
 

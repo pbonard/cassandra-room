@@ -62,7 +62,8 @@ racks. Each pod runs:
   `/api/v1/ready`), with a startup probe long enough for a bootstrap's
   streaming.
 - **backup-agent** (with backups configured, the operator's image): shares
-  the data volume.
+  the data volume. Its API (port 8090) takes names only as single path
+  segments, from requests and from manifests alike.
 
 The controller:
 
@@ -177,7 +178,12 @@ Secrets in the format cert-manager writes (`tls.crt`, `tls.key`, `ca.crt`):
 - `tls.internode`: mutually authenticated;
 - `tls.client`: the native port, optionally requiring client certificates or
   also accepting plaintext;
-- `tls.management`: the management API.
+- `tls.management`: the management API, which then requires a client
+  certificate from `ca.crt` (but for `GET /api/v1/health`, `/api/v1/ready`
+  and `/metrics`, for probes and scrapers). The operator and the backup
+  agents present the secret's certificate, and the agents' API requires it
+  too. Without it, the agents' API (port 8090) is plain HTTP, open to
+  whatever reaches the pods: restrict it with a NetworkPolicy.
 
 In a multi-cluster deployment, the control plane copies the secrets it has
 into the data centers' clusters when they are missing there.
@@ -203,6 +209,10 @@ cluster that runs it. The operator in the control plane's cluster:
   removed and the `Blocked` condition lists them. To remove a data center,
   first set its `replication` to `{"*": 0}` and wait for `Replicated`, or
   alter the keyspaces yourself.
+  Its nodes leave once the metadata service has moved off them.
+- deletes, when deleted, what it created in every Kubernetes cluster: its
+  data centers (those being removed too), its repair schedules (those
+  dropped from `repairs` go at once) and the copies of its secrets.
 
 The control plane watches the objects it creates in remote clusters (data
 centers, and the per-data-center parts of backups and restores) through a
@@ -231,7 +241,13 @@ schedule's data center; every replica of the range takes part. The scheduler:
   changes; with `once`, runs once at creation and then only when
   `runRequestedAt` changes;
 - keeps the latest runs' results (repaired, failed, mismatches, bytes
-  streamed) in the status.
+  streamed) in the status;
+- leaves out ranges with no replica in its data center (an event names the
+  keyspaces skipped: repair them from a data center they replicate to), and
+  fails the segments left when none of their replicas there has been ready
+  for `segmentTimeout`;
+- computes the next run again when `schedule` changes (so do backup
+  schedules).
 
 ## Backups and restores (S3)
 
@@ -265,8 +281,11 @@ cluster's, or `replication` (a factor per data center, e.g.
 `{east: 3}`) for a cluster whose data centers have other names. Backups
 taken before schemas were recorded create nothing: their tables must exist.
 
-The first data center then truncates the backup's tables, which gives them
-new, empty storage on every node; then, by `mode`:
+Every node first downloads its files (and, for a point in time, its commit
+log). Only once every data center's nodes have, does the first data center
+truncate the backup's tables, which gives them new, empty storage on every
+node: a restore that fails while downloading (a missing object, a commit
+log that does not reach the point in time) loses nothing. Then, by `mode`:
 
 - **Import** (the default; the cluster the backup was taken from, with the
   same data centers and pods, as Medusa requires): every node's agent

@@ -146,6 +146,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := r.replace(ctx, dc, status, nodes); err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.pruneLoadBalancers(ctx, dc, nodes, phase == v1.PhaseReady); err != nil {
+		return ctrl.Result{}, err
+	}
 	ready := readyNodes(nodes)
 	if ready > 0 && !status.SuperuserCreated && r.Roles != nil {
 		if err := r.setupSuperuser(ctx, dc, nodes); err != nil {
@@ -272,7 +275,8 @@ func (r *Reconciler) ensureCommon(ctx context.Context, dc *v1.CassandraRoomDatac
 	for _, svc := range []*corev1.Service{headlessService(dc), clientService(dc)} {
 		if err := r.apply(ctx, dc, svc, func(existing client.Object) {
 			e := existing.(*corev1.Service)
-			e.Spec.Ports, e.Spec.Selector, e.Spec.PublishNotReadyAddresses = svc.Spec.Ports, svc.Spec.Selector, svc.Spec.PublishNotReadyAddresses
+			e.Spec.Ports = mergePorts(e.Spec.Ports, svc.Spec.Ports)
+			e.Spec.Selector, e.Spec.PublishNotReadyAddresses = svc.Spec.Selector, svc.Spec.PublishNotReadyAddresses
 		}); err != nil {
 			return err
 		}
@@ -372,6 +376,10 @@ func nodeStates(nodes []*node, prev []v1.NodeState) []v1.NodeState {
 		known[s.Pod] = s
 	}
 	var out []v1.NodeState
+	present := map[string]bool{}
+	for _, n := range nodes {
+		present[n.pod.Name] = true
+	}
 	for _, n := range nodes {
 		s := v1.NodeState{Pod: n.pod.Name, Rack: n.rack, Ready: n.ready}
 		if p, ok := known[n.pod.Name]; ok { // keep what a node no longer answering said
@@ -381,6 +389,14 @@ func nodeStates(nodes []*node, prev []v1.NodeState) []v1.NodeState {
 			s.HostID, s.Address, s.Status = n.info.HostID, n.info.Address, n.info.Status
 		}
 		out = append(out, s)
+	}
+	// A node in the ring whose pod is missing (evicted, being recreated)
+	// is kept: it still owns its ranges, and its volume its data.
+	for _, s := range prev {
+		if !present[s.Pod] && s.HostID != "" && s.Status != "LEFT" {
+			s.Ready = false
+			out = append(out, s)
+		}
 	}
 	return out
 }
@@ -495,13 +511,118 @@ func (r *Reconciler) ensureLoadBalancers(ctx context.Context, dc *v1.CassandraRo
 			svc := loadBalancerService(dc, names.Pod(dc, rack.Name, o))
 			if err := r.apply(ctx, dc, svc, func(existing client.Object) {
 				e := existing.(*corev1.Service)
-				e.Spec.Ports, e.Spec.Selector, e.Annotations = svc.Spec.Ports, svc.Spec.Selector, svc.Annotations
+				e.Spec.Ports = mergePorts(e.Spec.Ports, svc.Spec.Ports)
+				e.Spec.Selector = svc.Spec.Selector
+				e.Annotations = mergeAnnotations(e.Annotations, dc.Spec.Networking.LoadBalancerAnnotations)
 			}); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// pruneLoadBalancers deletes the pods' LoadBalancer Services no pod
+// needs: those of pods gone (scaled down), and all of them once the data
+// center no longer uses LoadBalancer networking and is rolled out.
+func (r *Reconciler) pruneLoadBalancers(ctx context.Context, dc *v1.CassandraRoomDatacenter, nodes []*node, rolledOut bool) error {
+	svcs := &corev1.ServiceList{}
+	if err := r.List(ctx, svcs, client.InNamespace(dc.Namespace), client.MatchingLabels(names.Selector(dc))); err != nil {
+		return err
+	}
+	pods := map[string]bool{}
+	for _, n := range nodes {
+		pods[n.pod.Name] = true
+	}
+	lb := dc.Spec.Networking.Mode == v1.NetworkingLoadBalancer
+	for i := range svcs.Items {
+		s := &svcs.Items[i]
+		pod, ok := strings.CutSuffix(s.Name, "-lb")
+		if !ok || s.Spec.Type != corev1.ServiceTypeLoadBalancer || !metav1.IsControlledBy(s, dc) {
+			continue
+		}
+		if lb && pods[pod] || !lb && !rolledOut {
+			continue
+		}
+		if lb && r.wanted(dc, pod) {
+			continue // its pod is being created
+		}
+		if err := r.Delete(ctx, s); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		r.Recorder.Eventf(dc, corev1.EventTypeNormal, "LoadBalancerRemoved", "removed %s", s.Name)
+	}
+	return nil
+}
+
+// wanted reports whether a pod is one of the data center's spec.size.
+func (r *Reconciler) wanted(dc *v1.CassandraRoomDatacenter, pod string) bool {
+	racks := names.Racks(dc)
+	sizes := names.RackSizes(dc.Spec.Size, len(racks))
+	for i, rack := range racks {
+		for o := 0; o < int(sizes[i]); o++ {
+			if names.Pod(dc, rack.Name, o) == pod {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// mergePorts is want with what the API server filled in the existing
+// ports (allocated node ports, the default protocol), matched by name:
+// copying want as is would reset them on every update.
+func mergePorts(existing, want []corev1.ServicePort) []corev1.ServicePort {
+	out := make([]corev1.ServicePort, len(want))
+	for i, p := range want {
+		for _, e := range existing {
+			if e.Name != p.Name {
+				continue
+			}
+			if p.NodePort == 0 {
+				p.NodePort = e.NodePort
+			}
+			if p.Protocol == "" {
+				p.Protocol = e.Protocol
+			}
+			if p.AppProtocol == nil {
+				p.AppProtocol = e.AppProtocol
+			}
+		}
+		if p.Protocol == "" {
+			p.Protocol = corev1.ProtocolTCP
+		}
+		out[i] = p
+	}
+	return out
+}
+
+// managedAnnotations lists the annotations the operator set on a
+// Service, so that it removes them when they are no longer asked for and
+// leaves alone those of others (cloud load balancer controllers).
+const managedAnnotations = names.Group + "/managed-annotations"
+
+func mergeAnnotations(existing, want map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range existing {
+		out[k] = v
+	}
+	for _, k := range strings.Split(existing[managedAnnotations], ",") {
+		if _, ok := want[k]; !ok && k != "" {
+			delete(out, k)
+		}
+	}
+	keys := make([]string, 0, len(want))
+	for k, v := range want {
+		out[k] = v
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	delete(out, managedAnnotations)
+	if len(keys) > 0 {
+		out[managedAnnotations] = strings.Join(keys, ",")
+	}
+	return out
 }
 
 // reconcileRacks scales and updates the racks' StatefulSets: one node joins
@@ -681,17 +802,28 @@ func (r *Reconciler) scaleDown(ctx context.Context, dc *v1.CassandraRoomDatacent
 			n = x
 		}
 	}
+	// Whether the node may own data: it joined the ring (as the status
+	// recorded) and did not leave.
+	joined := n != nil && n.info != nil && n.info.Status != "LEFT"
+	for _, s := range dc.Status.Nodes {
+		if s.Pod == pod && s.HostID != "" && s.Status != "LEFT" && (n == nil || n.info == nil) {
+			joined = true
+		}
+	}
 	switch {
-	case n == nil || n.info != nil && n.info.Status == "LEFT":
-		// Gone from the ring (or never started): remove the pod and volume.
+	case !joined:
+		// Gone from the ring (or never joined it): remove the pod and
+		// volume. A node that joined is never removed without leaving,
+		// even if its pod is missing for a while (the StatefulSet
+		// recreates it).
 		pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: dc.Namespace, Name: names.PVC(pod)}}
 		if err := r.Delete(ctx, pvc); err != nil && !apierrors.IsNotFound(err) {
 			return -1, err
 		}
 		r.Recorder.Eventf(dc, corev1.EventTypeNormal, "NodeRemoved", "%s left the ring; removing its pod and volume", pod)
 		return rack, nil
-	case n.info == nil:
-		return -1, nil // not answering: wait
+	case n == nil || n.info == nil:
+		return -1, nil // missing or not answering: wait
 	case n.info.Status == "NORMAL" && allReady:
 		var total int32
 		for _, c := range current {
@@ -752,7 +884,19 @@ func (r *Reconciler) replacements(ctx context.Context, dc *v1.CassandraRoomDatac
 
 // replace recreates the pods of nodes to replace with empty volumes; their
 // node-init then starts them replacing the dead node.
+//
+// The old claim is protected (kubernetes.io/pvc-protection) until its pod
+// is gone, and the StatefulSet recreates the pod as soon as it is: the new
+// pod can then hold the old claim, terminating, or find none (a
+// StatefulSet creates claims only with pods). So until a claim other than
+// the old one (its UID is recorded) is there, a pod that is not
+// terminating is deleted again.
 func (r *Reconciler) replace(ctx context.Context, dc *v1.CassandraRoomDatacenter, status *v1.CassandraRoomDatacenterStatus, nodes []*node) error {
+	for pod := range status.ReplacedVolumes {
+		if h, ok := status.ReplacedNodes[pod]; !ok || strings.HasPrefix(h, "done:") {
+			delete(status.ReplacedVolumes, pod)
+		}
+	}
 	for pod, host := range status.ReplacedNodes {
 		if strings.HasPrefix(host, "done:") {
 			continue
@@ -763,21 +907,42 @@ func (r *Reconciler) replace(ctx context.Context, dc *v1.CassandraRoomDatacenter
 				n = x
 			}
 		}
-		if n == nil || n.info != nil && n.info.HostID != host || !n.pod.DeletionTimestamp.IsZero() {
-			continue // recreated already (or being)
+		pvc := &corev1.PersistentVolumeClaim{}
+		err := r.Get(ctx, types.NamespacedName{Namespace: dc.Namespace, Name: names.PVC(pod)}, pvc)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
 		}
-		if n.info != nil && n.ready {
-			continue // the node is alive after all
+		exists := err == nil
+		old, started := status.ReplacedVolumes[pod]
+		if !started {
+			if n == nil || !n.pod.DeletionTimestamp.IsZero() || n.info != nil && (n.ready || n.info.HostID != host) {
+				continue // not there yet, or alive after all, or another node
+			}
+			if !exists {
+				continue // no volume yet: wait for the StatefulSet's
+			}
+			if status.ReplacedVolumes == nil {
+				status.ReplacedVolumes = map[string]string{}
+			}
+			status.ReplacedVolumes[pod] = string(pvc.UID)
+			old = string(pvc.UID)
+			r.Recorder.Eventf(dc, corev1.EventTypeNormal, "ReplacingNode", "recreating %s with an empty volume to replace node %s", pod, host)
+		}
+		oldClaim := exists && (string(pvc.UID) == old || !pvc.DeletionTimestamp.IsZero())
+		if !oldClaim && exists {
+			continue // a new, empty volume: the pod starts on it
 		}
 		// The replacement must start empty: the volume goes with the pod.
-		pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: dc.Namespace, Name: names.PVC(pod)}}
-		if err := r.Delete(ctx, pvc); err != nil && !apierrors.IsNotFound(err) {
-			return err
+		if oldClaim && pvc.DeletionTimestamp.IsZero() {
+			if err := r.Delete(ctx, pvc, client.Preconditions{UID: &pvc.UID}); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+				return err
+			}
 		}
-		if err := r.Delete(ctx, n.pod); err != nil && !apierrors.IsNotFound(err) {
-			return err
+		if n != nil && n.pod.DeletionTimestamp.IsZero() {
+			if err := r.Delete(ctx, n.pod); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
 		}
-		r.Recorder.Eventf(dc, corev1.EventTypeNormal, "ReplacingNode", "recreating %s to replace node %s", pod, host)
 	}
 	return nil
 }
