@@ -10,4 +10,6 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/cassandra-migratio
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/cassandra-migration-tool /usr/local/bin/cassandra-migration-tool
+# numeric, so Kubernetes can check runAsNonRoot (the base image names the user nonroot)
+USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/cassandra-migration-tool"]

@@ -1,6 +1,7 @@
 # CI.
 #
-# kind-e2e: builds the server's and the operator's images and runs the
+# kind-e2e: builds the server's, the operator's and the migration tool's
+#   images (the last only to check it builds) and runs the
 #   end-to-end test on kind (operator/hack/kind/e2e.sh): a data center of
 #   three nodes, writes over CQL, scale up and down, a backup to Garage (S3)
 #   and a restore. Every pull request and push.
@@ -56,6 +57,18 @@ jobs:
         load: true
         cache-from: type=gha,scope=operator
         cache-to: type=gha,mode=max,scope=operator
+
+    # Not used by the end-to-end test: built so a pull request that breaks
+    # the migration tool or its image fails here, not in publish after the
+    # merge. Shares its cache with publish.
+    - name: Build the migration tool's image
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        file: cmd/cassandra-migration-tool/Dockerfile
+        push: false
+        cache-from: type=gha,scope=migration-tool
+        cache-to: type=gha,mode=max,scope=migration-tool
 
     # kubectl and helm come with the runner's image.
     - name: Install kind
