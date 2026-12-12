@@ -1,0 +1,53 @@
+# A backup now, a nightly schedule keeping a week, and restores: as it was,
+# to a point in time, and into another cluster of another size.
+apiVersion: cassandraroom.pbonard.github.io/v1alpha1
+kind: CassandraRoomBackup
+metadata:
+  name: before-migration
+spec:
+  cluster: prod
+---
+apiVersion: cassandraroom.pbonard.github.io/v1alpha1
+kind: CassandraRoomBackupSchedule
+metadata:
+  name: nightly
+spec:
+  cluster: prod
+  schedule: "30 1 * * *"
+  keep: 7
+---
+apiVersion: cassandraroom.pbonard.github.io/v1alpha1
+kind: CassandraRoomRestore
+metadata:
+  name: restore-before-migration
+spec:
+  cluster: prod
+  backup: before-migration
+  keyspaces: [app]
+---
+# The cluster as it was at 14:05 (needs backup.commitLogArchive).
+apiVersion: cassandraroom.pbonard.github.io/v1alpha1
+kind: CassandraRoomRestore
+metadata:
+  name: restore-to-1405
+spec:
+  cluster: prod
+  backup: before-migration
+  pointInTime: "2026-11-25T14:05:00Z"
+---
+# prod's backup into staging (any number of nodes): staging's first data
+# center creates the backup's keyspaces and tables it lacks, replicated
+# three times in its data center "staging-dc1", then loads the data to the
+# replicas.
+apiVersion: cassandraroom.pbonard.github.io/v1alpha1
+kind: CassandraRoomRestore
+metadata:
+  name: prod-into-staging
+spec:
+  cluster: staging
+  mode: Load
+  sourceCluster: prod
+  backup: before-migration
+  consistency: LOCAL_QUORUM
+  replication:
+    staging-dc1: 3
