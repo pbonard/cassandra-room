@@ -190,3 +190,70 @@ func TestVolumeExpansion(t *testing.T) {
 	require.True(t, apierrors.IsInvalid(err), "%v", err)
 	require.Contains(t, err.Error(), "storage size cannot shrink")
 }
+
+// TestServices: reconciling Services keeps what the API server and other
+// controllers set on them (node ports, cloud annotations), changes only
+// the annotations the data center asks for, and removes the load
+// balancers of nodes gone.
+func TestServices(t *testing.T) {
+	env, s := testenv.StartEnv(t)
+	f := testenv.NewFakeCluster()
+	c := testenv.StartManager(t, env, s, f)
+	ctx := context.Background()
+	ns := "services"
+	testenv.Namespace(t, c, ns)
+	require.NoError(t, c.Create(ctx, &v1.CassandraRoomDatacenter{ObjectMeta: metav1.ObjectMeta{Name: "dc1", Namespace: ns},
+		Spec: v1.CassandraRoomDatacenterSpec{ClusterName: "c1", Image: "x", Size: 2,
+			Networking: v1.NetworkingSpec{Mode: v1.NetworkingLoadBalancer, LoadBalancerAnnotations: map[string]string{"a": "1"}}}}))
+	require.Eventually(t, func() bool {
+		d := get(t, c, ns, "dc1", &v1.CassandraRoomDatacenter{})
+		return d.Status.Phase == v1.PhaseReady && d.Status.ReadyNodes == 2
+	}, 30*time.Second, 50*time.Millisecond)
+	lb := get(t, c, ns, "c1-dc1-rack1-1-lb", &corev1.Service{})
+	require.NotZero(t, lb.Spec.Ports[0].NodePort, "allocated by the API server")
+	require.Equal(t, "1", lb.Annotations["a"])
+	// A cloud controller's annotation.
+	lb.Annotations["cloud"] = "x"
+	require.NoError(t, c.Update(ctx, lb))
+	lb = get(t, c, ns, "c1-dc1-rack1-1-lb", &corev1.Service{})
+	clientSvc := get(t, c, ns, "c1-dc1-service", &corev1.Service{})
+
+	// Reconciles change nothing.
+	for i := range 3 {
+		update(t, c, ns, "dc1", func(d *v1.CassandraRoomDatacenter) {
+			if d.Annotations == nil {
+				d.Annotations = map[string]string{}
+			}
+			d.Annotations["poke"] = fmt.Sprint(i)
+		})
+		time.Sleep(500 * time.Millisecond)
+	}
+	require.Equal(t, lb.ResourceVersion, get(t, c, ns, "c1-dc1-rack1-1-lb", &corev1.Service{}).ResourceVersion)
+	require.Equal(t, clientSvc.ResourceVersion, get(t, c, ns, "c1-dc1-service", &corev1.Service{}).ResourceVersion)
+
+	// The data center's annotations change; the cloud's stays.
+	update(t, c, ns, "dc1", func(d *v1.CassandraRoomDatacenter) {
+		d.Spec.Networking.LoadBalancerAnnotations = map[string]string{"b": "2"}
+	})
+	require.Eventually(t, func() bool {
+		a := get(t, c, ns, "c1-dc1-rack1-1-lb", &corev1.Service{}).Annotations
+		_, hasA := a["a"]
+		return a["b"] == "2" && !hasA && a["cloud"] == "x"
+	}, 10*time.Second, 50*time.Millisecond)
+	require.Equal(t, lb.Spec.Ports[0].NodePort, get(t, c, ns, "c1-dc1-rack1-1-lb", &corev1.Service{}).Spec.Ports[0].NodePort)
+
+	// Scaled down: the node's load balancer goes with it.
+	update(t, c, ns, "dc1", func(d *v1.CassandraRoomDatacenter) { d.Spec.Size = 1 })
+	require.Eventually(t, func() bool {
+		err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: "c1-dc1-rack1-1-lb"}, &corev1.Service{})
+		return apierrors.IsNotFound(err)
+	}, 30*time.Second, 50*time.Millisecond)
+	get(t, c, ns, "c1-dc1-rack1-0-lb", &corev1.Service{})
+
+	// Another networking mode: the load balancers go once rolled out.
+	update(t, c, ns, "dc1", func(d *v1.CassandraRoomDatacenter) { d.Spec.Networking.Mode = v1.NetworkingPodIP })
+	require.Eventually(t, func() bool {
+		err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: "c1-dc1-rack1-0-lb"}, &corev1.Service{})
+		return apierrors.IsNotFound(err)
+	}, 30*time.Second, 50*time.Millisecond)
+}

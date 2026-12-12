@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"net/http"
@@ -87,9 +88,7 @@ func runManager(args []string) error {
 	}
 	mopts := ctrl.Options{Scheme: scheme, Metrics: metricsserver.Options{BindAddress: *metricsAddr},
 		HealthProbeBindAddress: *probeAddr, LeaderElection: *leaderElect, LeaderElectionID: "cassandra-room-operator.pbonard.github.io"}
-	if *watchNamespace != "" {
-		mopts.Cache = cache.Options{DefaultNamespaces: map[string]cache.Config{*watchNamespace: {}}}
-	}
+	mopts.Cache = cacheOptions(*watchNamespace, *clientConfigNs, *controlPlane)
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), mopts)
 	if err != nil {
 		return err
@@ -101,7 +100,7 @@ func runManager(args []string) error {
 	var reconcilers []setup
 	if *dataPlane {
 		common := backup.Common{Client: c, Scheme: scheme, Recorder: mgr.GetEventRecorderFor("backup"),
-			Agents: &agent.HTTPClient{}, Store: storeFor(c), Roles: roles}
+			Agents: dc.AgentClients(c), Store: storeFor(c), Roles: roles}
 		reconcilers = append(reconcilers,
 			&dc.Reconciler{Client: c, Scheme: scheme, Recorder: mgr.GetEventRecorderFor("datacenter"), Mgmt: mgmtFor, Roles: roles, AgentImage: *agentImage},
 			&repair.Reconciler{Client: c, Scheme: scheme, Recorder: mgr.GetEventRecorderFor("repair"), Mgmt: mgmtFor},
@@ -129,6 +128,24 @@ func runManager(args []string) error {
 		return err
 	}
 	return mgr.Start(ctrl.SetupSignalHandler())
+}
+
+// cacheOptions watches a namespace (or all). The control plane reads the
+// ClientConfigs and their kubeconfig secrets through the cache too: their
+// namespace is watched as well, for those only.
+func cacheOptions(watchNamespace, clientConfigNs string, controlPlane bool) cache.Options {
+	if watchNamespace == "" {
+		return cache.Options{}
+	}
+	o := cache.Options{DefaultNamespaces: map[string]cache.Config{watchNamespace: {}}}
+	if controlPlane && clientConfigNs != "" && clientConfigNs != watchNamespace {
+		both := map[string]cache.Config{watchNamespace: {}, clientConfigNs: {}}
+		o.ByObject = map[client.Object]cache.ByObject{
+			&v1.ClientConfig{}: {Namespaces: both},
+			&corev1.Secret{}:   {Namespaces: both},
+		}
+	}
+	return o
 }
 
 // storeFor opens a data center's object store, with the credentials of its
@@ -197,13 +214,24 @@ func runAgent(args []string) error {
 		return err
 	}
 	cl := mgmt.Client(mgmt.New(nil))
+	var serverTLS *tls.Config
 	if *managementTLS != "" {
-		read := func(name string) []byte { b, _ := os.ReadFile(filepath.Join(*managementTLS, name)); return b }
-		cfg, err := dc.TLSFromPEM(read("ca.crt"), read("tls.crt"), read("tls.key"))
+		var pem [3][]byte
+		for i, name := range []string{"ca.crt", "tls.crt", "tls.key"} {
+			if pem[i], err = os.ReadFile(filepath.Join(*managementTLS, name)); err != nil {
+				return fmt.Errorf("management TLS: %w", err)
+			}
+		}
+		cfg, err := dc.TLSFromPEM(pem[0], pem[1], pem[2])
 		if err != nil {
 			return err
 		}
 		cl = mgmt.New(cfg)
+		// The agent's API is the management API's peer: the same
+		// certificate, and clients must present one from its CA.
+		if serverTLS, err = agent.ServerTLS(pem[0], pem[1], pem[2]); err != nil {
+			return err
+		}
 	}
 	a := &agent.Agent{Store: store, Mgmt: cl, MgmtAddr: *management, DataDir: *dataDir, Concurrency: *concurrency,
 		Cluster: *cluster, Datacenter: *datacenter, Pod: *pod}
@@ -213,14 +241,19 @@ func runAgent(args []string) error {
 		}
 		go a.ArchiveCommitLogEvery(ctx, *commitLogEvery)
 	}
-	srv := &http.Server{Addr: *listen, Handler: a.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: *listen, Handler: a.Handler(), ReadHeaderTimeout: 10 * time.Second, TLSConfig: serverTLS}
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(sctx)
 	}()
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if serverTLS != nil {
+		err = srv.ListenAndServeTLS("", "")
+	} else {
+		err = srv.ListenAndServe()
+	}
+	if err != nil && err != http.ErrServerClosed {
 		return err
 	}
 	return nil

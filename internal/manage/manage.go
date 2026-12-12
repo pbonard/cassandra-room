@@ -339,3 +339,19 @@ func splitList(s string) []string {
 	}
 	return out
 }
+
+// RequireClientCert answers 401 to requests without a verified client
+// certificate, except the probes and metrics (GET /api/v1/health,
+// /api/v1/ready, /metrics): kubelets and scrapers cannot present one. The
+// TLS configuration verifies a certificate if given
+// (tls.VerifyClientCertIfGiven); this requires it.
+func RequireClientCert(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		open := r.Method == http.MethodGet && (r.URL.Path == "/api/v1/health" || r.URL.Path == "/api/v1/ready" || r.URL.Path == "/metrics")
+		if !open && (r.TLS == nil || len(r.TLS.VerifiedChains) == 0) {
+			writeError(w, http.StatusUnauthorized, errors.New("a client certificate is required"))
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}

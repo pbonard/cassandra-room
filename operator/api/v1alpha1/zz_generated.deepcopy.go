@@ -497,6 +497,13 @@ func (in *CassandraRoomDatacenterStatus) DeepCopyInto(out *CassandraRoomDatacent
 			(*out)[key] = val
 		}
 	}
+	if in.ReplacedVolumes != nil {
+		in, out := &in.ReplacedVolumes, &out.ReplacedVolumes
+		*out = make(map[string]string, len(*in))
+		for key, val := range *in {
+			(*out)[key] = val
+		}
+	}
 	if in.Replication != nil {
 		in, out := &in.Replication, &out.Replication
 		*out = make(map[string]int32, len(*in))

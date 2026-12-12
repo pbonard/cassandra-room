@@ -59,8 +59,9 @@ spec:
               datacenter:
                 type: string
               import:
-                description: Import starts the nodes' imports (once the tables are
-                  truncated).
+                description: |-
+                  Import starts the nodes' imports (once the tables are truncated, if
+                  this data center truncates them).
                 type: boolean
               keyspaces:
                 description: 'Keyspaces to restore (default: every keyspace of the
@@ -105,8 +106,9 @@ spec:
                 type: string
               truncate:
                 description: |-
-                  Truncate makes this data center truncate the tables first (for the
-                  whole cluster: one data center does it).
+                  Truncate makes this data center truncate the tables, once its nodes
+                  downloaded their files, before they import (for the whole cluster:
+                  one data center does it, once every data center downloaded).
                 type: boolean
             required:
             - backup
@@ -120,6 +122,11 @@ spec:
           status:
             description: DatacenterRestoreStatus is a data center restore's state.
             properties:
+              downloaded:
+                description: |-
+                  Downloaded is set once every node downloaded its files (and commit
+                  log): nothing is truncated before every data center's are.
+                type: boolean
               finishedAt:
                 format: date-time
                 type: string

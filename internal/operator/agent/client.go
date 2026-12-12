@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,12 +22,26 @@ type Client interface {
 	StartBackup(ctx context.Context, addr string, req BackupRequest) (Status, error)
 	BackupStatus(ctx context.Context, addr, backup string) (Status, error)
 	StartRestore(ctx context.Context, addr string, req RestoreRequest) (Status, error)
-	RestoreStatus(ctx context.Context, addr, backup string) (Status, error)
-	Import(ctx context.Context, addr, backup string) error
+	// RestoreStatus and Import take the restore's job id
+	// (RestoreRequest.JobID).
+	RestoreStatus(ctx context.Context, addr, id string) (Status, error)
+	Import(ctx context.Context, addr, id string) error
 }
 
-// HTTPClient is the Client over HTTP.
-type HTTPClient struct{ HTTP *http.Client }
+// HTTPClient is the Client over HTTP, or HTTPS with TLS (the
+// management API's certificate, which the agents require then).
+type HTTPClient struct {
+	HTTP *http.Client
+	TLS  *tls.Config
+}
+
+// New returns a client: over HTTPS presenting tlsConfig's certificate,
+// or HTTP if it is nil.
+func New(tlsConfig *tls.Config) *HTTPClient {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = tlsConfig
+	return &HTTPClient{HTTP: &http.Client{Transport: tr}, TLS: tlsConfig}
+}
 
 func (c *HTTPClient) do(ctx context.Context, method, addr, path string, body, out any) error {
 	var r io.Reader
@@ -39,7 +54,11 @@ func (c *HTTPClient) do(ctx context.Context, method, addr, path string, body, ou
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, method, "http://"+addr+path, r)
+	scheme := "http"
+	if c.TLS != nil {
+		scheme = "https"
+	}
+	req, err := http.NewRequestWithContext(ctx, method, scheme+"://"+addr+path, r)
 	if err != nil {
 		return err
 	}
@@ -82,13 +101,13 @@ func (c *HTTPClient) StartRestore(ctx context.Context, addr string, req RestoreR
 	return
 }
 
-func (c *HTTPClient) RestoreStatus(ctx context.Context, addr, backup string) (st Status, err error) {
-	err = c.do(ctx, "GET", addr, "/v1/restores/"+url.PathEscape(backup), nil, &st)
+func (c *HTTPClient) RestoreStatus(ctx context.Context, addr, id string) (st Status, err error) {
+	err = c.do(ctx, "GET", addr, "/v1/restores/"+url.PathEscape(id), nil, &st)
 	return
 }
 
-func (c *HTTPClient) Import(ctx context.Context, addr, backup string) error {
-	return c.do(ctx, "POST", addr, "/v1/restores/"+url.PathEscape(backup)+"/import", nil, nil)
+func (c *HTTPClient) Import(ctx context.Context, addr, id string) error {
+	return c.do(ctx, "POST", addr, "/v1/restores/"+url.PathEscape(id)+"/import", nil, nil)
 }
 
 // Local is a Client of agents in this process, by address (tests).
@@ -145,22 +164,22 @@ func (l *Local) StartRestore(ctx context.Context, addr string, req RestoreReques
 	return a.StartRestore(req), nil
 }
 
-func (l *Local) RestoreStatus(ctx context.Context, addr, backup string) (Status, error) {
+func (l *Local) RestoreStatus(ctx context.Context, addr, id string) (Status, error) {
 	a, err := l.get(addr)
 	if err != nil {
 		return Status{}, err
 	}
-	st, ok := a.RestoreStatus(backup)
+	st, ok := a.RestoreStatus(id)
 	if !ok {
 		return Status{}, ErrNoJob
 	}
 	return st, nil
 }
 
-func (l *Local) Import(ctx context.Context, addr, backup string) error {
+func (l *Local) Import(ctx context.Context, addr, id string) error {
 	a, err := l.get(addr)
 	if err != nil {
 		return err
 	}
-	return a.Import(backup)
+	return a.Import(id)
 }

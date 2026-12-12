@@ -12,6 +12,7 @@ import (
 	goruntime "runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -67,6 +68,7 @@ type fakeNode struct {
 	dead     bool // does not answer
 	joinedAt time.Time
 	leaving  time.Time
+	silent   time.Time // does not answer until then (starting)
 }
 
 // FakeCluster is the fake kubelets and nodes.
@@ -84,6 +86,44 @@ type FakeCluster struct {
 	snapshots map[string][]mgmt.SnapshotTable
 	imports   []string
 	roles     *fakeRoles
+	// Kubernetes' volume protection (see ProtectVolumes), and how long new
+	// nodes take to answer.
+	protect   bool
+	silentFor time.Duration
+	absent    map[string]bool     // pods not recreated (evicted, unschedulable)
+	replicas  map[string][]string // a keyspace's replicas, if not every node
+}
+
+// SetReplicas makes a keyspace's ranges replicated on these addresses
+// (nil: every node).
+func (f *FakeCluster) SetReplicas(keyspace string, addrs []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.replicas == nil {
+		f.replicas = map[string][]string{}
+	}
+	f.replicas[keyspace] = addrs
+}
+
+// Absent deletes a pod and does not recreate it, until called with false.
+func (f *FakeCluster) Absent(pod string, absent bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.absent == nil {
+		f.absent = map[string]bool{}
+	}
+	f.absent[pod] = absent
+}
+
+// ProtectVolumes plays Kubernetes' volume protection: a claim being
+// deleted stays while a scheduled pod uses it, and a pod created while its
+// claim is being deleted is not scheduled (it stays pending, without an
+// address, and gets no claim when that one is gone). New nodes then take
+// silentFor to answer.
+func (f *FakeCluster) ProtectVolumes(on bool, silentFor time.Duration) {
+	f.mu.Lock()
+	f.protect, f.silentFor = on, silentFor
+	f.mu.Unlock()
 }
 
 func NewFakeCluster() *FakeCluster {
@@ -96,7 +136,7 @@ func (f *FakeCluster) node(addr string) (*fakeNode, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	n := f.nodes[addr]
-	if n == nil || n.dead {
+	if n == nil || n.dead || time.Now().Before(n.silent) {
 		return nil, fmt.Errorf("dial %s: connection refused", addr)
 	}
 	f.advanceLocked(n)
@@ -160,6 +200,10 @@ func (f *FakeCluster) Ring(ctx context.Context, addr, keyspace string) ([]mgmt.R
 		}
 	}
 	slices.Sort(addrs)
+	replicas := slices.Clone(addrs)
+	if r, ok := f.replicas[keyspace]; ok {
+		replicas = r
+	}
 	// One range per node, evenly spaced, replicated on every node.
 	var out []mgmt.Range
 	step := uint64(1<<63) / uint64(max(len(addrs), 1)) * 2
@@ -169,7 +213,7 @@ func (f *FakeCluster) Ring(ctx context.Context, addr, keyspace string) ([]mgmt.R
 		if i == len(addrs)-1 {
 			end = -1 << 63
 		}
-		out = append(out, mgmt.Range{Start: start, End: end, Replicas: slices.Clone(addrs)})
+		out = append(out, mgmt.Range{Start: start, End: end, Replicas: slices.Clone(replicas)})
 		start = end
 	}
 	return out, nil
@@ -326,6 +370,15 @@ func (f *FakeCluster) step(ctx context.Context, c client.Client) {
 				_ = c.Delete(ctx, pod, client.GracePeriodSeconds(0))
 				continue
 			}
+			f.mu.Lock()
+			absent := f.absent[name]
+			f.mu.Unlock()
+			if absent {
+				if exists {
+					_ = c.Delete(ctx, pod, client.GracePeriodSeconds(0))
+				}
+				continue
+			}
 			if !exists {
 				f.createPod(ctx, c, s, name)
 				continue
@@ -353,11 +406,27 @@ func (f *FakeCluster) step(ctx context.Context, c client.Client) {
 			_ = c.Status().Update(ctx, s)
 		}
 	}
-	// PVCs whose pod was deleted with them are gone with the pod.
+	// PVCs whose pod was deleted with them are gone with the pod (with
+	// volume protection, once no scheduled pod uses them).
+	f.mu.Lock()
+	protect := f.protect
+	f.mu.Unlock()
 	pvcs := &corev1.PersistentVolumeClaimList{}
 	if err := c.List(ctx, pvcs); err == nil {
 		for i := range pvcs.Items {
 			p := &pvcs.Items[i]
+			if protect && p.DeletionTimestamp.IsZero() && len(p.Finalizers) == 0 {
+				p.Finalizers = []string{"kubernetes.io/pvc-protection"}
+				_ = c.Update(ctx, p)
+				continue
+			}
+			if protect && !p.DeletionTimestamp.IsZero() {
+				pod := &corev1.Pod{}
+				name := strings.TrimPrefix(p.Name, names.DataVolume+"-")
+				if c.Get(ctx, types.NamespacedName{Namespace: p.Namespace, Name: name}, pod) == nil && pod.DeletionTimestamp.IsZero() && f.scheduled(name) {
+					continue
+				}
+			}
 			if !p.DeletionTimestamp.IsZero() {
 				p.Finalizers = nil
 				_ = c.Update(ctx, p)
@@ -366,7 +435,34 @@ func (f *FakeCluster) step(ctx context.Context, c client.Client) {
 	}
 }
 
+// scheduled reports whether a pod was given a node (an address).
+func (f *FakeCluster) scheduled(pod string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.podIPs[pod] != ""
+}
+
 func (f *FakeCluster) createPod(ctx context.Context, c client.Client, s *appsv1.StatefulSet, name string) {
+	f.mu.Lock()
+	protect := f.protect
+	f.mu.Unlock()
+	if protect {
+		claim := &corev1.PersistentVolumeClaim{}
+		err := c.Get(ctx, types.NamespacedName{Namespace: s.Namespace, Name: names.PVC(name)}, claim)
+		if err == nil && !claim.DeletionTimestamp.IsZero() {
+			// Not schedulable: pending, without a node or an address.
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: s.Namespace, Labels: s.Spec.Template.Labels,
+				Annotations: s.Spec.Template.Annotations}, Spec: s.Spec.Template.Spec}
+			if err := c.Create(ctx, pod); err == nil {
+				f.mu.Lock()
+				delete(f.nodes, f.byPod[name])
+				delete(f.byPod, name)
+				delete(f.podIPs, name)
+				f.mu.Unlock()
+			}
+			return
+		}
+	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: s.Namespace, Labels: s.Spec.Template.Labels,
 		Annotations: s.Spec.Template.Annotations}, Spec: s.Spec.Template.Spec}
 	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: names.DataVolume, VolumeSource: corev1.VolumeSource{
@@ -379,6 +475,9 @@ func (f *FakeCluster) createPod(ctx context.Context, c client.Client, s *appsv1.
 	}
 	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: names.PVC(name), Namespace: s.Namespace,
 		Labels: s.Spec.Template.Labels}, Spec: s.Spec.VolumeClaimTemplates[0].Spec}
+	if protect {
+		pvc.Finalizers = []string{"kubernetes.io/pvc-protection"}
+	}
 	newVolume := true
 	if err := c.Create(ctx, pvc); apierrors.IsAlreadyExists(err) {
 		newVolume = false
@@ -406,7 +505,7 @@ func (f *FakeCluster) createPod(ctx context.Context, c client.Client, s *appsv1.
 		}
 		delete(f.nodes, old)
 	}
-	f.nodes[addr] = &fakeNode{info: info, joinedAt: time.Now().Add(f.joinIn)}
+	f.nodes[addr] = &fakeNode{info: info, joinedAt: time.Now().Add(f.joinIn + f.silentFor), silent: time.Now().Add(f.silentFor)}
 	f.byPod[name], f.podIPs[name] = addr, ip
 }
 

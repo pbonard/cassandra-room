@@ -64,7 +64,7 @@ func main() {
 		clientTLSOptional     = flag.Bool("client-tls-optional", false, "Also accept unencrypted client connections on the same port (optional: true)")
 		adminCert             = flag.String("admin-cert", "", "PEM certificate for TLS on the management API (with -admin-key)")
 		adminKey              = flag.String("admin-key", "", "PEM private key for the management API")
-		adminCA               = flag.String("admin-ca", "", "PEM CA the management API's clients must present a certificate from")
+		adminCA               = flag.String("admin-ca", "", "PEM CA the management API's clients must present a certificate from (except for GET /api/v1/health, /api/v1/ready and /metrics)")
 		_                     = flag.String("flags-file", "", "File of further flags, one per line (\"-name=value\"); the command line overrides them")
 		adminAddress          = flag.String("admin-address", "", "HTTP address of the management API (/api/v1/...: nodes, ring, repair, cleanup, decommission, snapshots...; see docs/cluster.md)")
 	)
@@ -173,12 +173,19 @@ func main() {
 	var serving atomic.Bool
 	if *adminAddress != "" {
 		var cfg *tls.Config
+		h := manage.Handler(database, serving.Load)
 		if *adminCert != "" {
 			if cfg, err = clientTLS(*adminCert, *adminKey, *adminCA); err != nil {
 				log.Fatal(err)
 			}
+			if *adminCA != "" {
+				// Probes and scrapers present no certificate: the handler
+				// requires one for everything else.
+				cfg.ClientAuth = tls.VerifyClientCertIfGiven
+				h = manage.RequireClientCert(h)
+			}
 		}
-		go serveAdmin(*adminAddress, manage.Handler(database, serving.Load), cfg)
+		go serveAdmin(*adminAddress, h, cfg)
 	}
 	serving.Store(true)
 	log.Printf("cassandra-room listening for CQL v3/v4/v5 connections on %s", ln.Addr())

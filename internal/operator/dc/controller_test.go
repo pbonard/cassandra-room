@@ -102,8 +102,17 @@ func TestDatacenterLifecycle(t *testing.T) {
 	require.Eventually(t, func() bool { return len(f.CMS()) == 3 }, 10*time.Second, 50*time.Millisecond)
 
 	// Scale down: the last node of the fullest rack leaves, then its pod
-	// and volume go.
+	// and volume go. While its pod is missing, nothing is removed: the node
+	// is in the ring, and its volume has its data.
+	f.Absent("c1-dc1-r1-1", true)
+	require.Eventually(t, func() bool {
+		return apierrors.IsNotFound(c.Get(ctx, types.NamespacedName{Namespace: ns, Name: "c1-dc1-r1-1"}, &corev1.Pod{}))
+	}, 10*time.Second, 50*time.Millisecond)
 	update(t, c, ns, "dc1", func(d *v1.CassandraRoomDatacenter) { d.Spec.Size = 2 })
+	time.Sleep(2 * time.Second)
+	get(t, c, ns, "data-c1-dc1-r1-1", &corev1.PersistentVolumeClaim{})
+	require.Equal(t, int32(2), replicas(t, c, ns, "c1-dc1-r1"))
+	f.Absent("c1-dc1-r1-1", false)
 	require.Eventually(t, func() bool {
 		d := get(t, c, ns, "dc1", &v1.CassandraRoomDatacenter{})
 		err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: "data-c1-dc1-r1-1"}, &corev1.PersistentVolumeClaim{})
@@ -150,6 +159,34 @@ func TestDatacenterLifecycle(t *testing.T) {
 	cm = get(t, c, ns, "c1-dc1-node-config", &corev1.ConfigMap{})
 	require.NotContains(t, cm.Data, "replace.c1-dc1-r2-0")
 	require.False(t, slices.Contains(f.CMS(), ""))
+
+	// With Kubernetes' volume protection, the recreated pod cannot use the
+	// old volume (being deleted) and gets none: it is recreated again until
+	// a new volume is there; the new node, slow to answer, is left alone.
+	f.ProtectVolumes(true, 8*time.Second)
+	update(t, c, ns, "dc1", func(d *v1.CassandraRoomDatacenter) { d.Spec.ReplaceNodes = nil })
+	require.Eventually(t, func() bool {
+		return len(get(t, c, ns, "dc1", &v1.CassandraRoomDatacenter{}).Status.ReplacedNodes) == 0
+	}, 10*time.Second, 50*time.Millisecond)
+	oldClaim := get(t, c, ns, "data-c1-dc1-r1-0", &corev1.PersistentVolumeClaim{}).UID
+	d = get(t, c, ns, "dc1", &v1.CassandraRoomDatacenter{})
+	for _, n := range d.Status.Nodes {
+		if n.Pod == "c1-dc1-r1-0" {
+			dead = n.HostID
+		}
+	}
+	f.Kill("c1-dc1-r1-0")
+	update(t, c, ns, "dc1", func(d *v1.CassandraRoomDatacenter) { d.Spec.ReplaceNodes = []string{"c1-dc1-r1-0"} })
+	require.Eventually(t, func() bool {
+		d := get(t, c, ns, "dc1", &v1.CassandraRoomDatacenter{})
+		return d.Status.ReplacedNodes["c1-dc1-r1-0"] == "done:"+dead && d.Status.ReadyNodes == 2
+	}, 30*time.Second, 50*time.Millisecond)
+	newClaim := get(t, c, ns, "data-c1-dc1-r1-0", &corev1.PersistentVolumeClaim{})
+	require.NotEqual(t, oldClaim, newClaim.UID)
+	require.True(t, newClaim.DeletionTimestamp.IsZero())
+	require.Empty(t, get(t, c, ns, "dc1", &v1.CassandraRoomDatacenter{}).Status.ReplacedVolumes)
+	f.ProtectVolumes(false, 0)
+	update(t, c, ns, "dc1", func(d *v1.CassandraRoomDatacenter) { d.Spec.ReplaceNodes = nil })
 
 	// Stopped: no pods, volumes kept.
 	update(t, c, ns, "dc1", func(d *v1.CassandraRoomDatacenter) { d.Spec.Stopped = true })

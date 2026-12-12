@@ -21,6 +21,8 @@ const (
 	BackupRunning   BackupPhase = "Running"
 	BackupSucceeded BackupPhase = "Succeeded"
 	BackupFailed    BackupPhase = "Failed"
+	// RestoreDownloading: the nodes are downloading their files.
+	RestoreDownloading BackupPhase = "Downloading"
 	// RestoreTruncating: the tables are being truncated.
 	RestoreTruncating BackupPhase = "Truncating"
 	// RestoreImporting: the nodes are importing their files.
@@ -109,11 +111,13 @@ type DatacenterRestoreSpec struct {
 	// Keyspaces to restore (default: every keyspace of the backup).
 	// +optional
 	Keyspaces []string `json:"keyspaces,omitempty"`
-	// Truncate makes this data center truncate the tables first (for the
-	// whole cluster: one data center does it).
+	// Truncate makes this data center truncate the tables, once its nodes
+	// downloaded their files, before they import (for the whole cluster:
+	// one data center does it, once every data center downloaded).
 	// +optional
 	Truncate bool `json:"truncate,omitempty"`
-	// Import starts the nodes' imports (once the tables are truncated).
+	// Import starts the nodes' imports (once the tables are truncated, if
+	// this data center truncates them).
 	// +optional
 	Import bool `json:"import,omitempty"`
 	// Load loads the files of SourceDatacenter's nodes through this data
@@ -148,6 +152,10 @@ type DatacenterRestoreSpec struct {
 type DatacenterRestoreStatus struct {
 	// +optional
 	Phase BackupPhase `json:"phase,omitempty"`
+	// Downloaded is set once every node downloaded its files (and commit
+	// log): nothing is truncated before every data center's are.
+	// +optional
+	Downloaded bool `json:"downloaded,omitempty"`
 	// Truncated is set once this data center truncated the tables.
 	// +optional
 	Truncated bool `json:"truncated,omitempty"`
@@ -268,6 +276,10 @@ type CassandraRoomBackupScheduleStatus struct {
 	LastScheduleTime *metav1.Time `json:"lastScheduleTime,omitempty"`
 	// +optional
 	NextRunAt *metav1.Time `json:"nextRunAt,omitempty"`
+	// Schedule is the schedule NextRunAt was computed from: when the
+	// spec's changes, the next run is computed again.
+	// +optional
+	Schedule string `json:"schedule,omitempty"`
 }
 
 // +kubebuilder:object:root=true

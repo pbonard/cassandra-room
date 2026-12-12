@@ -268,6 +268,11 @@ spec:
               nextRunAt:
                 format: date-time
                 type: string
+              schedule:
+                description: |-
+                  Schedule is the schedule NextRunAt was computed from: when the
+                  spec's changes, the next run is computed again.
+                type: string
             type: object
         type: object
     served: true
