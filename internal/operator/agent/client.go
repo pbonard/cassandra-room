@@ -35,6 +35,10 @@ type HTTPClient struct {
 	TLS  *tls.Config
 }
 
+// CloseIdleConnections closes the client's idle connections (it is
+// being replaced).
+func (c *HTTPClient) CloseIdleConnections() { c.HTTP.CloseIdleConnections() }
+
 // New returns a client: over HTTPS presenting tlsConfig's certificate,
 // or HTTP if it is nil.
 func New(tlsConfig *tls.Config) *HTTPClient {

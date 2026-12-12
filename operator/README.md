@@ -114,9 +114,10 @@ data center, takes part, and the new replicas receive what they lack (as
 `nodetool rebuild`, which cassandra-room does not have, would stream it). The
 run is asked before the keyspaces are altered, and waits until the ring has
 replicas of each in the data center (a `RepairWaiting` event): it never
-finishes without streaming. A keyspace asked while a run goes on waits for
-the next run. A failed run is
-retried after a delay that grows with the attempts. `status.rebuild` shows
+finishes without streaming; a keyspace whose factor here goes back to 0
+before the run starts leaves it. A keyspace asked while a run goes on waits
+for the next run. A failed run is retried after a delay that grows with the
+attempts. `status.rebuild` shows
 what is being streamed, and the `Replicated` condition becomes true once it
 is done. Meanwhile, reads at `LOCAL_*` consistency in the new data center may
 miss data.
@@ -188,8 +189,9 @@ Secrets in the format cert-manager writes (`tls.crt`, `tls.key`, `ca.crt`):
   too. Without it, the agents' API (port 8090) is plain HTTP, open to
   whatever reaches the pods: restrict it with a NetworkPolicy.
 
-Nodes and agents read the mounted certificates again when they change: a
-renewed secret is taken at the next handshake, without a restart (a renewal
+Nodes (internode, client and management ports) and agents read the mounted
+certificates again when they change: a renewed secret is taken at the next
+handshake, without a restart (a renewal
 not yet complete, a key that does not match its certificate, keeps the
 previous one).
 

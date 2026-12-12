@@ -237,7 +237,8 @@ func notStarted(rs *v1.RepairSchedule) bool {
 // reconcileRebuild follows the rebuild: once its run is done, it runs
 // again for the keyspaces asked meanwhile, or goes; a failed run is
 // retried after attempts minutes (at most 30). status.rebuild shows it.
-// keyspaces are the cluster's: one dropped is no longer streamed.
+// keyspaces are the cluster's, with their replication: one dropped, or no
+// longer replicated here (its factor back to 0), is no longer streamed.
 func (r *Reconciler) reconcileRebuild(ctx context.Context, dc *v1.CassandraRoomDatacenter, status *v1.CassandraRoomDatacenterStatus,
 	keyspaces map[string]map[string]string) error {
 	key := types.NamespacedName{Namespace: dc.Namespace, Name: names.Rebuild(dc)}
@@ -251,7 +252,7 @@ func (r *Reconciler) reconcileRebuild(ctx context.Context, dc *v1.CassandraRoomD
 	if rs.Annotations == nil {
 		rs.Annotations = map[string]string{}
 	}
-	exists := func(ks string) bool { _, ok := keyspaces[ks]; return ok }
+	exists := func(ks string) bool { return replicates(keyspaces[ks], dc.DCName()) }
 	pending := splitList(rs.Annotations[annotationPending])
 	attempts, _ := strconv.Atoi(rs.Annotations[annotationAttempts])
 	all := slices.Compact(slices.Sorted(slices.Values(append(slices.Clone(rs.Spec.Keyspaces), pending...))))
@@ -262,7 +263,12 @@ func (r *Reconciler) reconcileRebuild(ctx context.Context, dc *v1.CassandraRoomD
 	}
 	if notStarted(rs) {
 		if kept := slices.DeleteFunc(slices.Clone(rs.Spec.Keyspaces), func(ks string) bool { return !exists(ks) }); len(kept) < len(rs.Spec.Keyspaces) {
-			if len(kept) == 0 && len(pending) == 0 {
+			if len(kept) == 0 {
+				// The keyspaces asked meanwhile, if any, take their place.
+				kept = slices.DeleteFunc(pending, func(ks string) bool { return !exists(ks) })
+				delete(rs.Annotations, annotationPending)
+			}
+			if len(kept) == 0 {
 				status.Rebuild = nil
 				return client.IgnoreNotFound(r.Delete(ctx, rs))
 			}
@@ -300,6 +306,14 @@ func (r *Reconciler) reconcileRebuild(ctx context.Context, dc *v1.CassandraRoomD
 	}
 	r.Recorder.Eventf(dc, corev1.EventTypeWarning, "RebuildRetried", "%s; retrying", rb.Message)
 	return again(all)
+}
+
+// replicates reports whether a keyspace's replication puts replicas in
+// the data center dc (a factor above 0; "3/1" counts transient ones).
+func replicates(replication map[string]string, dc string) bool {
+	full, _, _ := strings.Cut(replication[dc], "/")
+	n, err := strconv.Atoi(strings.TrimSpace(full))
+	return err == nil && n > 0
 }
 
 // maxFactor is the largest replication factor of a keyspace here.

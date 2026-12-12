@@ -3,6 +3,7 @@ package dc_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -92,6 +93,37 @@ func TestReplicationAndRebuild(t *testing.T) {
 		last = fmt.Sprintf("late=%v rebuild=%+v cond=%+v", f.Keyspace("late"), d.Status.Rebuild, cond)
 		return f.Keyspace("late")["east"] == "3" && d.Status.Rebuild == nil && cond.Status == metav1.ConditionTrue
 	}, 30*time.Second, 50*time.Millisecond, "last: %s", lastOf(&last))
+
+	// A keyspace waiting to be streamed whose factor here goes back to 0
+	// leaves the rebuild, which streams the others.
+	f.SetRingLag(4 * time.Second)
+	f.SetKeyspace("late2", map[string]string{"class": nts, "west": "1"})
+	f.SetKeyspace("late3", map[string]string{"class": nts, "west": "1"})
+	update(t, c, ns, "east", func(d *v1.CassandraRoomDatacenter) { metav1.SetMetaDataAnnotation(&d.ObjectMeta, "poke", "2") })
+	require.Eventually(t, func() bool {
+		rs := &v1.RepairSchedule{}
+		if c.Get(ctx, types.NamespacedName{Namespace: ns, Name: "c1-east-rebuild"}, rs) != nil {
+			return false
+		}
+		last = fmt.Sprintf("rebuild=%v current=%+v", rs.Spec.Keyspaces, rs.Status.Current)
+		return slices.Equal(rs.Spec.Keyspaces, []string{"late2", "late3"}) && rs.Status.Current == nil
+	}, 30*time.Second, 50*time.Millisecond, "last: %s", lastOf(&last))
+	f.SetRingLag(0)
+	update(t, c, ns, "east", func(d *v1.CassandraRoomDatacenter) {
+		d.Spec.Replication = map[string]int32{"*": 3, "events": 2, "late2": 0}
+	})
+	require.Eventually(t, func() bool {
+		d := get(t, c, ns, "east", &v1.CassandraRoomDatacenter{})
+		cond := condition(d, v1.ConditionReplicated)
+		last = fmt.Sprintf("late2=%v rebuild=%+v cond=%+v", f.Keyspace("late2"), d.Status.Rebuild, cond)
+		return d.Status.Rebuild == nil && cond != nil && cond.Status == metav1.ConditionTrue
+	}, 30*time.Second, 50*time.Millisecond, "last: %s", lastOf(&last))
+	streamed := map[string]bool{}
+	for _, r := range f.RepairsDone() {
+		streamed[r.Keyspace] = true
+	}
+	require.True(t, streamed["late3"], "late3 streamed")
+	require.False(t, streamed["late2"], "late2 no longer replicates here")
 
 	// Scaling down to 2 nodes would leave fewer than 3 replicas: blocked.
 	update(t, c, ns, "east", func(d *v1.CassandraRoomDatacenter) { d.Spec.Size = 2 })

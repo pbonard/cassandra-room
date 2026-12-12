@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	gocql "github.com/apache/cassandra-gocql-driver/v2"
@@ -182,36 +183,80 @@ func clientTLS(ctx context.Context, c client.Client, dc *v1.CassandraRoomDatacen
 }
 
 // MgmtClients returns management API clients by data center: plain HTTP,
-// or HTTPS with the management secret's CA.
+// or HTTPS with the management secret's CA. A client (its connections)
+// is kept per secret until the secret changes.
 func MgmtClients(c client.Client) func(ctx context.Context, dc *v1.CassandraRoomDatacenter) (mgmt.Client, error) {
 	plain := mgmt.New(nil)
+	cache := newSecretClients(c, mgmt.New)
 	return func(ctx context.Context, dc *v1.CassandraRoomDatacenter) (mgmt.Client, error) {
 		if dc.Spec.TLS.Management == nil {
 			return plain, nil
 		}
-		cfg, err := secretTLS(ctx, c, dc.Namespace, dc.Spec.TLS.Management.SecretName)
-		if err != nil {
-			return nil, err
-		}
-		return mgmt.New(cfg), nil
+		return cache.get(ctx, dc.Namespace, dc.Spec.TLS.Management.SecretName)
 	}
 }
 
 // AgentClients returns backup agent clients by data center: plain HTTP,
 // or, with management TLS, HTTPS presenting the management secret's
-// certificate (the agents require it then).
+// certificate (the agents require it then). A client is kept per secret
+// until the secret changes.
 func AgentClients(c client.Client) func(ctx context.Context, dc *v1.CassandraRoomDatacenter) (agent.Client, error) {
 	plain := agent.New(nil)
+	cache := newSecretClients(c, agent.New)
 	return func(ctx context.Context, dc *v1.CassandraRoomDatacenter) (agent.Client, error) {
 		if dc.Spec.TLS.Management == nil {
 			return plain, nil
 		}
-		cfg, err := secretTLS(ctx, c, dc.Namespace, dc.Spec.TLS.Management.SecretName)
-		if err != nil {
-			return nil, err
-		}
-		return agent.New(cfg), nil
+		return cache.get(ctx, dc.Namespace, dc.Spec.TLS.Management.SecretName)
 	}
+}
+
+// idleCloser is a client whose idle connections can be closed.
+type idleCloser interface{ CloseIdleConnections() }
+
+// secretClients keeps a client per TLS secret: reconciles reuse its
+// connections, and a client is built again (the old one's idle
+// connections closed) only when its secret changed (renewed).
+type secretClients[T idleCloser] struct {
+	c     client.Client
+	build func(*tls.Config) T
+	mu    sync.Mutex
+	cache map[types.NamespacedName]secretClient[T]
+}
+
+type secretClient[T idleCloser] struct {
+	uid     types.UID
+	version string
+	client  T
+}
+
+func newSecretClients[T idleCloser](c client.Client, build func(*tls.Config) T) *secretClients[T] {
+	return &secretClients[T]{c: c, build: build, cache: map[types.NamespacedName]secretClient[T]{}}
+}
+
+func (s *secretClients[T]) get(ctx context.Context, namespace, name string) (T, error) {
+	var zero T
+	key := types.NamespacedName{Namespace: namespace, Name: name}
+	secret := &corev1.Secret{}
+	if err := s.c.Get(ctx, key, secret); err != nil {
+		return zero, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	old, ok := s.cache[key]
+	if ok && old.uid == secret.UID && old.version == secret.ResourceVersion {
+		return old.client, nil
+	}
+	cfg, err := TLSFromPEM(secret.Data["ca.crt"], secret.Data["tls.crt"], secret.Data["tls.key"])
+	if err != nil {
+		return zero, err
+	}
+	cl := s.build(cfg)
+	s.cache[key] = secretClient[T]{uid: secret.UID, version: secret.ResourceVersion, client: cl}
+	if ok {
+		old.client.CloseIdleConnections()
+	}
+	return cl, nil
 }
 
 func sortRequirements(reqs []corev1.NodeSelectorRequirement) {
