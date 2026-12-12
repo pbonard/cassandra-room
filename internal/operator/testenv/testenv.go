@@ -191,20 +191,30 @@ func (f *FakeCluster) Nodes(ctx context.Context, addr string) ([]mgmt.NodeInfo, 
 }
 
 func (f *FakeCluster) Ring(ctx context.Context, addr, keyspace string) ([]mgmt.Range, error) {
+	// A keyspace with a known (NetworkTopologyStrategy) replication is
+	// replicated in the data centers it names.
+	repl := f.roles.ringReplication(keyspace)
+	if !strings.Contains(repl["class"], "NetworkTopologyStrategy") {
+		repl = nil
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var addrs []string
+	var addrs, replicas []string
 	for _, n := range f.nodes {
-		if n.info.Status == "NORMAL" {
-			addrs = append(addrs, n.info.Address)
+		if n.info.Status != "NORMAL" {
+			continue
+		}
+		addrs = append(addrs, n.info.Address)
+		if f := repl[n.info.DataCenter]; repl == nil || f != "" && f != "0" {
+			replicas = append(replicas, n.info.Address)
 		}
 	}
 	slices.Sort(addrs)
-	replicas := slices.Clone(addrs)
+	slices.Sort(replicas)
 	if r, ok := f.replicas[keyspace]; ok {
 		replicas = r
 	}
-	// One range per node, evenly spaced, replicated on every node.
+	// One range per node, evenly spaced, replicated on every replica.
 	var out []mgmt.Range
 	step := uint64(1<<63) / uint64(max(len(addrs), 1)) * 2
 	start := int64(-1 << 63)
@@ -547,6 +557,33 @@ type fakeRoles struct {
 	keyspaces map[string]map[string]string
 	altered   []string
 	alterErr  error
+	// ringLag delays an alteration's effect on the ring (the nodes learn
+	// it later): until then the ring is that of before.
+	ringLag time.Duration
+	before  map[string]lagged
+}
+
+type lagged struct {
+	replication map[string]string
+	until       time.Time
+}
+
+// SetRingLag makes alterations reach the ring only after d.
+func (f *FakeCluster) SetRingLag(d time.Duration) {
+	f.roles.mu.Lock()
+	f.roles.ringLag = d
+	f.roles.mu.Unlock()
+}
+
+// ringReplication is a keyspace's replication as the ring has it (nil if
+// unknown: every node replicates it).
+func (r *fakeRoles) ringReplication(keyspace string) map[string]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if b, ok := r.before[keyspace]; ok && time.Now().Before(b.until) {
+		return b.replication
+	}
+	return r.keyspaces[keyspace]
 }
 
 func (r *fakeRoles) Replication(ctx context.Context, c dc.Conn, user, password string) (map[string]map[string]string, error) {
@@ -570,6 +607,12 @@ func (r *fakeRoles) AlterReplication(ctx context.Context, c dc.Conn, user, passw
 	}
 	if _, ok := r.keyspaces[keyspace]; !ok {
 		return fmt.Errorf("keyspace %s does not exist", keyspace)
+	}
+	if r.ringLag > 0 {
+		if r.before == nil {
+			r.before = map[string]lagged{}
+		}
+		r.before[keyspace] = lagged{replication: r.keyspaces[keyspace], until: time.Now().Add(r.ringLag)}
 	}
 	r.keyspaces[keyspace] = maps.Clone(replication)
 	r.altered = append(r.altered, dc.AlterKeyspaceCQL(keyspace, replication))

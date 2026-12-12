@@ -12,6 +12,8 @@ import (
 	"math/big"
 	"net"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -42,11 +44,21 @@ func testCerts(t *testing.T) (ca, cert, key []byte) {
 }
 
 // TestServerTLS: with the management secret, the agent's API requires the
-// client's certificate.
+// client's certificate; a renewed secret is served without a restart.
 func TestServerTLS(t *testing.T) {
+	dir := t.TempDir()
+	put := func(ca, cert, key []byte, at time.Time) {
+		for name, b := range map[string][]byte{"ca.crt": ca, "tls.crt": cert, "tls.key": key} {
+			p := filepath.Join(dir, name)
+			require.NoError(t, os.WriteFile(p, b, 0o600))
+			require.NoError(t, os.Chtimes(p, at, at))
+		}
+	}
 	ca, cert, key := testCerts(t)
-	cfg, err := ServerTLS(ca, cert, key)
+	put(ca, cert, key, time.Now().Add(-time.Minute))
+	cfg, mgmtCfg, err := ManagementTLS(dir)
 	require.NoError(t, err)
+	require.NotNil(t, mgmtCfg)
 	srv := httptest.NewUnstartedServer((&Agent{}).Handler())
 	srv.TLS = cfg
 	srv.StartTLS()
@@ -68,7 +80,23 @@ func TestServerTLS(t *testing.T) {
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrNoJob)
 
-	_, err = ServerTLS(nil, cert, key)
+	// The secret renewed, with a new CA: the new certificates are taken,
+	// the old ones refused.
+	ca2, cert2, key2 := testCerts(t)
+	put(ca2, cert2, key2, time.Now())
+	pool2 := x509.NewCertPool()
+	require.True(t, pool2.AppendCertsFromPEM(ca2))
+	_, err = New(clientConfig(t, pool2, cert2, key2)).RestoreStatus(ctx, addr, "r1")
+	require.ErrorIs(t, err, ErrNoJob)
+	_, err = New(clientConfig(t, pool, cert, key)).RestoreStatus(ctx, addr, "r1")
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrNoJob)
+	// The agent's client to the management API presents the new one too.
+	_, err = New(mgmtCfg).RestoreStatus(ctx, addr, "r1")
+	require.ErrorIs(t, err, ErrNoJob)
+
+	require.NoError(t, os.Remove(filepath.Join(dir, "ca.crt")))
+	_, _, err = ManagementTLS(dir)
 	require.Error(t, err, "a CA is needed")
 }
 

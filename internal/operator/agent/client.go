@@ -20,7 +20,7 @@ var ErrNoJob = errors.New("agent: no such job")
 // Client talks to nodes' agents, addressed as "host:port".
 type Client interface {
 	StartBackup(ctx context.Context, addr string, req BackupRequest) (Status, error)
-	BackupStatus(ctx context.Context, addr, backup string) (Status, error)
+	BackupStatus(ctx context.Context, addr, id string) (Status, error)
 	StartRestore(ctx context.Context, addr string, req RestoreRequest) (Status, error)
 	// RestoreStatus and Import take the restore's job id
 	// (RestoreRequest.JobID).
@@ -91,8 +91,8 @@ func (c *HTTPClient) StartBackup(ctx context.Context, addr string, req BackupReq
 	return
 }
 
-func (c *HTTPClient) BackupStatus(ctx context.Context, addr, backup string) (st Status, err error) {
-	err = c.do(ctx, "GET", addr, "/v1/backups/"+url.PathEscape(backup), nil, &st)
+func (c *HTTPClient) BackupStatus(ctx context.Context, addr, id string) (st Status, err error) {
+	err = c.do(ctx, "GET", addr, "/v1/backups/"+url.PathEscape(id), nil, &st)
 	return
 }
 
@@ -144,12 +144,12 @@ func (l *Local) StartBackup(ctx context.Context, addr string, req BackupRequest)
 	return a.StartBackup(req), nil
 }
 
-func (l *Local) BackupStatus(ctx context.Context, addr, backup string) (Status, error) {
+func (l *Local) BackupStatus(ctx context.Context, addr, id string) (Status, error) {
 	a, err := l.get(addr)
 	if err != nil {
 		return Status{}, err
 	}
-	st, ok := a.BackupStatus(backup)
+	st, ok := a.BackupStatus(id)
 	if !ok {
 		return Status{}, ErrNoJob
 	}

@@ -18,6 +18,7 @@ import (
 	"github.com/pbonard/cassandra-room/internal/operator/agent"
 	"github.com/pbonard/cassandra-room/internal/operator/catalog"
 	"github.com/pbonard/cassandra-room/internal/operator/mgmt"
+	"github.com/pbonard/cassandra-room/internal/tlsfiles"
 	v1 "github.com/pbonard/cassandra-room/operator/api/v1alpha1"
 )
 
@@ -161,17 +162,7 @@ func TLSFromPEM(ca, cert, key []byte) (*tls.Config, error) {
 		}
 	}
 	cfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true}
-	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
-		if len(cs.PeerCertificates) == 0 {
-			return errors.New("no server certificate")
-		}
-		inter := x509.NewCertPool()
-		for _, c := range cs.PeerCertificates[1:] {
-			inter.AddCert(c)
-		}
-		_, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{Roots: pool, Intermediates: inter})
-		return err
-	}
+	cfg.VerifyConnection = func(cs tls.ConnectionState) error { return tlsfiles.VerifyChain(cs, pool) }
 	if len(cert) > 0 && len(key) > 0 {
 		pair, err := tls.X509KeyPair(cert, key)
 		if err != nil {

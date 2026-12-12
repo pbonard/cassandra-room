@@ -179,6 +179,8 @@ func TestBackupRestore(t *testing.T) {
 	var failed Status
 	require.Eventually(t, func() bool { failed, _ = a.RestoreStatus("b2"); return failed.Phase == Failed }, 5*time.Second, 10*time.Millisecond)
 	require.Contains(t, failed.Error, "does not match")
+	_, err = os.Stat(a.restoreDir("b2"))
+	require.True(t, os.IsNotExist(err), "a failed download's files are removed")
 }
 
 // TestLoadIntoOtherTopology: a node loads the files of two other nodes'
@@ -317,4 +319,47 @@ func TestRestoreJobs(t *testing.T) {
 	require.Eventually(t, func() bool { st, _ = a.RestoreStatus("r4"); return st.Phase == Failed }, 5*time.Second, 10*time.Millisecond)
 	require.Contains(t, st.Error, "bad file")
 	require.FileExists(t, keep)
+
+	// A checksum names an object: it must be one.
+	m.Tables[0].Files[0].Name = "1.sst"
+	sum := m.Tables[0].Files[0].SHA256
+	m.Tables[0].Files[0].SHA256 = "../../" + sum[6:]
+	require.NoError(t, catalog.PutJSON(ctx, store, catalog.ManifestKey("c1", "b1", "dc1", "p0"), &m))
+	a.StartRestore(RestoreRequest{ID: "r5", Cluster: "c1", Datacenter: "dc1", Backup: "b1", Pod: "p0"})
+	require.Eventually(t, func() bool { st, _ = a.RestoreStatus("r5"); return st.Phase == Failed }, 5*time.Second, 10*time.Millisecond)
+	require.Contains(t, st.Error, "bad checksum")
+	m.Tables[0].Files[0].SHA256 = sum
+	require.NoError(t, catalog.PutJSON(ctx, store, catalog.ManifestKey("c1", "b1", "dc1", "p0"), &m))
+
+	// A download no one asks about any more is dropped with its files.
+	a.StartRestore(RestoreRequest{ID: "r6", Cluster: "c1", Datacenter: "dc1", Backup: "b1", Pod: "p0"})
+	wait(t, func() (Status, bool) { return a.RestoreStatus("r6") }, Downloaded)
+	require.DirExists(t, a.restoreDir("r6"))
+	a.mu.Lock()
+	a.restores["r6"].seen = time.Now().Add(-restoreIdle - time.Minute)
+	a.mu.Unlock()
+	_, ok := a.RestoreStatus("r6")
+	require.False(t, ok, "forgotten")
+	require.NoDirExists(t, a.restoreDir("r6"))
+
+	// And at start, what a previous agent left.
+	require.NoError(t, os.MkdirAll(a.restoreDir("old"), 0o755))
+	require.NoError(t, a.CleanRestores())
+	require.NoDirExists(t, filepath.Join(dataDir, "restores"))
+	require.FileExists(t, keep)
+
+	// Backups are jobs by id too: a name reused is a new backup.
+	for _, id := range []string{"u1", "u2"} {
+		a.StartBackup(BackupRequest{ID: id, Cluster: "c1", Datacenter: "dc1", Backup: "again", Pod: "p0"})
+		wait(t, func() (Status, bool) { return a.BackupStatus(id) }, Succeeded)
+	}
+	a.mu.Lock()
+	a.backups["u1"].finished = time.Now().Add(-jobKeep - time.Minute)
+	a.mu.Unlock()
+	a.StartBackup(BackupRequest{ID: "u3", Cluster: "c1", Datacenter: "dc1", Backup: "again", Pod: "p0"})
+	_, ok = a.BackupStatus("u1")
+	require.False(t, ok, "a backup finished long ago is forgotten")
+	_, ok = a.BackupStatus("u2")
+	require.True(t, ok)
+	wait(t, func() (Status, bool) { return a.BackupStatus("u3") }, Succeeded)
 }

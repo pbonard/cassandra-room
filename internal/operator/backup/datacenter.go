@@ -136,9 +136,9 @@ func (r *DatacenterBackupReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		if !ok {
 			continue // the pod is restarting
 		}
-		s, err := agents.BackupStatus(ctx, e.Agent, b.BackupName())
+		s, err := agents.BackupStatus(ctx, e.Agent, string(b.UID))
 		if errors.Is(err, agent.ErrNoJob) {
-			s, err = agents.StartBackup(ctx, e.Agent, agent.BackupRequest{Cluster: d.Spec.ClusterName, Datacenter: d.DCName(),
+			s, err = agents.StartBackup(ctx, e.Agent, agent.BackupRequest{ID: string(b.UID), Cluster: d.Spec.ClusterName, Datacenter: d.DCName(),
 				Backup: b.BackupName(), Pod: n.Pod, Keyspaces: b.Spec.Keyspaces})
 		}
 		if err != nil {

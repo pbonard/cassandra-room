@@ -196,7 +196,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// Status.
 	status.Phase, status.ReadyNodes, status.ObservedGeneration = phase, ready, dc.Generation
 	status.SeedAddresses = seeds
-	status.Nodes = nodeStates(nodes, status.Nodes)
+	status.Nodes = nodeStates(nodes, status.Nodes, func(pod string) bool {
+		err := r.Get(ctx, types.NamespacedName{Namespace: dc.Namespace, Name: names.PVC(pod)}, &corev1.PersistentVolumeClaim{})
+		return apierrors.IsNotFound(err)
+	})
 	cond := metav1.Condition{Type: v1.ConditionReady, Status: metav1.ConditionFalse, Reason: string(phase), ObservedGeneration: dc.Generation}
 	if phase == v1.PhaseReady {
 		cond.Status = metav1.ConditionTrue
@@ -370,7 +373,7 @@ func readyNodes(nodes []*node) int32 {
 	return n
 }
 
-func nodeStates(nodes []*node, prev []v1.NodeState) []v1.NodeState {
+func nodeStates(nodes []*node, prev []v1.NodeState, volumeGone func(pod string) bool) []v1.NodeState {
 	known := map[string]v1.NodeState{}
 	for _, s := range prev {
 		known[s.Pod] = s
@@ -391,9 +394,11 @@ func nodeStates(nodes []*node, prev []v1.NodeState) []v1.NodeState {
 		out = append(out, s)
 	}
 	// A node in the ring whose pod is missing (evicted, being recreated)
-	// is kept: it still owns its ranges, and its volume its data.
+	// is kept: it still owns its ranges, and its volume its data. Without
+	// a volume it is gone for good (it left, and the status update saying
+	// so was lost).
 	for _, s := range prev {
-		if !present[s.Pod] && s.HostID != "" && s.Status != "LEFT" {
+		if !present[s.Pod] && s.HostID != "" && s.Status != "LEFT" && !volumeGone(s.Pod) {
 			s.Ready = false
 			out = append(out, s)
 		}
@@ -691,7 +696,8 @@ func (r *Reconciler) reconcileRacks(ctx context.Context, dc *v1.CassandraRoomDat
 		}
 	case total > want:
 		phase = v1.PhaseScaling
-		done, err := r.scaleDown(ctx, dc, racks, current, desired, nodes, cl, allReady, blocked)
+		// Every node must be there and ready, a missing pod included.
+		done, err := r.scaleDown(ctx, dc, racks, current, desired, nodes, cl, allReady && int32(len(nodes)) == total, blocked)
 		if err != nil {
 			return "", false, err
 		}
@@ -920,6 +926,16 @@ func (r *Reconciler) replace(ctx context.Context, dc *v1.CassandraRoomDatacenter
 			}
 			if !exists {
 				continue // no volume yet: wait for the StatefulSet's
+			}
+			// The old claim's UID is saved before anything is deleted: a
+			// later reconcile must never take the new claim for the old.
+			patch, err := json.Marshal(map[string]any{"status": map[string]any{
+				"replacedNodes": map[string]string{pod: host}, "replacedVolumes": map[string]string{pod: string(pvc.UID)}}})
+			if err != nil {
+				return err
+			}
+			if err := r.Status().Patch(ctx, dc, client.RawPatch(types.MergePatchType, patch)); err != nil {
+				return fmt.Errorf("recording the volume of %s: %w", pod, err)
 			}
 			if status.ReplacedVolumes == nil {
 				status.ReplacedVolumes = map[string]string{}

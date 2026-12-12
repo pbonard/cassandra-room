@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,6 +24,7 @@ import (
 	"github.com/pbonard/cassandra-room/internal/db"
 	"github.com/pbonard/cassandra-room/internal/manage"
 	"github.com/pbonard/cassandra-room/internal/server"
+	"github.com/pbonard/cassandra-room/internal/tlsfiles"
 )
 
 func main() {
@@ -159,7 +159,7 @@ func main() {
 	}
 	srv.SetWriteTimeout(*writeTimeout)
 	if *clientCert != "" {
-		cfg, err := clientTLS(*clientCert, *clientKey, *clientCA)
+		cfg, err := serverTLS(*clientCert, *clientKey, *clientCA, tls.RequireAndVerifyClientCert)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -175,13 +175,12 @@ func main() {
 		var cfg *tls.Config
 		h := manage.Handler(database, serving.Load)
 		if *adminCert != "" {
-			if cfg, err = clientTLS(*adminCert, *adminKey, *adminCA); err != nil {
+			// Probes and scrapers present no certificate: with a CA, the
+			// handler requires one for everything else.
+			if cfg, err = serverTLS(*adminCert, *adminKey, *adminCA, tls.VerifyClientCertIfGiven); err != nil {
 				log.Fatal(err)
 			}
 			if *adminCA != "" {
-				// Probes and scrapers present no certificate: the handler
-				// requires one for everything else.
-				cfg.ClientAuth = tls.VerifyClientCertIfGiven
 				h = manage.RequireClientCert(h)
 			}
 		}
@@ -219,24 +218,15 @@ func main() {
 
 // serveAdmin serves the operations nodetool provides over JMX.
 
-// clientTLS is the TLS configuration of the native port: the node's
-// certificate and, with a CA, required client certificates.
-func clientTLS(certFile, keyFile, caFile string) (*tls.Config, error) {
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+// serverTLS is the TLS configuration of a port (native or management):
+// the node's certificate and, with a CA, client certificates verified
+// against it (clientAuth). The files are read again when they change: a
+// renewed certificate is served without a restart.
+func serverTLS(certFile, keyFile, caFile string, clientAuth tls.ClientAuthType) (*tls.Config, error) {
+	f := &tlsfiles.Files{CertFile: certFile, KeyFile: keyFile, CAFile: caFile}
+	cfg, err := f.ServerConfig(clientAuth)
 	if err != nil {
-		return nil, fmt.Errorf("client TLS: %w", err)
-	}
-	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
-	if caFile != "" {
-		pem, err := os.ReadFile(caFile)
-		if err != nil {
-			return nil, fmt.Errorf("client TLS: %w", err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("client TLS: no certificate in %s", caFile)
-		}
-		cfg.ClientCAs, cfg.ClientAuth = pool, tls.RequireAndVerifyClientCert
+		return nil, fmt.Errorf("TLS: %w", err)
 	}
 	return cfg, nil
 }
