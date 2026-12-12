@@ -105,6 +105,14 @@ func TestParseAST(t *testing.T) {
 	require.Equal(t, "IN", s.Where[0].Op)
 	require.Equal(t, &Marker{0}, s.Where[0].Value)
 	require.True(t, s.Where[1].Token)
+
+	// IF ... IN (...) holds the values, as WHERE ... IN (...) does, not a tuple.
+	p, err = Parse(`UPDATE t SET a = 1 WHERE k = 1 IF b IN (1, ?) AND c IN ? AND d IN ()`)
+	require.NoError(t, err)
+	u = p.Statement.(*Update)
+	require.Equal(t, &ListLiteral{Elems: []Term{&Literal{types.LitInteger, "1"}, &Marker{0}}}, u.Conditions[0].Value)
+	require.Equal(t, &Marker{1}, u.Conditions[1].Value)
+	require.Equal(t, &ListLiteral{}, u.Conditions[2].Value)
 }
 
 func TestParseInvalid(t *testing.T) {

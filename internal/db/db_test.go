@@ -1,6 +1,7 @@
 package db
 
 import (
+	"encoding/binary"
 	"fmt"
 	"strings"
 	"testing"
@@ -328,6 +329,52 @@ func TestLWT(t *testing.T) {
 	require.Equal(t, []string{"3"}, s.rows("SELECT v FROM t WHERE k = 1"))
 	require.Equal(t, []string{"false"}, s.rows("DELETE FROM t WHERE k = 2 IF EXISTS"))
 	require.Equal(t, []string{"true"}, s.rows("DELETE FROM t WHERE k = 1 IF EXISTS"))
+}
+
+// IF col IN (...) lists the values (it once parsed as one tuple literal and
+// failed), and as in Cassandra's Operator.IN, null in the list matches a
+// missing value, unset values are left out, and a null list is refused.
+func TestLWTInCondition(t *testing.T) {
+	s := openTest(t, nil)
+	s.ok("CREATE KEYSPACE ks WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}")
+	s.ok("USE ks")
+	s.ok("CREATE TABLE t (k int PRIMARY KEY, v int, w text)")
+	s.ok("INSERT INTO t (k, v) VALUES (1, 1)")
+
+	require.Equal(t, []string{"false 1"}, s.rows("UPDATE t SET v = 2 WHERE k = 1 IF v IN (3, 4)"))
+	require.Equal(t, []string{"true"}, s.rows("UPDATE t SET v = 2 WHERE k = 1 IF v IN (1, 3)"))
+	require.Equal(t, []string{"false 2"}, s.rows("UPDATE t SET v = 3 WHERE k = 1 IF v IN ()"))
+	require.Equal(t, []string{"true"}, s.rows("UPDATE t SET v = 3 WHERE k = 1 IF v IN (2) AND w IN (null, 'a')"))
+	require.Equal(t, []string{"false null"}, s.rows("UPDATE t SET v = 4 WHERE k = 1 IF w IN ('a', 'b')"))
+	require.Equal(t, []string{"true"}, s.rows("DELETE FROM t WHERE k = 1 IF v IN (0, 3)"))
+
+	// Bind markers: one per value, or one for the whole list.
+	s.ok("INSERT INTO t (k, v) VALUES (2, 5)")
+	require.Equal(t, []string{"false 5"}, s.rows("UPDATE t SET v = 6 WHERE k = 2 IF v IN (?, ?)", 1, 2))
+	require.Equal(t, []string{"true"}, s.rows("UPDATE t SET v = 6 WHERE k = 2 IF v IN (?, ?)", nil, 5))
+	require.Equal(t, []string{"true"}, s.rows("UPDATE t SET v = 7 WHERE k = 2 IF v IN ?", intList(9, 6)))
+	require.Equal(t, []string{"true"}, s.rows("UPDATE t SET v = 8 WHERE k = 2 IF v IN ?", intList(7)))
+	unset := []*primitive.Value{{Type: primitive.ValueTypeUnset}, primitive.NewValue([]byte{0, 0, 0, 8})}
+	p, err := s.d.Prepare(s.ks, "UPDATE t SET v = 9 WHERE k = 2 IF v IN (?, ?)")
+	require.NoError(t, err)
+	res := s.d.Execute(p, &RequestOptions{Values: unset, Version: primitive.ProtocolVersion4})
+	_, failed := res.(message.Error)
+	require.False(t, failed, "%v", res)
+	require.Equal(t, []string{"9"}, s.rows("SELECT v FROM t WHERE k = 2"))
+	s.fails("UPDATE t SET v = 10 WHERE k = 2 IF v IN ?", "Invalid null list in IN condition", nil)
+
+	// IN on the primary key stays refused in conditional statements.
+	s.fails("UPDATE t SET v = 1 WHERE k IN (1, 2) IF v IN (1)", "IN on the partition key is not supported")
+}
+
+// intList serializes a list<int> value.
+func intList(vs ...int32) []byte {
+	b := binary.BigEndian.AppendUint32(nil, uint32(len(vs)))
+	for _, v := range vs {
+		b = binary.BigEndian.AppendUint32(b, 4)
+		b = binary.BigEndian.AppendUint32(b, uint32(v))
+	}
+	return b
 }
 
 func TestMurmur3(t *testing.T) {

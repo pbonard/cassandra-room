@@ -231,12 +231,15 @@ func boolByte(b bool) byte {
 func (f *filter) matchesCAS(e *execCtx, r map[*Column][]byte) (bool, error) {
 	v := r[f.col]
 	if f.op == "IN" {
-		vals, err := f.in.values(e)
+		vals, hasNull, err := f.in.condValues(e)
 		if err != nil {
 			return false, err
 		}
+		if v == nil {
+			return hasNull, nil
+		}
 		for _, x := range vals {
-			if v != nil && types.Compare(f.col.Type, v, x) == 0 {
+			if types.Compare(f.col.Type, v, x) == 0 {
 				return true, nil
 			}
 		}

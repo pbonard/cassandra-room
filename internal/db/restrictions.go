@@ -77,6 +77,50 @@ func (v *valuesTerm) values(e *execCtx) ([][]byte, error) {
 	return out, nil
 }
 
+// condValues binds the values of an IN condition (ColumnCondition's
+// bindAndGetTerms): unlike a restriction's, they may hold null, which
+// matches a missing value, and unset values are left out. Only the list
+// as a whole must not be null or unset.
+func (v *valuesTerm) condValues(e *execCtx) (vals [][]byte, hasNull bool, err error) {
+	if v.list != nil {
+		b, st, err := v.list.bind(e)
+		if err != nil {
+			return nil, false, err
+		}
+		switch st {
+		case vNull:
+			return nil, false, invalidf("Invalid null list in IN condition")
+		case vUnset:
+			return nil, false, invalidf("Invalid 'unset' value in condition")
+		}
+		elems, err := types.SplitCollection(b, 1)
+		if err != nil {
+			return nil, false, invalidf("Invalid IN value for column %s", v.col.Name)
+		}
+		for _, x := range elems {
+			if x == nil {
+				hasNull = true
+			} else {
+				vals = append(vals, x)
+			}
+		}
+		return vals, hasNull, nil
+	}
+	for _, t := range v.in {
+		b, st, err := t.bind(e)
+		if err != nil {
+			return nil, false, err
+		}
+		switch st {
+		case vNull:
+			hasNull = true
+		case vSet:
+			vals = append(vals, b)
+		}
+	}
+	return vals, hasNull, nil
+}
+
 // bound is one side of a slice.
 type bound struct {
 	t    term

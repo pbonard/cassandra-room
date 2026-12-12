@@ -674,25 +674,9 @@ func (p *parser) relation() (Relation, error) {
 	case p.word("in"):
 		r.Op = "IN"
 		if p.isPunct("(") {
-			p.next()
-			l := &ListLiteral{}
-			if !p.punct(")") {
-				for {
-					v, err := p.term()
-					if err != nil {
-						return r, err
-					}
-					l.Elems = append(l.Elems, v)
-					if !p.punct(",") {
-						break
-					}
-				}
-				if err := p.expectPunct(")"); err != nil {
-					return r, err
-				}
-			}
-			r.Value = l
-			return r, nil
+			var err error
+			r.Value, err = p.inValues()
+			return r, err
 		}
 	case p.word("contains"):
 		r.Op = "CONTAINS"
@@ -710,6 +694,28 @@ func (p *parser) relation() (Relation, error) {
 	var err error
 	r.Value, err = p.term()
 	return r, err
+}
+
+// inValues parses the parenthesized values of IN (singleColumnInValues),
+// "(v1, v2, ...)", as a list literal: each element is a term of the
+// column's type. The caller has checked that the next token is "(".
+func (p *parser) inValues() (*ListLiteral, error) {
+	p.next()
+	l := &ListLiteral{}
+	if p.punct(")") {
+		return l, nil
+	}
+	for {
+		v, err := p.term()
+		if err != nil {
+			return nil, err
+		}
+		l.Elems = append(l.Elems, v)
+		if !p.punct(",") {
+			break
+		}
+	}
+	return l, p.expectPunct(")")
 }
 
 func isComparison(s string) bool {
@@ -1208,7 +1214,14 @@ func (p *parser) conditions() (bool, []Condition, error) {
 		default:
 			return false, nil, p.errorf("no viable alternative at input '%s'", t.text)
 		}
-		if cond.Value, err = p.term(); err != nil {
+		if cond.Op == "IN" && p.isPunct("(") {
+			// IN (v1, v2, ...): the values, not one tuple literal.
+			l, err := p.inValues()
+			if err != nil {
+				return false, nil, err
+			}
+			cond.Value = l
+		} else if cond.Value, err = p.term(); err != nil {
 			return false, nil, err
 		}
 		out = append(out, cond)
