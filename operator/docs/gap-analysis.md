@@ -6,8 +6,8 @@ cass-operator (their `main` branches, November 2026: the `apis/` and
 
 ## Can it deploy a cassandra-room cluster today?
 
-In principle, yes. Nothing has run on a real Kubernetes cluster yet. What
-has been tested:
+Yes, on kind: CI builds both images and runs an end-to-end test on a kind
+cluster (see below). What has been tested:
 
 - Every controller runs against a real API server (envtest), with a fake
   kubelet and fake nodes. This includes the multi-cluster tests with two
@@ -16,25 +16,37 @@ has been tested:
   loads and point-in-time restores run against a real cassandra-room
   binary (`internal/operator/e2e`).
 - The samples are validated by the CRDs.
+- On kind, with both images and the Helm chart (`internal/operator/kind`,
+  run by `operator/hack/kind/e2e.sh` and `.github/workflows/kind-e2e.yml`):
+  a data center of three nodes over three racks (one worker per zone),
+  writes over CQL, scale up to four nodes and down to three (read back at
+  `ALL`), a backup to an S3-compatible store (Garage), a restore, and the
+  cluster's deletion down to its volumes. Its first run found that the
+  operator could not delete a data center's volumes (its role lacked
+  `deletecollection` on persistentvolumeclaims, which envtest, running as
+  an administrator, does not check), so deleting a data center, or its
+  namespace, never finished.
 
 What a first real deployment needs:
 
 1. **Images.** Build and push cassandra-room's image (its `Dockerfile`) and
    the operator's (`operator/Dockerfile`, which also provides node-init and
    the backup agent). Then set them in the chart's `image` value and in the
-   `CassandraRoomCluster`'s `image`.
+   `CassandraRoomCluster`'s `image`. CI builds both, but does not push them
+   to a registry yet.
 2. **Install.** `helm install` or `kubectl apply -k config/default`, then
    apply `config/samples/single-dc.yaml`.
-3. **Check on kind, then a cloud cluster.** These are the things envtest
-   cannot show:
-   - pods restarting at new pod IPs;
-   - real PVC binding and pod scheduling with the anti-affinity rules;
-   - probe timings while a bootstrap streams data;
-   - running as the non-root user 65532 with `fsGroup`, which must be able
-     to write the volume;
-   - the agent's S3 access (IRSA or keys);
+3. **Check on a cloud cluster.** The kind test covers real PVC binding and
+   scheduling over zones, probes while nodes bootstrap and stream, the
+   non-root user with `fsGroup` writing the volume, and the
+   agent's S3 access with keys. Still unchecked:
+   - the anti-affinity rules (the test allows two nodes per worker, for its
+     fourth node on three workers);
+   - volume expansion (kind's storage class does not allow it);
+   - IRSA or instance roles for S3;
    - TLS secrets from cert-manager;
-   - LoadBalancer addresses.
+   - LoadBalancer addresses;
+   - pod restarts at new IPs under a rolling restart, and node replacement.
 4. **Multi-cluster.**
    - Create a kubeconfig secret per remote cluster, whose user can
      create, list and watch the operator's CRDs, secrets and configmaps
@@ -42,8 +54,8 @@ What a first real deployment needs:
    - Make the pod networks routable between clusters (or use
      `networking.mode: LoadBalancer` or `HostNetwork`).
 
-The CI does not yet build images or run an end-to-end test on kind. That
-is the first item below.
+The CI builds both images and runs the kind test on every push and pull
+request.
 
 ## What both have that is done here
 
@@ -73,10 +85,12 @@ is the first item below.
 
 ### 1. Must have before production
 
-- **Build images and run an end-to-end test on kind in CI.** Build both
-  images, install the chart, create a three-node data center, write with
-  cqlsh, scale up and down, back up to MinIO and restore. Nothing replaces
-  this.
+- **Extend the kind test.** It covers a data center's life (create, write,
+  scale up and down, back up, restore, delete). Still to add: rolling
+  restarts and image upgrades, replacing a node, TLS from cert-manager,
+  repairs, point-in-time and `Load` restores, and two data centers (one
+  kind cluster each, through `ClientConfig`).
+- **Publish the images** from CI (tagged by release and commit).
 
 ### 2. Operations users expect
 
