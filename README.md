@@ -121,7 +121,8 @@ schema tables for these objects (`system_schema.indexes`, `functions`,
   sstable format, so Cassandra's sstable files and tools (`sstableloader`,
   `sstabledump`, `sstablescrub`, `sstablepartitions`, ...) cannot be used.
   To copy data from Cassandra, use `cmd/cassandra-migration-tool`, which
-  refuses tables with lists, maps or counters.
+  refuses tables with lists, maps, counters or non-frozen user-defined
+  types.
 - Compaction strategies other than UCS: `SizeTieredCompactionStrategy`,
   `LeveledCompactionStrategy` and `TimeWindowCompactionStrategy` are
   accepted but run as UCS.

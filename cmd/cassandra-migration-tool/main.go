@@ -4,12 +4,16 @@
 // own timestamps and TTLs too. Each table is then compared on both sides.
 //
 // Run it with the services that write to the source stopped: a write after a table was copied isn't brought over.
-// It can run again: writes carry the source's timestamps, so a row copied twice ends the same.
+// Running it again only adds and overwrites: writes carry the source's timestamps, so a row copied twice ends the
+// same, but rows deleted, columns set to null and set elements removed on the source since the last run stay on the
+// destination. With -truncate, each destination table is emptied first, so a run copies the source as it is.
 //
-// A row with no regular column alive (its columns all in the primary key, or all null) is copied without a TTL: the
-// TTL of a row's primary key can't be read. Tables whose rows all expire this way can be left out (-skip).
+// A row with no regular column alive (its columns all in the primary key, or all null) is copied without a TTL of
+// its own (it gets the table's default_time_to_live, from the time of the copy): the TTL of a row's primary key can't
+// be read. Tables whose rows all expire this way can be left out (-skip).
 //
-// Lists, maps and counters are refused.
+// User-defined types are created before the tables. Lists, maps, counters and non-frozen user-defined types are
+// refused. Secondary indexes, materialized views and triggers aren't copied: they are listed as warnings.
 //
 // It connects to the given address of each cluster only, not to the other nodes it learns of, so it works through
 // a port forward. Logins come from SRC_CASSANDRA_USERNAME/SRC_CASSANDRA_PASSWORD and
@@ -23,12 +27,14 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -78,9 +84,15 @@ func main() {
 	skip := flag.String("skip", "", "comma-separated tables to leave out, in every keyspace: short-lived ones whose rows have no regular column to read their TTL from")
 	workers := flag.Int("workers", 16, "concurrent writes")
 	dryRun := flag.Bool("dry-run", false, "print the schema and count the source's rows, write nothing")
+	truncate := flag.Bool("truncate", false, "empty each destination table before copying into it, so rows deleted on the source since an earlier run go too")
 	flag.Parse()
 	if strings.TrimSpace(*keyspaces) == "" {
 		fmt.Fprintln(os.Stderr, "-keyspaces is required")
+		flag.Usage()
+		os.Exit(2)
+	}
+	if *workers < 1 {
+		fmt.Fprintln(os.Stderr, "-workers must be at least 1")
 		flag.Usage()
 		os.Exit(2)
 	}
@@ -116,16 +128,28 @@ func main() {
 		if ks = strings.TrimSpace(ks); ks == "" {
 			continue
 		}
-		tables, ksStmt, err := readSchema(ctx, srcSession, ks)
+		sch, err := readSchema(ctx, srcSession, ks)
 		if err != nil {
 			log.Fatalf("reading %s's schema: %v", ks, err)
 		}
-		log.Printf("%s", ksStmt)
+		for _, w := range sch.warnings {
+			log.Printf("WARNING: %s", w)
+		}
+		log.Printf("%s", sch.keyspace)
 		if !*dryRun {
-			if err := dstSession.Query(ksStmt).ExecContext(ctx); err != nil {
+			if err := dstSession.Query(sch.keyspace).ExecContext(ctx); err != nil {
 				log.Fatalf("creating keyspace %s: %v", ks, err)
 			}
 		}
+		for _, stmt := range sch.types {
+			log.Printf("%s", stmt)
+			if !*dryRun {
+				if err := dstSession.Query(stmt).ExecContext(ctx); err != nil {
+					log.Fatalf("creating a type in %s: %v", ks, err)
+				}
+			}
+		}
+		tables := sch.tables
 		for _, t := range tables {
 			if skipped[t.name] {
 				log.Printf("%s.%s: skipped", ks, t.name)
@@ -143,6 +167,11 @@ func main() {
 			}
 			if err := dstSession.Query(stmt).ExecContext(ctx); err != nil {
 				log.Fatalf("creating %s.%s: %v", ks, t.name, err)
+			}
+			if *truncate {
+				if err := dstSession.Query(fmt.Sprintf("TRUNCATE %q.%q", ks, t.name)).ExecContext(ctx); err != nil {
+					log.Fatalf("truncating %s.%s: %v", ks, t.name, err)
+				}
 			}
 			start := time.Now()
 			rows, writes, err := copyTable(ctx, srcSession, dstSession, t, *workers)
@@ -170,7 +199,7 @@ func main() {
 		}
 	}
 	if failed {
-		log.Fatal("some tables differ: copy again (it's idempotent) with the writers stopped, or look at those rows")
+		log.Fatal("some tables differ: with the writers stopped, copy again with -truncate (without it, a run only adds and overwrites), or look at those rows")
 	}
 }
 
@@ -206,10 +235,20 @@ func connect(e endpoint) (*gocql.Session, error) {
 	return gocql.NewSession(*cluster)
 }
 
-func readSchema(ctx context.Context, s *gocql.Session, ks string) ([]*table, string, error) {
+// schema is what readSchema found of a keyspace: the statements creating it and its types, in order, its tables, and
+// what isn't copied.
+type schema struct {
+	keyspace string
+	types    []string
+	tables   []*table
+	warnings []string
+}
+
+func readSchema(ctx context.Context, s *gocql.Session, ks string) (*schema, error) {
+	sch := &schema{}
 	var replication map[string]string
 	if err := s.Query(`SELECT replication FROM system_schema.keyspaces WHERE keyspace_name = ?`, ks).ScanContext(ctx, &replication); err != nil {
-		return nil, "", fmt.Errorf("keyspace %s: %w", ks, err)
+		return nil, fmt.Errorf("keyspace %s: %w", ks, err)
 	}
 	var parts []string
 	for k, v := range replication {
@@ -219,7 +258,18 @@ func readSchema(ctx context.Context, s *gocql.Session, ks string) ([]*table, str
 		parts = append(parts, fmt.Sprintf("'%s': '%s'", k, v))
 	}
 	sort.Strings(parts)
-	ksStmt := fmt.Sprintf("CREATE KEYSPACE IF NOT EXISTS %q WITH replication = {%s}", ks, strings.Join(parts, ", "))
+	sch.keyspace = fmt.Sprintf("CREATE KEYSPACE IF NOT EXISTS %q WITH replication = {%s}", ks, strings.Join(parts, ", "))
+
+	udts, err := readTypes(ctx, s, ks)
+	if err != nil {
+		return nil, err
+	}
+	if sch.types, err = createTypes(ks, udts); err != nil {
+		return nil, err
+	}
+	if sch.warnings, err = notCopied(ctx, s, ks); err != nil {
+		return nil, err
+	}
 
 	tables := map[string]*table{}
 	iter := s.Query(`SELECT table_name, default_time_to_live FROM system_schema.tables WHERE keyspace_name = ?`, ks).IterContext(ctx)
@@ -229,7 +279,7 @@ func readSchema(ctx context.Context, s *gocql.Session, ks string) ([]*table, str
 		tables[name] = &table{keyspace: ks, name: name, defaultTTL: ttl}
 	}
 	if err := iter.Close(); err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
 	iter = s.Query(`SELECT table_name, column_name, kind, position, clustering_order, type
@@ -250,16 +300,18 @@ func readSchema(ctx context.Context, s *gocql.Session, ks string) ([]*table, str
 			case strings.HasPrefix(c.typ, "set<"):
 				t.sets = append(t.sets, c)
 			case strings.HasPrefix(c.typ, "list<"), strings.HasPrefix(c.typ, "map<"), c.typ == "counter":
-				return nil, "", fmt.Errorf("%s.%s: column %s is %s, which this tool doesn't copy", ks, name, c.name, c.typ)
+				return nil, fmt.Errorf("%s.%s: column %s is %s, which this tool doesn't copy", ks, name, c.name, c.typ)
+			case udts.has(c.typ):
+				return nil, fmt.Errorf("%s.%s: column %s is a non-frozen %s, which this tool doesn't copy", ks, name, c.name, c.typ)
 			default:
 				t.scalars = append(t.scalars, c)
 			}
 		default:
-			return nil, "", fmt.Errorf("%s.%s: column %s is %s, which this tool doesn't copy", ks, name, c.name, c.kind)
+			return nil, fmt.Errorf("%s.%s: column %s is %s, which this tool doesn't copy", ks, name, c.name, c.kind)
 		}
 	}
 	if err := iter.Close(); err != nil {
-		return nil, "", err
+		return nil, err
 	}
 
 	var out []*table
@@ -270,7 +322,102 @@ func readSchema(ctx context.Context, s *gocql.Session, ks string) ([]*table, str
 		out = append(out, t)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
-	return out, ksStmt, nil
+	sch.tables = out
+	return sch, nil
+}
+
+type udt struct {
+	name               string
+	fieldNames, fields []string // field names and their types, as system_schema.types has them
+}
+
+type udtSet map[string]*udt
+
+// has reports whether typ, a column's type as system_schema.columns writes it, is one of the types (non-frozen).
+func (u udtSet) has(typ string) bool {
+	_, ok := u[unquote(typ)]
+	return ok
+}
+
+func unquote(name string) string {
+	if len(name) >= 2 && name[0] == '"' && name[len(name)-1] == '"' {
+		return strings.ReplaceAll(name[1:len(name)-1], `""`, `"`)
+	}
+	return name
+}
+
+func readTypes(ctx context.Context, s *gocql.Session, ks string) (udtSet, error) {
+	out := udtSet{}
+	iter := s.Query(`SELECT type_name, field_names, field_types FROM system_schema.types WHERE keyspace_name = ?`, ks).IterContext(ctx)
+	var u udt
+	for iter.Scan(&u.name, &u.fieldNames, &u.fields) {
+		c := u
+		out[c.name] = &c
+		u = udt{}
+	}
+	return out, iter.Close()
+}
+
+// createTypes returns the CREATE TYPE statements of the types, each after the types its fields use.
+func createTypes(ks string, udts udtSet) ([]string, error) {
+	pending := map[string]bool{}
+	for n := range udts {
+		pending[n] = true
+	}
+	uses := func(u *udt) bool { // whether u's fields use a type not created yet
+		for _, f := range u.fields {
+			for _, w := range strings.FieldsFunc(f, func(r rune) bool { return strings.ContainsRune("<>, ", r) }) {
+				if n := unquote(w); n != u.name && pending[n] {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	var out []string
+	for len(pending) > 0 {
+		var ready []string
+		for n := range pending {
+			if !uses(udts[n]) {
+				ready = append(ready, n)
+			}
+		}
+		if len(ready) == 0 {
+			return nil, fmt.Errorf("%s: the types %v use each other", ks, pending)
+		}
+		sort.Strings(ready)
+		for _, n := range ready {
+			u := udts[n]
+			var defs []string
+			for i, f := range u.fieldNames {
+				defs = append(defs, fmt.Sprintf("%q %s", f, u.fields[i]))
+			}
+			out = append(out, fmt.Sprintf("CREATE TYPE IF NOT EXISTS %q.%q (%s)", ks, n, strings.Join(defs, ", ")))
+			delete(pending, n)
+		}
+	}
+	return out, nil
+}
+
+// notCopied lists the keyspace's secondary indexes, materialized views and triggers, which this tool doesn't create.
+func notCopied(ctx context.Context, s *gocql.Session, ks string) ([]string, error) {
+	var out []string
+	for _, q := range []struct{ what, query string }{
+		{"secondary index", `SELECT table_name, index_name FROM system_schema.indexes WHERE keyspace_name = ?`},
+		{"materialized view", `SELECT base_table_name, view_name FROM system_schema.views WHERE keyspace_name = ?`},
+		{"trigger", `SELECT table_name, trigger_name FROM system_schema.triggers WHERE keyspace_name = ?`},
+	} {
+		iter := s.Query(q.query, ks).IterContext(ctx)
+		var table, name string
+		for iter.Scan(&table, &name) {
+			out = append(out, fmt.Sprintf("%s.%s: the %s %s isn't copied (cassandra-room has none; create it yourself on another destination)", ks, table, q.what, name))
+		}
+		if err := iter.Close(); err != nil {
+			return nil, fmt.Errorf("%s: reading %ss: %w", ks, q.what, err)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 func createTable(t *table) string {
@@ -371,6 +518,9 @@ func copyTable(ctx context.Context, src, dst *gocql.Session, t *table, workers i
 			err = rerr
 			break
 		}
+		for i := range ns {
+			rd.Values[nk+ns+nset+2*i] = new(*int64) // nil when the cell is null, unlike a timestamp of 0
+		}
 		if !iter.Scan(rd.Values...) {
 			break
 		}
@@ -389,10 +539,11 @@ func copyTable(ctx context.Context, src, dst *gocql.Session, t *table, workers i
 		}
 		groups := map[stamp][]int{}
 		for i := range ns {
-			ts, ttl := asInt64(meta[2*i]), int(asInt64(meta[2*i+1]))
-			if ts == 0 { // null: no cell
+			wt := meta[2*i].(*int64)
+			if wt == nil { // null: no cell
 				continue
 			}
+			ts, ttl := *wt, int(asInt64(meta[2*i+1]))
 			groups[stamp{ts, ttl}] = append(groups[stamp{ts, ttl}], i)
 		}
 		for st, cols := range groups {
@@ -510,6 +661,44 @@ type rowSnapshot struct {
 	ttls  []int64 // of each scalar
 }
 
+// cqlText formats a value unambiguously: strings quoted, blobs in hex, collections and UDTs element by element (with
+// their strings quoted too), so that distinct values never print the same.
+func cqlText(v any) string {
+	rv := reflect.ValueOf(v)
+	if !rv.IsValid() {
+		return "null"
+	}
+	if (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Map || rv.Kind() == reflect.Slice) && rv.IsNil() {
+		return "null"
+	}
+	switch x := v.(type) {
+	case string:
+		return strconv.Quote(x)
+	case []byte:
+		return "0x" + hex.EncodeToString(x)
+	case fmt.Stringer: // uuid, inet, timestamp, decimal, ...
+		return x.String()
+	}
+	switch rv.Kind() {
+	case reflect.Pointer:
+		return cqlText(rv.Elem().Interface())
+	case reflect.Slice, reflect.Array:
+		elems := make([]string, rv.Len())
+		for i := range elems {
+			elems[i] = cqlText(rv.Index(i).Interface())
+		}
+		return "[" + strings.Join(elems, ", ") + "]"
+	case reflect.Map:
+		var entries []string
+		for _, k := range rv.MapKeys() {
+			entries = append(entries, cqlText(k.Interface())+": "+cqlText(rv.MapIndex(k).Interface()))
+		}
+		sort.Strings(entries)
+		return "{" + strings.Join(entries, ", ") + "}"
+	}
+	return fmt.Sprintf("%v", v)
+}
+
 func snapshot(ctx context.Context, s *gocql.Session, t *table) (map[string]rowSnapshot, error) {
 	nk, ns, nv := len(t.keys()), len(t.scalars), len(t.scalars)+len(t.sets)
 	out := map[string]rowSnapshot{}
@@ -518,6 +707,9 @@ func snapshot(ctx context.Context, s *gocql.Session, t *table) (map[string]rowSn
 		rd, err := iter.RowData()
 		if err != nil {
 			return nil, err
+		}
+		for i := range ns {
+			rd.Values[nk+nv+2*i] = new(*int64) // nil when the cell is null, unlike a timestamp of 0
 		}
 		if !iter.Scan(rd.Values...) {
 			break
@@ -529,12 +721,12 @@ func snapshot(ctx context.Context, s *gocql.Session, t *table) (map[string]rowSn
 		var r rowSnapshot
 		var cells []string
 		for i := range ns {
-			wt, ttl := v[nk+nv+2*i], v[nk+nv+2*i+1]
-			if asInt64(wt) == 0 {
+			wt, ttl := v[nk+nv+2*i].(*int64), v[nk+nv+2*i+1]
+			if wt == nil {
 				cells = append(cells, "null") // a null scalar reads as its type's zero value
 				continue
 			}
-			cells = append(cells, fmt.Sprintf("%v@%v", v[nk+i], wt))
+			cells = append(cells, fmt.Sprintf("%s@%d", cqlText(v[nk+i]), *wt))
 			r.ttls = append(r.ttls, asInt64(ttl))
 		}
 		for i := ns; i < nv; i++ {
@@ -543,10 +735,14 @@ func snapshot(ctx context.Context, s *gocql.Session, t *table) (map[string]rowSn
 				cells = append(cells, "[]")
 				continue
 			}
-			cells = append(cells, fmt.Sprintf("%v", v[nk+i]))
+			cells = append(cells, cqlText(v[nk+i]))
 		}
 		r.cells = strings.Join(cells, " ")
-		out[fmt.Sprint(v[:nk]...)] = r
+		keys := make([]string, nk)
+		for i := range keys {
+			keys[i] = cqlText(v[i])
+		}
+		out[strings.Join(keys, ", ")] = r
 	}
 	return out, iter.Close()
 }
