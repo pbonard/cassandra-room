@@ -4,9 +4,10 @@
 #   end-to-end test on kind (operator/hack/kind/e2e.sh): a data center of
 #   three nodes, writes over CQL, scale up and down, a backup to Garage (S3)
 #   and a restore. Every pull request and push.
-# publish: once kind-e2e passes on a push to main, pushes both images to
-#   GHCR (linux/amd64), ghcr.io/pbonard/cassandra-room and
-#   ghcr.io/pbonard/cassandra-room-operator, tagged "latest" and
+# publish: once kind-e2e passes on a push to main, pushes the images to
+#   GHCR (linux/amd64), ghcr.io/pbonard/cassandra-room,
+#   ghcr.io/pbonard/cassandra-room-operator and
+#   ghcr.io/pbonard/cassandra-migration-tool, tagged "latest" and
 #   "sha-<commit>".
 name: ci
 
@@ -84,10 +85,13 @@ jobs:
       contents: read
       packages: write
     strategy:
+      # one image failing doesn't stop the others from being published
+      fail-fast: false
       matrix:
         include:
         - {image: cassandra-room, file: Dockerfile, scope: server}
         - {image: cassandra-room-operator, file: operator/Dockerfile, scope: operator}
+        - {image: cassandra-migration-tool, file: cmd/cassandra-migration-tool/Dockerfile, scope: migration-tool}
     steps:
     - uses: actions/checkout@v4
 
