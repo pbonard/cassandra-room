@@ -1,0 +1,71 @@
+# Garage (https://garagehq.deuxfleurs.fr), a single-node S3-compatible
+# store for the end-to-end test's backups. e2e.sh applies it, then creates
+# the layout, the key (garage-credentials) and the bucket with the garage
+# CLI. Test values only: the secrets below are not secret.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: garage
+data:
+  garage.toml: |
+    metadata_dir = "/var/lib/garage/meta"
+    data_dir = "/var/lib/garage/data"
+    db_engine = "sqlite"
+    replication_factor = 1
+    rpc_bind_addr = "0.0.0.0:3901"
+    rpc_public_addr = "127.0.0.1:3901"
+    rpc_secret = "1799bccfd7411eddcf9ebd316bc1f5287ad12a68094e1c6ac6abde7e6feae1ec"
+
+    [s3_api]
+    s3_region = "garage"
+    api_bind_addr = "0.0.0.0:3900"
+
+    [admin]
+    api_bind_addr = "0.0.0.0:3903"
+---
+# The backup agents' credentials (the key e2e.sh imports into Garage).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: garage-credentials
+stringData:
+  access_key_id: GK31c2f218a2e44f485b94239e
+  secret_access_key: b892c0665f0ada8a4755dae98baa3b133590e11dae3bcc1f9d769d67f16c3835
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: garage
+  labels: {app: garage}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: garage}
+  template:
+    metadata:
+      labels: {app: garage}
+    spec:
+      containers:
+      - name: garage
+        image: dxflrs/garage:v2.1.0
+        ports:
+        - {name: s3, containerPort: 3900}
+        readinessProbe:
+          tcpSocket: {port: 3900}
+        volumeMounts:
+        - {name: config, mountPath: /etc/garage.toml, subPath: garage.toml}
+        - {name: data, mountPath: /var/lib/garage}
+      volumes:
+      - name: config
+        configMap: {name: garage}
+      - name: data
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: garage
+spec:
+  selector: {app: garage}
+  ports:
+  - {name: s3, port: 3900, targetPort: 3900}

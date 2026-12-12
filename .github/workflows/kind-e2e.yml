@@ -1,0 +1,70 @@
+# Builds the server's and the operator's images and runs the end-to-end
+# test on kind (operator/hack/kind/e2e.sh): a data center of three nodes,
+# writes over CQL, scale up and down, a backup to Garage (S3) and a restore.
+name: kind e2e
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: kind-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  kind-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+
+    - uses: docker/setup-buildx-action@v3
+
+    - name: Build the server's image
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        file: Dockerfile
+        tags: cassandra-room:e2e
+        load: true
+        cache-from: type=gha,scope=server
+        cache-to: type=gha,mode=max,scope=server
+
+    - name: Build the operator's image
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        file: operator/Dockerfile
+        tags: cassandra-room-operator:e2e
+        load: true
+        cache-from: type=gha,scope=operator
+        cache-to: type=gha,mode=max,scope=operator
+
+    # kubectl and helm come with the runner's image.
+    - name: Install kind
+      run: |
+        go install sigs.k8s.io/kind@v0.31.0
+        echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+    - name: End-to-end test
+      env:
+        SKIP_BUILD: "1"
+        ARTIFACTS: ${{ runner.temp }}/e2e-artifacts
+      run: operator/hack/kind/e2e.sh
+
+    - name: Upload diagnostics
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: kind-e2e-diagnostics
+        path: ${{ runner.temp }}/e2e-artifacts
+        if-no-files-found: ignore

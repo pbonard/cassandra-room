@@ -1,0 +1,13 @@
+# The kind cluster of the end-to-end test (operator/hack/kind/e2e.sh): a
+# control plane and three workers, one per zone, so that each of the data
+# center's racks has a node of its own.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+- role: worker
+  labels: {topology.kubernetes.io/zone: zone-a}
+- role: worker
+  labels: {topology.kubernetes.io/zone: zone-b}
+- role: worker
+  labels: {topology.kubernetes.io/zone: zone-c}

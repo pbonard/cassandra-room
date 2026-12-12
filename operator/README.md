@@ -362,6 +362,23 @@ make build                # bin/cassandra-room-operator
   through the agent.
 - **`internal/operator/samples`:** creates every sample on the API server, which
   validates them against the CRDs, and checks the CRDs' validation rules.
+- **`internal/operator/kind`:** the end-to-end test on a real Kubernetes
+  cluster, with both images. `hack/kind/e2e.sh` builds the images, creates
+  a kind cluster (three workers, one per zone), loads the images, installs
+  the chart, runs [Garage](https://garagehq.deuxfleurs.fr) as the S3 store,
+  routes the pod network from the host (the test talks CQL to the pods'
+  IPs: Linux, root or sudo), then runs the test: a data center of three
+  nodes over three racks, writes, scale up to four and down to three
+  (checked at `ALL`), a backup to Garage (its objects checked), changes, a
+  restore (the backup's rows, and only those), and the cluster's deletion
+  (pods and volumes gone). On failure, the objects, events and every
+  pod's logs go to `$ARTIFACTS`. CI runs it on every push and pull request
+  (`.github/workflows/kind-e2e.yml`).
+
+  ```
+  operator/hack/kind/e2e.sh                  # from the repository's root
+  KEEP_CLUSTER=1 operator/hack/kind/e2e.sh   # keep the kind cluster, to run again on it
+  ```
 
 ## Metrics
 
