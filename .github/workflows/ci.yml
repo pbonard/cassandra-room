@@ -1,0 +1,120 @@
+# CI.
+#
+# kind-e2e: builds the server's and the operator's images and runs the
+#   end-to-end test on kind (operator/hack/kind/e2e.sh): a data center of
+#   three nodes, writes over CQL, scale up and down, a backup to Garage (S3)
+#   and a restore. Every pull request and push.
+# publish: once kind-e2e passes on a push to main, pushes both images to
+#   GHCR (linux/amd64), ghcr.io/pbonard/cassandra-room and
+#   ghcr.io/pbonard/cassandra-room-operator, tagged "latest" and
+#   "sha-<commit>".
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  kind-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: go.mod
+
+    - uses: docker/setup-buildx-action@v3
+
+    - name: Build the server's image
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        file: Dockerfile
+        tags: cassandra-room:e2e
+        load: true
+        cache-from: type=gha,scope=server
+        cache-to: type=gha,mode=max,scope=server
+
+    - name: Build the operator's image
+      uses: docker/build-push-action@v6
+      with:
+        context: .
+        file: operator/Dockerfile
+        tags: cassandra-room-operator:e2e
+        load: true
+        cache-from: type=gha,scope=operator
+        cache-to: type=gha,mode=max,scope=operator
+
+    # kubectl and helm come with the runner's image.
+    - name: Install kind
+      run: |
+        go install sigs.k8s.io/kind@v0.31.0
+        echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+    - name: End-to-end test
+      env:
+        SKIP_BUILD: "1"
+        ARTIFACTS: ${{ runner.temp }}/e2e-artifacts
+      run: operator/hack/kind/e2e.sh
+
+    - name: Upload diagnostics
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: kind-e2e-diagnostics
+        path: ${{ runner.temp }}/e2e-artifacts
+        if-no-files-found: ignore
+
+  publish:
+    needs: kind-e2e
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+        - {image: cassandra-room, file: Dockerfile, scope: server}
+        - {image: cassandra-room-operator, file: operator/Dockerfile, scope: operator}
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: docker/setup-buildx-action@v3
+
+    - uses: docker/login-action@v3
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - id: meta
+      uses: docker/metadata-action@v5
+      with:
+        images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+        flavor: latest=false
+        tags: |
+          type=raw,value=latest
+          type=sha,format=short
+
+    - uses: docker/build-push-action@v6
+      with:
+        context: .
+        file: ${{ matrix.file }}
+        platforms: linux/amd64
+        push: true
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha,scope=${{ matrix.scope }}
+        cache-to: type=gha,mode=max,scope=${{ matrix.scope }}

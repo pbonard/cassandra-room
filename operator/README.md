@@ -40,15 +40,28 @@ internal/operator/
 
 ## Install
 
+CI publishes both images to GHCR (linux/amd64) at every merge to `main`,
+once the kind test passes, tagged `latest` and `sha-<commit>`:
+
+- `ghcr.io/pbonard/cassandra-room`: the server;
+- `ghcr.io/pbonard/cassandra-room-operator`: the operator, node-init and
+  the backup agent.
+
 ```
-kubectl apply -k operator/config/default
-# or
 helm install cassandra-room-operator operator/charts/cassandra-room-operator -n cassandra-room-system --create-namespace
+# or
+kubectl apply -k operator/config/default
 ```
 
-The image is built from `operator/Dockerfile` (`make docker-build` in
-`operator/`, with the repository's root as the build context); the server's
-from the root `Dockerfile`.
+Both use `latest`, as do the samples (the `CassandraRoomCluster`'s
+`image`). To pin a build, use its `sha-<commit>` tag
+(`--set image.tag=sha-1a2b3c4`, and the same tag for the server); a pinned
+tag is also the way to get a newer build onto nodes that already pulled
+`latest`, the chart's pull policy being `IfNotPresent`.
+
+The images are built from `operator/Dockerfile` (`make docker-build` in
+`operator/`, with the repository's root as the build context) and the root
+`Dockerfile`.
 
 ## A data center
 
