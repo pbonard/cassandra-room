@@ -2,6 +2,7 @@ package accord
 
 import (
 	"container/heap"
+	"slices"
 	"time"
 )
 
@@ -63,6 +64,13 @@ type stalled struct {
 // others, and requeues each for its next deadline.
 func (s *store) progressLocked(now time.Time) (todo []stalled, undurable []*applyReq) {
 	n := s.n
+	// The queue keeps the room of its longest (every command replayed at
+	// startup is queued): returned once it holds a quarter of it or less.
+	defer func() {
+		if c := cap(s.progress); c > 4096 && len(s.progress) < c/4 {
+			s.progress = slices.Clone(s.progress)
+		}
+	}()
 	for len(s.progress) > 0 && !s.progress[0].at.After(now) {
 		e := heap.Pop(&s.progress).(progressEntry)
 		c := s.cmds[e.id]
@@ -78,6 +86,7 @@ func (s *store) progressLocked(now time.Time) (todo []stalled, undurable []*appl
 			// coordinator stopped before telling them all (Persist), or
 			// this replica missed that it did. The home shard finishes
 			// the job, the other replicas later if it does not.
+			s.reloadLocked(c)
 			undurable = append(undurable, &applyReq{ID: c.ID, ExecuteAt: c.ExecuteAt, UniqueHLC: c.UniqueHLC,
 				Deps: c.Deps, Scope: c.Scope, Txn: c.Txn, Writes: c.Writes, Result: c.Result})
 			c.lastChange = now
@@ -191,5 +200,5 @@ func (s *store) cleanupLocked(c *command, now time.Time) bool {
 		s.truncateOneLocked(c)
 	}
 	s.compactMajorityOneLocked(c)
-	return s.forgetOneLocked(c, now, map[Range]Timestamp{})
+	return s.forgetOneLocked(c, now)
 }

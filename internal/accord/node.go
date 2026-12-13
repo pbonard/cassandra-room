@@ -115,6 +115,12 @@ type Config struct {
 	// journal from before), as of the transaction's epoch. Ids already in
 	// their form are returned as they are.
 	Canonical func(id NodeID, epoch int64) NodeID
+	// CacheBytes bounds the memory the heavy fields of the commands kept
+	// in full take, over every command store (Cassandra's accord.cache_size):
+	// past it, those of finished commands are dropped and read back from
+	// the journal when needed (cache.go). 0: no limit. Only with a journal
+	// that reads records back (CommandLoader).
+	CacheBytes int64
 	// Privileged, if set, reports whether this node may coordinate with
 	// the privileged coordinator fast path now (every node judges such a
 	// transaction's quorums alike); not set, it always may (unless
@@ -157,6 +163,11 @@ type Node struct {
 	// failure. Each attempt is a new sync point, whose record stays until a
 	// recovery finishes it: retried at every tick of the progress log while
 	// a quorum is unreachable, they piled up by the thousand.
+	// topoGen counts the topologies set: what was computed from them is
+	// stale once it moved (store.covers).
+	topoGen atomic.Int64
+	// storesKnown: the journal recorded the number of command stores.
+	storesKnown bool
 	syncRetryAt atomic.Int64
 	syncBackoff time.Duration
 	metrics     metrics
@@ -212,31 +223,11 @@ func NewNode(cfg Config) (*Node, error) {
 	n := &Node{cfg: cfg, clock: NewClock(cfg.Now), topos: map[int64]*Topology{}, stop: make(chan struct{}),
 		persisting: make(chan struct{}, maxPersisting)}
 	n.ctx, n.cancel = context.WithCancel(context.Background())
-	recs, err := cfg.Journal.Load()
-	if err != nil {
+	if err := n.loadJournal(); err != nil {
 		return nil, err
 	}
-	// The number of stores is kept across restarts: records name their
-	// store, and keys are placed by it. A journal from before the stores
-	// were split holds one.
-	count, known := cfg.CommandStores, false
-	if count <= 0 {
-		count = defaultStores()
-	}
-	for _, c := range recs {
-		if c.ID == storesRecordID && c.Stores > 0 {
-			count, known = c.Stores, true
-		}
-	}
-	if !known && len(recs) > 0 {
-		count = 1
-	}
-	n.s = newCommandStores(n, count)
-	if err := n.s.replay(recs); err != nil {
-		return nil, err
-	}
-	if !known {
-		if err := cfg.Journal.Append(&Command{ID: storesRecordID, Stores: count}); err != nil {
+	if !n.storesKnown {
+		if err := cfg.Journal.Append(&Command{ID: storesRecordID, Stores: len(n.s.all)}); err != nil {
 			return nil, err
 		}
 	}
@@ -275,6 +266,7 @@ func (n *Node) SetTopology(t *Topology) {
 	n.topoMu.Lock()
 	n.topos[t.Epoch] = t
 	n.latest = max(n.latest, t.Epoch)
+	n.topoGen.Add(1)
 	// Recent epochs are kept, and every epoch from the synchronised one
 	// on: phases still need their quorums.
 	for e := range n.topos {
@@ -906,6 +898,9 @@ type metrics struct {
 	// lateOwned counts transactions applied here without a key this node
 	// owned at the epoch they executed at (an invariant: always 0).
 	lateOwned atomic.Int64
+	// shrunk and reloaded count commands whose heavy fields were dropped to
+	// keep within the cache budget, and read back from the journal.
+	shrunk, reloaded atomic.Int64
 }
 
 // Stats are a node's Accord metrics and state (for virtual tables).
@@ -921,6 +916,12 @@ type Stats struct {
 	Commands, Keys, Barriers, Redundant int
 	// Bootstrapped is the number of ranges with a bootstrap point.
 	Bootstrapped int
+	// Shrunk and Reloaded count commands whose heavy fields were dropped to
+	// keep within the cache budget (Config.CacheBytes), and read back from
+	// the journal; CacheBytes is what the heavy fields of the commands kept
+	// in full take.
+	Shrunk, Reloaded int64
+	CacheBytes       int64
 	// SyncPointRecords counts the finished sync points kept that carry no
 	// redundancy bound: those durability rounds have yet to cover, after
 	// which they are forgotten (0 or near it once rounds have run).
@@ -939,7 +940,7 @@ func (n *Node) Stats() Stats {
 		Recoveries: m.recoveries.Load(), Invalidations: m.invalidations.Load(), EphemeralReads: m.ephemeralReads.Load(),
 		RangeReads: m.rangeReads.Load(), SyncPoints: m.syncPoints.Load(), DurabilityRounds: m.durableRounds.Load(), MajorityRounds: m.majorityRounds.Load(), PersistShed: m.persistShed.Load(),
 		Preempted: m.preempted.Load(), Stale: m.stale.Load(), Timeouts: m.timeouts.Load(), EpochSyncs: m.epochSyncs.Load(), JournalErrors: m.journalErrors.Load(), LateOwned: m.lateOwned.Load(),
-		ReplicaExecuted: m.replicaExecuted.Load(), ExecutedHere: m.executedHere.Load(),
+		ReplicaExecuted: m.replicaExecuted.Load(), ExecutedHere: m.executedHere.Load(), Shrunk: m.shrunk.Load(), Reloaded: m.reloaded.Load(),
 		Epoch: n.epoch(), SyncedEpoch: n.synced.Load()}
 	// Commands are counted once; bounds are kept by every store (the
 	// largest count).
@@ -956,6 +957,7 @@ func (n *Node) Stats() Stats {
 		st.Keys += len(s.keys)
 		st.Barriers, st.Redundant = max(st.Barriers, len(s.barriers)), max(st.Redundant, len(s.redundant))
 		st.Bootstrapped = max(st.Bootstrapped, len(s.bootstrapped))
+		st.CacheBytes += s.cache.heavy
 	}
 	n.s.unlockAll()
 	st.Commands = len(ids)

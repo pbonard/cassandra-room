@@ -497,3 +497,94 @@ func TestSegmentJournalReopenFails(t *testing.T) {
 	defer j.Close()
 	checkJournal(t, j, want)
 }
+
+// journalSize returns the bytes of a journal's segment files.
+func journalSize(t *testing.T, fs vfs.FS, dir string) int64 {
+	t.Helper()
+	names, err := fs.List(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int64
+	for _, name := range names {
+		st, err := fs.Stat(fs.PathJoin(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		n += st.Size()
+	}
+	return n
+}
+
+// waitCompacted waits for the journal's background compaction to end.
+func waitCompacted(j *SegmentJournal) {
+	j.mu.Lock()
+	for j.compact {
+		j.compactC.Wait()
+	}
+	j.mu.Unlock()
+}
+
+// TestSegmentJournalCompactsDeletions: deleting most commands (a node
+// forgetting a backlog of records) writes little, filling no segment; the
+// segments of what was deleted are compacted all the same, while running
+// and when the journal opens, and the index forgets the deletions. A node
+// kept 30 segments (580 MB) of deleted records, and an index entry for
+// each, for good.
+func TestSegmentJournalCompactsDeletions(t *testing.T) {
+	for _, reopen := range []bool{false, true} {
+		t.Run(fmt.Sprint("reopen=", reopen), func(t *testing.T) {
+			fs := vfs.NewMem()
+			const seg = 64 << 10
+			j, err := OpenSegmentJournal(fs, "j", seg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := rand.New(rand.NewPCG(7, 8))
+			want := model{}
+			var ids []TxnID
+			for len(ids) < 4000 {
+				c := randCommand(r)
+				if _, dup := want[c.ID]; dup {
+					continue
+				}
+				ids = append(ids, c.ID)
+				want[c.ID] = c
+				if err := j.AppendBatch([]Record{{ID: c.ID, Data: encodeCommand(c)}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			waitCompacted(j)
+			full := journalSize(t, fs, "j")
+			// Forget all but 20, in batches as the stores do.
+			for i := 20; i < len(ids); i += 100 {
+				var recs []Record
+				for _, id := range ids[i:min(i+100, len(ids))] {
+					recs = append(recs, Record{ID: id})
+					delete(want, id)
+				}
+				if err := j.AppendBatch(recs); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if reopen {
+				j.Close()
+				if j, err = OpenSegmentJournal(fs, "j", seg); err != nil {
+					t.Fatal(err)
+				}
+			}
+			defer j.Close()
+			waitCompacted(j)
+			checkJournal(t, j, want)
+			if size := journalSize(t, fs, "j"); size > full/4 {
+				t.Fatalf("journal %d bytes after deleting all but 20 of 4000 commands, %d before", size, full)
+			}
+			j.mu.Lock()
+			entries := len(j.index)
+			j.mu.Unlock()
+			if entries > 1000 {
+				t.Fatalf("%d index entries for 20 commands", entries)
+			}
+		})
+	}
+}

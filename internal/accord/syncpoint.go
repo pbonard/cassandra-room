@@ -110,6 +110,7 @@ func (s *store) markRedundant(id TxnID, ranges []Range) error {
 func (s *store) markRedundantLocked2(id TxnID, ranges []Range) error {
 	for _, r := range ranges {
 		s.redundant = addBound(s.redundant, r, id.Timestamp)
+		s.covers = nil
 		s.barriers = addBound(s.barriers, r, id.Timestamp)
 	}
 	s.boundsMoved = true
@@ -567,12 +568,17 @@ func (n *Node) replicatedParts(r Range) []Range {
 	return out
 }
 
-// syncPointCover returns, for a sync point's range, the oldest redundancy
-// bound over the parts of it this node replicates (minCover), cached in
-// covers for the sweep or round it is called in: max when it replicates no
-// part of it.
-func (s *store) syncPointCoverLocked(r Range, covers map[Range]Timestamp) Timestamp {
-	if ts, ok := covers[r]; ok {
+// syncPointCoverLocked returns, for a sync point's range, the oldest
+// redundancy bound over the parts of it this node replicates (minCover):
+// max when it replicates no part of it. Cached (store.covers): splitting a
+// range by its replicas, for each of thousands of records kept, allocated
+// gigabytes in seconds.
+func (s *store) syncPointCoverLocked(r Range) Timestamp {
+	topo, synced := s.n.topoGen.Load(), s.n.synced.Load()
+	if s.covers == nil || s.coversTopo != topo || s.coversSync != synced {
+		s.covers, s.coversTopo, s.coversSync = map[Range]Timestamp{}, topo, synced
+	}
+	if ts, ok := s.covers[r]; ok {
 		return ts
 	}
 	var out Timestamp
@@ -586,14 +592,14 @@ func (s *store) syncPointCoverLocked(r Range, covers map[Range]Timestamp) Timest
 	if first {
 		out = Timestamp{Epoch: math.MaxInt64}
 	}
-	covers[r] = out
+	s.covers[r] = out
 	return out
 }
 
 // staleSyncPointsLocked reports whether a finished sync point overlapping a
 // range is not under the redundancy bounds of the parts of it this node
 // replicates yet: a durability round is needed for it to be forgotten.
-func (s *store) staleSyncPointsLocked(r Range, covers map[Range]Timestamp) bool {
+func (s *store) staleSyncPointsLocked(r Range) bool {
 	for _, c := range s.cmds {
 		if c.Txn == nil || c.Txn.Kind != SyncPoint || c.Redundant {
 			continue
@@ -604,7 +610,7 @@ func (s *store) staleSyncPointsLocked(r Range, covers map[Range]Timestamp) bool 
 			continue
 		}
 		for _, sr := range c.Txn.Ranges {
-			if part, ok := sr.intersect(r); ok && s.syncPointCoverLocked(part, covers).Less(c.ID.Timestamp) {
+			if part, ok := sr.intersect(r); ok && s.syncPointCoverLocked(part).Less(c.ID.Timestamp) {
 				return true
 			}
 		}
@@ -620,7 +626,7 @@ func (s *store) staleSyncPointsLocked(r Range, covers map[Range]Timestamp) bool 
 func (s *store) dirty(r Range) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.staleSyncPointsLocked(r, map[Range]Timestamp{}) {
+	if s.staleSyncPointsLocked(r) {
 		return true
 	}
 	i := sort.Search(len(s.sorted), func(i int) bool { return s.sorted[i].key.Token >= r.Lo })

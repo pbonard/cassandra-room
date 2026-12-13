@@ -37,6 +37,33 @@ truncated (after `RetainApplied`, default 1 min) to just its ID, status,
 and timestamp, and eventually forgotten (removed from memory and journal)
 once below the durability sync-point bound.
 
+Memory holds every command, but not necessarily all of each (`cache.go`,
+Cassandra's `AccordCache`): past a budget (`Config.CacheBytes`, the
+server's `-accord-cache-size`, by default 10% of the container's memory as
+Cassandra's `accord.cache_size` is 10% of the heap), the heavy fields of
+finished commands (dependencies, writes, result, the transaction's
+statements) are dropped, least recently used first, and read back from the
+journal when needed (`AccordCommandStore.loadCommand`).
+- **Which:** `Invalidated` commands, and `Applied` ones durable at every
+  replica (until then the progress log may send their writes again), once
+  their latest record is written.
+- **What stays:** what every scan of a store reads: status, timestamps,
+  ballots, keys, the transaction's kind, keys and ranges, its scope (absent:
+  every key). Lists of ranges are shared between records by their encoding
+  (`intern.go`): a node keeping 29,000 sync points over the same 41 tables
+  held a copy each, 380 MB.
+- **Read back:** by `get` (every handler's entry), by the handlers that
+  answer with a command's outcome or dependencies (status, recovery, the
+  progress log's re-sending), and before a command is saved again: a record
+  is never written without them. Shrinking happens between handlers (when
+  one releases the store), never under one.
+- **Replay:** the journal is read one record at a time (`CommandLoader`,
+  the replay into `AccordCache`), each store kept within its budget as it
+  goes: a long journal is never held decoded at once.
+- **Observed:** `cache_bytes`, `shrunk`, `reloaded` in
+  `system_views.accord_stats` and `/metrics`. The test suites run with
+  `ACCORD_TEST_CACHE_BYTES=1` shrink every finished command at once.
+
 ## Protocol
 
 - **Timestamps** (`primitives.go`): epoch, hybrid logical clock, node,
@@ -758,6 +785,14 @@ once below the durability sync-point bound.
     each removal synced. Deleted commands leave nothing in the output: after
     a crash at any point, what is left replays to the same state, as a
     command's deletion is never removed before its earlier records.
+    A compaction is considered after every batch and when the journal
+    opens, not only when a segment fills: a node forgetting a backlog writes
+    small deletions that fill none, and kept 30 segments (580 MB) of
+    deleted records, with an index entry each, for good. An active segment
+    that is mostly such records (a quarter of the segment size or more,
+    three quarters of it dead) is sealed early to be compacted too. Live
+    records are copied one at a time, not gathered in memory first, and a
+    compaction that ran while more was deleted is followed by another.
   - **Group commit** (`BatchJournal`): handlers encode their records under
     their command store's lock and queue them; one writer, shared by the
     stores, makes each batch durable with one sync, and a handler waits for

@@ -68,10 +68,14 @@ func main() {
 		adminCA               = flag.String("admin-ca", "", "PEM CA the management API's clients must present a certificate from (except for GET /api/v1/health, /api/v1/ready and /metrics)")
 		_                     = flag.String("flags-file", "", "File of further flags, one per line (\"-name=value\"); the command line overrides them")
 		adminAddress          = flag.String("admin-address", "", "HTTP address of the management API (/api/v1/...: nodes, ring, repair, cleanup, decommission, snapshots...; see docs/cluster.md)")
+		accordCacheSize       = flag.String("accord-cache-size", "auto", "Memory Accord keeps its commands' full state in, past which finished commands are read back from its journal when needed (accord.cache_size): auto (10% of the container's memory limit), 0 (no limit), or a size such as 64MiB")
 		pprofEnabled          = flag.Bool("pprof", false, "Serve Go's runtime profiles at /debug/pprof/ on the management API (-admin-address), behind -admin-ca like the rest of it, and record mutex and block profiles")
 	)
 	if err := flag.CommandLine.Parse(withFlagsFile(os.Args[1:])); err != nil {
 		os.Exit(2)
+	}
+	if soft := setMemoryLimit(); soft > 0 {
+		log.Printf("Go memory limit %d MiB: 80%% of the container's (GOMEMLIMIT unset)", soft>>20)
 	}
 	if abs, err := filepath.Abs(*dataDir); err == nil {
 		*dataDir = abs // snapshots name their files by absolute path
@@ -113,6 +117,14 @@ func main() {
 			log.Fatalf("invalid -listen-address %q: %v", *listenAddress, err)
 		} else if lip := net.ParseIP(lh); (lh == "" || lip != nil && lip.IsUnspecified()) && *broadcastAddress == "" {
 			log.Fatalf("-listen-address %q listens on every interface: set -broadcast-address to the address other nodes reach this node at", *listenAddress)
+		}
+		cacheBytes, err := accordCacheBytes(*accordCacheSize, containerMemoryLimit(os.ReadFile))
+		if err != nil {
+			log.Fatal(err)
+		}
+		opts.Cluster.AccordCacheBytes = cacheBytes
+		if cacheBytes > 0 {
+			log.Printf("Accord cache %d MiB", cacheBytes>>20)
 		}
 		opts.Cluster.Messaging.Compress = *internodeCompression
 		if *internodeCert != "" {

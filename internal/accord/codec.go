@@ -457,9 +457,16 @@ func (d *decoder) txn() *Txn {
 	k := d.uvarint()
 	t := &Txn{Kind: Kind(k >> 1), Blind: k&1 != 0, Keys: d.keys()}
 	if n := d.count(); n > 0 {
-		t.Ranges = make([]Range, n)
-		for i := range t.Ranges {
-			t.Ranges[i] = d.rng()
+		before := d.b
+		ranges := make([]Range, n)
+		for i := range ranges {
+			ranges[i] = d.rng()
+		}
+		t.Ranges = ranges
+		if d.err == nil {
+			// The same lists over and over (an epoch's tables, a vnode range):
+			// shared, by their encoding.
+			t.Ranges = internRanges(before[:len(before)-len(d.b)], ranges)
 		}
 	}
 	t.Read = d.nilBytes()

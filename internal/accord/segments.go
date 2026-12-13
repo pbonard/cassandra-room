@@ -1,6 +1,7 @@
 package accord
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -161,6 +162,11 @@ func OpenSegmentJournal(fs vfs.FS, dir string, segmentSize int64) (*SegmentJourn
 		j.closeFiles()
 		return nil, err
 	}
+	// What a node left to compact (it stopped before, or never wrote enough
+	// since) is compacted in the background.
+	j.mu.Lock()
+	j.maybeCompactLocked()
+	j.mu.Unlock()
 	return j, nil
 }
 
@@ -397,12 +403,25 @@ func (j *SegmentJournal) AppendBatch(recs []Record) error {
 	for i, r := range recs {
 		j.indexLocked(recKey{r.Store, r.ID}, recLoc{seg: s.name, off: base + offs[i], n: offs[i+1] - offs[i], del: r.Data == nil})
 	}
-	if s.size >= j.segmentSize && j.rollLocked() == nil {
-		// (If it could not roll, the batch is written all the same: the
-		// active segment grows until it can.)
-		j.maybeCompactLocked()
+	// Sealed when full, or when mostly records that no longer count (a burst
+	// of deletions: their index entries stay until the segment is compacted).
+	// If it could not roll, the batch is written all the same: the active
+	// segment grows until it can.
+	if s.size >= j.segmentSize || j.mostlyDeadLocked(s) {
+		_ = j.rollLocked()
 	}
+	// After every batch, not only when a segment fills: deleting what sealed
+	// segments hold writes little, and the journal kept 30 segments (580 MB)
+	// of deleted records for good, with an index entry for each in memory.
+	j.maybeCompactLocked()
 	return nil
+}
+
+// mostlyDeadLocked reports whether the active segment is a quarter of the
+// segment size or more, at least three quarters of it records no command
+// points to (superseded ones, and deletions).
+func (j *SegmentJournal) mostlyDeadLocked(s *segment) bool {
+	return s.size >= j.segmentSize/4 && 4*(s.size-s.live) >= 3*s.size
 }
 
 // rollLocked seals the active segment and starts the next. Bytes a failed
@@ -425,7 +444,8 @@ func (j *SegmentJournal) rollLocked() error {
 }
 
 // maybeCompactLocked starts a compaction of the sealed segments once they
-// hold more superseded records than live ones.
+// hold more superseded records than live ones. Called after every batch
+// and at open: it only sums a few segments' sizes.
 func (j *SegmentJournal) maybeCompactLocked() {
 	if j.compact || j.closed {
 		return
@@ -444,10 +464,15 @@ func (j *SegmentJournal) maybeCompactLocked() {
 	}
 	j.compact = true
 	go func() {
-		_ = j.compactSealed()
+		err := j.compactSealed()
 		j.mu.Lock()
 		j.compact = false
 		j.compactC.Broadcast()
+		// What was deleted meanwhile (the checks were skipped while it ran)
+		// is compacted next; not after a failure, retried at a later batch.
+		if err == nil {
+			j.maybeCompactLocked()
+		}
 		j.mu.Unlock()
 	}()
 }
@@ -483,10 +508,6 @@ func (j *SegmentJournal) CompactNow() error {
 // compactSealed rewrites the live records of every sealed segment into
 // one, then removes those segments.
 func (j *SegmentJournal) compactSealed() error {
-	type entry struct {
-		id  recKey
-		loc recLoc
-	}
 	j.mu.Lock()
 	if j.failCompaction != nil {
 		j.mu.Unlock()
@@ -510,10 +531,10 @@ func (j *SegmentJournal) compactSealed() error {
 	for _, s := range inputs {
 		in[s.name] = true
 	}
-	var live []entry
+	var live []liveRecord
 	for id, l := range j.index {
 		if in[l.seg] && !l.del {
-			live = append(live, entry{id, l})
+			live = append(live, liveRecord{id, l})
 		}
 	}
 	files := map[segName]vfs.File{}
@@ -522,25 +543,20 @@ func (j *SegmentJournal) compactSealed() error {
 	}
 	j.mu.Unlock()
 	// The input segments are immutable: read them without the lock.
-	slices.SortFunc(live, func(a, b entry) int {
+	slices.SortFunc(live, func(a, b liveRecord) int {
 		if c := strings.Compare(a.loc.seg.file(), b.loc.seg.file()); c != 0 {
 			return c
 		}
 		return int(a.loc.off - b.loc.off)
 	})
 	out.gen++
-	var buf []byte
-	newLocs := make([]recLoc, len(live))
-	for i, e := range live {
-		start := int64(len(buf))
-		buf = append(buf, make([]byte, e.loc.n)...)
-		if _, err := files[e.loc.seg].ReadAt(buf[start:], e.loc.off); err != nil {
-			return err
-		}
-		newLocs[i] = recLoc{seg: out, off: start, n: e.loc.n}
-	}
+	// Copied record by record, not gathered in memory first: a compaction
+	// while most records are still live (a backlog being forgotten) would
+	// hold hundreds of megabytes at once.
 	tmp := j.path(out) + ".tmp"
-	if err := j.writeFile(tmp, buf); err != nil {
+	newLocs := make([]recLoc, len(live))
+	size, err := j.copyRecords(tmp, live, files, out, newLocs)
+	if err != nil {
 		return err
 	}
 	if err := j.fs.Rename(tmp, j.path(out)); err != nil {
@@ -554,7 +570,7 @@ func (j *SegmentJournal) compactSealed() error {
 		return err
 	}
 	j.mu.Lock()
-	j.segs[out] = &segment{name: out, f: f, size: int64(len(buf))}
+	j.segs[out] = &segment{name: out, f: f, size: size}
 	for i, e := range live {
 		// Unless a newer record replaced it meanwhile.
 		if cur, ok := j.index[e.id]; ok && cur == e.loc {
@@ -566,6 +582,9 @@ func (j *SegmentJournal) compactSealed() error {
 			delete(j.index, id) // deleted: nothing older is left to delete
 		}
 	}
+	// A map keeps the space of what it held: rebuilt, the index of a
+	// journal that forgot most of its commands shrinks with it.
+	j.index = compactMap(j.index)
 	for _, s := range inputs {
 		delete(j.segs, s.name)
 	}
@@ -670,4 +689,122 @@ func (j *SegmentJournal) closeFiles() {
 			s.f.Close()
 		}
 	}
+}
+
+// LoadCommand reads a command's latest record (CommandLoader).
+func (j *SegmentJournal) LoadCommand(store int, id TxnID) (*Command, error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.closed {
+		return nil, errStopped
+	}
+	l, ok := j.index[recKey{store, id}]
+	if !ok || l.del {
+		return nil, nil
+	}
+	return j.readLocked(recKey{store, id}, l)
+}
+
+// readLocked decodes the record at l.
+func (j *SegmentJournal) readLocked(key recKey, l recLoc) (*Command, error) {
+	s := j.segs[l.seg]
+	if err := j.reopenLocked(s); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, l.n)
+	if _, err := s.f.ReadAt(buf, l.off); err != nil {
+		return nil, err
+	}
+	_, _, data, err := decodeRecordHead(buf[frameHeader:])
+	if err != nil {
+		return nil, err
+	}
+	c, err := decodeCommand(data)
+	if err != nil {
+		return nil, err
+	}
+	c.Store = key.store
+	return c, nil
+}
+
+// LoadEach calls f with the latest record of every command, one at a time
+// (CommandLoader): a long journal is replayed without holding every record
+// decoded at once. The journal is locked meanwhile.
+func (j *SegmentJournal) LoadEach(f func(*Command) error) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.closed {
+		return errStopped
+	}
+	// In file order: each segment read front to back.
+	type entry struct {
+		key recKey
+		loc recLoc
+	}
+	all := make([]entry, 0, len(j.index))
+	for k, l := range j.index {
+		if !l.del {
+			all = append(all, entry{k, l})
+		}
+	}
+	slices.SortFunc(all, func(a, b entry) int {
+		if a.loc.seg != b.loc.seg {
+			if a.loc.seg.less(b.loc.seg) {
+				return -1
+			}
+			return 1
+		}
+		return int(a.loc.off - b.loc.off)
+	})
+	for _, e := range all {
+		c, err := j.readLocked(e.key, e.loc)
+		if err != nil {
+			return err
+		}
+		if err := f(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// liveRecord is a command's latest record, compacted into a new segment.
+type liveRecord struct {
+	id  recKey
+	loc recLoc
+}
+
+// copyRecords writes the records live (in file order) from the segments'
+// files to a new file name, synced, through a small buffer; it sets each
+// record's place in the new segment out and returns its size.
+func (j *SegmentJournal) copyRecords(name string, live []liveRecord, files map[segName]vfs.File, out segName, newLocs []recLoc) (int64, error) {
+	f, err := j.fs.Create(name, vfs.WriteCategoryUnspecified)
+	if err != nil {
+		return 0, err
+	}
+	w := bufio.NewWriterSize(f, 1<<20)
+	var size int64
+	var rec []byte
+	for i, e := range live {
+		rec = slices.Grow(rec[:0], int(e.loc.n))[:e.loc.n]
+		if _, err := files[e.loc.seg].ReadAt(rec, e.loc.off); err != nil {
+			f.Close()
+			return 0, err
+		}
+		if _, err := w.Write(rec); err != nil {
+			f.Close()
+			return 0, err
+		}
+		newLocs[i] = recLoc{seg: out, off: size, n: e.loc.n}
+		size += e.loc.n
+	}
+	if err := w.Flush(); err != nil {
+		f.Close()
+		return 0, err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return 0, err
+	}
+	return size, f.Close()
 }

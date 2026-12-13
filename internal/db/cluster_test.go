@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/pbonard/cassandra-room/internal/cluster"
 	"net"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -120,6 +121,11 @@ func (c *testCluster) open(i int, replace string, hook func(op, unit string) err
 		ListenAddress: c.addrs[i], Seeds: []string{c.addrs[0]}, NumTokens: 8, ReplaceAddress: replace, Messaging: cluster.MessagingOptions{Compress: true},
 		Membership:   testMembership(),
 		WriteTimeout: time.Second, ReadTimeout: time.Second,
+	}
+	// ACCORD_TEST_CACHE_BYTES: every node keeps Accord's commands within that
+	// budget (1: shrinks every finished command as soon as it may be).
+	if v, err := strconv.ParseInt(os.Getenv("ACCORD_TEST_CACHE_BYTES"), 10, 64); err == nil {
+		co.AccordCacheBytes = v
 	}
 	if c.tweak != nil {
 		c.tweak(co)
