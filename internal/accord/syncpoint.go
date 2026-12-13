@@ -3,6 +3,7 @@ package accord
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"sort"
 	"time"
@@ -333,10 +334,20 @@ func (n *Node) durability() {
 		if !n.s.dirty(r) {
 			continue // nothing above its redundancy bound
 		}
+		// Each attempt is a sync point, kept until a recovery finishes it:
+		// none while a quorum of the range is known to be down, and only the
+		// majority one while any replica is.
+		if !n.quorumsAlive([]Range{r}) {
+			continue
+		}
 		ctx, cancel := context.WithTimeout(n.ctx, 2*n.recoveryTimeout())
-		uctx, ucancel := context.WithTimeout(ctx, n.recoveryTimeout())
-		id, err := n.SyncPoint(uctx, r, true)
-		ucancel()
+		var id TxnID
+		err := ErrUnavailable
+		if n.allAlive(r) {
+			uctx, ucancel := context.WithTimeout(ctx, n.recoveryTimeout())
+			id, err = n.SyncPoint(uctx, r, true)
+			ucancel()
+		}
 		msg := mRedundant
 		if err != nil {
 			// A replica is down or slow: a sync point applied at a majority
@@ -528,11 +539,90 @@ func (s *store) setBootstrapped(pts BootstrapPoints) error {
 	return err
 }
 
+// replicatedParts returns the parts of a range this node replicates (or is
+// pending on) in an epoch it still tracks, from the synchronised one on:
+// the parts where it keeps what is known of transactions on the range. The
+// whole range when the topologies do not split ranges (RangeReplicas).
+func (n *Node) replicatedParts(r Range) []Range {
+	latest := n.epoch()
+	n.topoMu.RLock()
+	defer n.topoMu.RUnlock()
+	var out []Range
+	split := false
+	for e := min(n.synced.Load(), latest); e <= latest; e++ {
+		t := n.topos[e]
+		if t == nil || t.RangeReplicas == nil {
+			continue
+		}
+		split = true
+		for _, rs := range t.RangeReplicas(r) {
+			if (slices.Contains(rs.Nodes, n.cfg.ID) || slices.Contains(rs.Pending, n.cfg.ID)) && !slices.Contains(out, rs.Range) {
+				out = append(out, rs.Range)
+			}
+		}
+	}
+	if !split {
+		return []Range{r}
+	}
+	return out
+}
+
+// syncPointCover returns, for a sync point's range, the oldest redundancy
+// bound over the parts of it this node replicates (minCover), cached in
+// covers for the sweep or round it is called in: max when it replicates no
+// part of it.
+func (s *store) syncPointCoverLocked(r Range, covers map[Range]Timestamp) Timestamp {
+	if ts, ok := covers[r]; ok {
+		return ts
+	}
+	var out Timestamp
+	first := true
+	for _, part := range s.n.replicatedParts(r) {
+		ts := minCover(s.redundant, part)
+		if first || ts.Less(out) {
+			out, first = ts, false
+		}
+	}
+	if first {
+		out = Timestamp{Epoch: math.MaxInt64}
+	}
+	covers[r] = out
+	return out
+}
+
+// staleSyncPointsLocked reports whether a finished sync point overlapping a
+// range is not under the redundancy bounds of the parts of it this node
+// replicates yet: a durability round is needed for it to be forgotten.
+func (s *store) staleSyncPointsLocked(r Range, covers map[Range]Timestamp) bool {
+	for _, c := range s.cmds {
+		if c.Txn == nil || c.Txn.Kind != SyncPoint || c.Redundant {
+			continue
+		}
+		switch c.Status {
+		case Applied, Invalidated, Truncated:
+		default:
+			continue
+		}
+		for _, sr := range c.Txn.Ranges {
+			if part, ok := sr.intersect(r); ok && s.syncPointCoverLocked(part, covers).Less(c.ID.Timestamp) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // dirty reports whether a range has had transactions here since its
-// redundancy bound: only those need a durability round.
+// redundancy bound: only those need a durability round. Finished sync
+// points count too (an epoch's synchronisation, a bootstrap's, a barrier's):
+// they are forgotten only once a bound newer than them covers them, which
+// a range with no other transactions would never get.
 func (s *store) dirty(r Range) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.staleSyncPointsLocked(r, map[Range]Timestamp{}) {
+		return true
+	}
 	i := sort.Search(len(s.sorted), func(i int) bool { return s.sorted[i].key.Token >= r.Lo })
 	for ; i < len(s.sorted) && s.sorted[i].key.Token <= r.Hi; i++ {
 		f := s.sorted[i]

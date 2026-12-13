@@ -565,9 +565,23 @@ once below the durability sync-point bound.
   of, applied at every replica (pending replicas included: a bootstrap's
   sync point, whose pending replicas are the nodes about to receive the
   data, does not wait for them). It skips
-  ranges with no transaction above their current bound. Each sync point's
-  id then becomes the range's redundancy bound on every replica and
+  ranges with no transaction above their current bound, and finished sync
+  points count: an epoch's synchronisation, over a table's whole range, is
+  otherwise never covered on a table without key transactions. Each sync
+  point's id then becomes the range's redundancy bound on every replica and
   pending replica.
+  - **Sync point records:** a finished sync point is forgotten once newer
+    bounds cover every part of its ranges the node replicates, whatever
+    the bounds' own ranges (one per vnode range, from each node's rounds);
+    strictly newer, so the record carrying a bound (`Redundant`) stays until
+    a newer one replaces it: one per range. `sync_point_records` (in
+    `system_views.accord_stats`) counts the others, 0 once rounds ran.
+    Rounds and the synchronisation of epochs start no sync point while a
+    quorum of a shard is known to be down (and no universal one while any
+    replica is), and a failed synchronisation is retried after a backoff
+    (from the progress interval, doubling up to the durability interval):
+    each attempt is a sync point kept until a recovery finishes it, and
+    retried at every tick they piled up by the thousand an hour.
   - **Forgetting:** below the bound, applied and invalidated records are
     forgotten (with their journal records).
   - **Late messages:** a late message about a forgotten transaction is

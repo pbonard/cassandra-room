@@ -388,8 +388,11 @@ func TestDurabilityWaitsForPending(t *testing.T) {
 	c.net.mu.Lock()
 	delete(c.net.down, "n2")
 	c.net.mu.Unlock()
+	// (A round may have run already in the background: the sync point of
+	// epoch 2 is a reason for one.)
+	rounds := c.node(0).Stats().DurabilityRounds
 	c.node(0).durability()
-	require.Equal(t, int64(1), c.node(0).Stats().DurabilityRounds)
+	require.Equal(t, rounds+1, c.node(0).Stats().DurabilityRounds)
 	for i := 0; i < 3; i++ {
 		require.Equal(t, 1, c.node(i).Stats().Redundant, "node n%d learnt the redundancy bound", i)
 	}

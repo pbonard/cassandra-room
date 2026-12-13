@@ -1201,7 +1201,10 @@ func TestClusterAccordDurability(t *testing.T) {
 	}
 	require.Eventually(t, func() bool {
 		for i := 0; i < 3; i++ {
-			if stat(i, "redundant_bounds") == 0 || stat(i, "commands") > 10 {
+			// Kept: the record of each range's latest bound (the rounds cover
+			// every range of the table: the sync point of the epoch that made
+			// it is over all of it), and a few more.
+			if stat(i, "redundant_bounds") == 0 || stat(i, "sync_point_records") > 0 || stat(i, "commands")-stat(i, "redundant_bounds") > 10 {
 				return false
 			}
 		}

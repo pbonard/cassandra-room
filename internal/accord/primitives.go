@@ -282,6 +282,53 @@ func (r Range) contains(k Key) bool {
 
 func (r Range) String() string { return fmt.Sprintf("%x[%d,%d]", r.Prefix, r.Lo, r.Hi) }
 
+// intersect returns the keys two ranges share, and whether they share any.
+func (r Range) intersect(o Range) (Range, bool) {
+	if r.Prefix != o.Prefix || r.Lo > o.Hi || o.Lo > r.Hi {
+		return Range{}, false
+	}
+	return Range{Prefix: r.Prefix, Lo: max(r.Lo, o.Lo), Hi: min(r.Hi, o.Hi)}, true
+}
+
+// minCover returns the oldest of the bounds' timestamps over a range: at
+// every token of r, the newest bound containing it; the oldest of those.
+// Zero if a token of r is under no bound. A transaction on r below it is
+// below a bound wherever it is.
+func minCover(bs []bound, r Range) Timestamp {
+	var in []bound
+	for _, b := range bs {
+		if part, ok := b.R.intersect(r); ok {
+			in = append(in, bound{R: part, TS: b.TS})
+		}
+	}
+	var out Timestamp
+	first := true
+	for lo := r.Lo; ; {
+		// The newest bound at lo, and where the bounds at lo next change.
+		var at Timestamp
+		end := r.Hi
+		for _, b := range in {
+			switch {
+			case b.R.Lo <= lo && lo <= b.R.Hi:
+				at = maxTimestamp(at, b.TS)
+				end = min(end, b.R.Hi)
+			case b.R.Lo > lo:
+				end = min(end, b.R.Lo-1)
+			}
+		}
+		if at.IsZero() {
+			return Timestamp{}
+		}
+		if first || at.Less(out) {
+			out, first = at, false
+		}
+		if end >= r.Hi {
+			return out
+		}
+		lo = end + 1
+	}
+}
+
 // RangeShard is a sub-range and its replicas.
 type RangeShard struct {
 	Range

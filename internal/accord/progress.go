@@ -191,5 +191,5 @@ func (s *store) cleanupLocked(c *command, now time.Time) bool {
 		s.truncateOneLocked(c)
 	}
 	s.compactMajorityOneLocked(c)
-	return s.forgetOneLocked(c, now)
+	return s.forgetOneLocked(c, now, map[Range]Timestamp{})
 }

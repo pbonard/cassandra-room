@@ -150,8 +150,15 @@ type Node struct {
 	// progress: phases include every epoch from it on, so transactions
 	// started before a topology change are witnessed by the replicas of
 	// the new one until none is left (epoch synchronisation).
-	synced      atomic.Int64
-	syncing     atomic.Bool
+	synced  atomic.Int64
+	syncing atomic.Bool
+	// syncRetryAt (unix nanoseconds) is when a failed synchronisation of
+	// epochs may be tried again; syncBackoff the wait after the next
+	// failure. Each attempt is a new sync point, whose record stays until a
+	// recovery finishes it: retried at every tick of the progress log while
+	// a quorum is unreachable, they piled up by the thousand.
+	syncRetryAt atomic.Int64
+	syncBackoff time.Duration
 	metrics     metrics
 	lastDurable time.Time
 	// lastSyncedSent is when the leader last re-sent the synced epoch.
@@ -914,6 +921,10 @@ type Stats struct {
 	Commands, Keys, Barriers, Redundant int
 	// Bootstrapped is the number of ranges with a bootstrap point.
 	Bootstrapped int
+	// SyncPointRecords counts the finished sync points kept that carry no
+	// redundancy bound: those durability rounds have yet to cover, after
+	// which they are forgotten (0 or near it once rounds have run).
+	SyncPointRecords int
 	// LateOwned counts transactions applied without a key this node owned
 	// at the epoch they executed at: their writes there are lost (always 0
 	// unless a bug).
@@ -934,9 +945,13 @@ func (n *Node) Stats() Stats {
 	// largest count).
 	n.s.lockAll()
 	ids := map[TxnID]bool{}
+	spRecords := map[TxnID]bool{}
 	for _, s := range n.s.all {
 		for id := range s.cmds {
 			ids[id] = true
+			if c := s.cmds[id]; c.Txn != nil && c.Txn.Kind == SyncPoint && !c.Redundant && (c.Status == Applied || c.Status == Invalidated || c.Status == Truncated) {
+				spRecords[id] = true
+			}
 		}
 		st.Keys += len(s.keys)
 		st.Barriers, st.Redundant = max(st.Barriers, len(s.barriers)), max(st.Redundant, len(s.redundant))
@@ -944,6 +959,7 @@ func (n *Node) Stats() Stats {
 	}
 	n.s.unlockAll()
 	st.Commands = len(ids)
+	st.SyncPointRecords = len(spRecords)
 	return st
 }
 
