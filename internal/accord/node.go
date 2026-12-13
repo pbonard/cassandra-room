@@ -413,6 +413,7 @@ func (n *Node) Stop() {
 	n.bgMu.Unlock()
 	n.cancel()
 	close(n.stop)
+	n.s.release()
 	n.wg.Wait()
 	n.s.close()
 }
@@ -657,10 +658,25 @@ type checkStatusReply struct {
 }
 
 // Handle answers a request from another node.
+//
+// A request is tracked as background work: Stop cancels its waits and
+// waits for it to return, so none reads a store's journal once the node
+// is stopped (and its journal may be closed).
 func (n *Node) Handle(ctx context.Context, from NodeID, payload []byte) ([]byte, error) {
+	n.bgMu.Lock()
 	if n.stopped.Load() {
+		n.bgMu.Unlock()
 		return nil, errStopped
 	}
+	n.wg.Add(1)
+	n.bgMu.Unlock()
+	defer n.wg.Done()
+	ctx, cancel := n.bound(ctx)
+	defer cancel()
+	return n.handle(ctx, from, payload)
+}
+
+func (n *Node) handle(ctx context.Context, from NodeID, payload []byte) ([]byte, error) {
 	var env envelope
 	if err := json.Unmarshal(payload, &env); err != nil {
 		return nil, err

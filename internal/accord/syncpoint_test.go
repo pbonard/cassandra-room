@@ -211,7 +211,7 @@ func TestMajorityDurability(t *testing.T) {
 		defer n.s.unlockAll()
 		compacted := true
 		n.s.each(func(_ *store, cmd *command) {
-			if cmd.Status == Applied && cmd.ID.Kind != SyncPoint && cmd.LocalDeps != nil {
+			if cmd.Status == Applied && cmd.ID.Kind != SyncPoint && (cmd.LocalDeps != nil || cmd.shrunk && cmd.shrunkLocalDeps) {
 				compacted = false
 			}
 		})
@@ -286,4 +286,41 @@ func TestBootstrapSkipsOnlyItsRanges(t *testing.T) {
 			require.True(t, ready, "key %s: bootstrapped, the dependency is in the data", tc.k.ID)
 		}
 	}
+}
+
+// TestForgottenSyncPointStatus: a sync point forgotten below the redundancy
+// bounds is reported as any forgotten transaction is, Truncated with the
+// bounds, to a replica asking about it on keys it waits for it on: one that
+// missed the bounds (its SetShardDurable lost) adopts them, and stops
+// waiting for a sync point nobody remembers.
+func TestForgottenSyncPointStatus(t *testing.T) {
+	c := newSimCluster(t, 3, 3, 4)
+	c.setRanges(true, 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for i := 0; i < 8; i++ {
+		_, err := c.node(i%3).Coordinate(ctx, appendTxn(t, c.keys[i%len(c.keys)], i))
+		require.NoError(t, err)
+	}
+	id, err := c.node(1).SyncPoint(ctx, Range{Lo: math.MinInt64, Hi: math.MaxInt64}, false)
+	require.NoError(t, err)
+	n := c.node(0)
+	require.Eventually(t, func() bool {
+		n.s.lockAll()
+		defer n.s.unlockAll()
+		for _, s := range n.s.all {
+			if s.cmds[id] != nil {
+				return false
+			}
+		}
+		return true
+	}, 20*time.Second, 20*time.Millisecond, "the sync point forgotten")
+	rep := n.s.checkStatus(id, c.keys)
+	require.Equal(t, Truncated, rep.Status)
+	require.NotEmpty(t, rep.Redundant)
+	for _, b := range rep.Redundant {
+		require.True(t, id.Timestamp.Less(b.TS))
+	}
+	// Asked without keys (as a sync point's own coordinator asks): unknown.
+	require.Equal(t, NotDefined, n.s.checkStatus(id, nil).Status)
 }

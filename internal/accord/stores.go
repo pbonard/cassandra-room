@@ -436,7 +436,15 @@ func sameDecision(base Status, baseAt Timestamp, st Status, at Timestamp) bool {
 // Truncated, with their bounds.
 func (cs *commandStores) checkStatus(id TxnID, keys []Key) *checkStatusReply {
 	if id.Kind == SyncPoint {
-		return cs.syncPointStatus(id)
+		rep := cs.syncPointStatus(id)
+		if rep.Status != NotDefined || len(keys) == 0 || len(cs.holding(id)) > 0 {
+			return rep
+		}
+		// Unknown in every store: forgotten below the redundancy bounds of
+		// the keys asked about (a dependency's), reported as any forgotten
+		// transaction is, with the bounds. A replica that missed them (its
+		// SetShardDurable lost) adopts them (fetch) and stops waiting for a
+		// sync point nobody remembers; nothing else would tell it.
 	}
 	stores := cs.holding(id)
 	if len(stores) == 0 && len(keys) > 0 {
@@ -727,6 +735,10 @@ func (cs *commandStores) progress(now time.Time) (todo []stalled, undurable []*a
 		s.mu.Lock()
 		t, u := s.progressLocked(now)
 		s.truncateLocked()
+		// What became shrinkable once its record was written, after the
+		// handler that changed it unlocked (or by applyWrites): an idle
+		// store is not left over its budget.
+		s.shrinkLocked()
 		s.mu.Unlock()
 		todo, undurable = append(todo, t...), append(undurable, u...)
 	}
@@ -736,8 +748,12 @@ func (cs *commandStores) progress(now time.Time) (todo []stalled, undurable []*a
 
 // compactJournal rewrites the journal (one shared by every store) once it
 // holds many more records than commands: under every store's lock, in
-// order, once every record queued is written.
+// order, once every record queued is written. A journal that keeps itself
+// compact is left alone: the rewrite reads every command back into memory.
 func (cs *commandStores) compactJournal() {
+	if _, ok := cs.n.cfg.Journal.(SelfCompacting); ok {
+		return
+	}
 	appends, cmds := 0, 0
 	for _, s := range cs.all {
 		s.mu.Lock()
@@ -752,6 +768,7 @@ func (cs *commandStores) compactJournal() {
 	}
 	defer func() {
 		for _, s := range cs.all {
+			s.shrinkLocked() // what was read back for the rewrite
 			s.mu.Unlock()
 		}
 	}()
@@ -802,6 +819,13 @@ func (cs *commandStores) each(f func(s *store, c *command)) {
 		for _, c := range s.cmds {
 			f(s, c)
 		}
+	}
+}
+
+// release stops requests waiting for their records to be written (Stop).
+func (cs *commandStores) release() {
+	if gc := cs.all[0].gc; gc != nil {
+		gc.release()
 	}
 }
 

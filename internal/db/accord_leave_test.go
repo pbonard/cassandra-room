@@ -62,7 +62,24 @@ func TestClusterAccordDecommission(t *testing.T) {
 		}()
 	}
 	time.Sleep(100 * time.Millisecond)
-	require.NoError(t, c.nodes[2].Decommission())
+	start := time.Now()
+	if err := c.nodes[2].Decommission(); err != nil {
+		// Diagnostics: how long it ran, and every node's view of the
+		// cluster and of Accord, to tell a timeout from a stuck handover.
+		t.Logf("decommission failed after %v: %v", time.Since(start), err)
+		for n := range c.nodes {
+			sch := c.nodes[n].schema.Load()
+			for id, node := range sch.Nodes {
+				t.Logf("node %d sees %s (%s) %s, epoch %d", n, id, node.Addr, node.Status, sch.Epoch)
+			}
+			if a := c.nodes[n].proxy.accord; a != nil {
+				t.Logf("node %d accord: %+v", n, a.Stats())
+			}
+		}
+		close(stop)
+		wg.Wait()
+		t.Fatalf("decommission: %v", err)
+	}
 	time.Sleep(200 * time.Millisecond)
 	close(stop)
 	wg.Wait()

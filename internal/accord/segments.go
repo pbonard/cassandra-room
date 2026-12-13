@@ -477,9 +477,12 @@ func (j *SegmentJournal) maybeCompactLocked() {
 	}()
 }
 
-// Compact compacts the sealed segments now (the store's whole-journal
-// rewrites are not needed: the journal keeps itself compact).
+// Compact does nothing: the journal keeps itself compact (SelfCompacting),
+// so the stores never call it.
 func (j *SegmentJournal) Compact([]*Command) error { return nil }
+
+// KeepsItselfCompact marks the journal SelfCompacting.
+func (*SegmentJournal) KeepsItselfCompact() {}
 
 // CompactNow seals the active segment and compacts every sealed one (for
 // tests and tools).
@@ -715,6 +718,10 @@ func (j *SegmentJournal) readLocked(key recKey, l recLoc) (*Command, error) {
 	if _, err := s.f.ReadAt(buf, l.off); err != nil {
 		return nil, err
 	}
+	// Checked again: the disk may have corrupted it since it was indexed.
+	if crc32.Checksum(buf[frameHeader:], crcTable) != binary.BigEndian.Uint32(buf[4:frameHeader]) {
+		return nil, fmt.Errorf("accord journal: record %v in segment %v at %d: checksum mismatch", key.id, l.seg, l.off)
+	}
 	_, _, data, err := decodeRecordHead(buf[frameHeader:])
 	if err != nil {
 		return nil, err
@@ -729,10 +736,17 @@ func (j *SegmentJournal) readLocked(key recKey, l recLoc) (*Command, error) {
 
 // LoadEach calls f with the latest record of every command, one at a time
 // (CommandLoader): a long journal is replayed without holding every record
-// decoded at once. The journal is locked meanwhile.
+// decoded at once. The journal is not locked while f runs (f may lock a
+// store, whose handlers lock the journal): a record replaced meanwhile is
+// read at its latest place, one deleted meanwhile skipped.
 func (j *SegmentJournal) LoadEach(f func(*Command) error) error {
 	j.mu.Lock()
-	defer j.mu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			j.mu.Unlock()
+		}
+	}()
 	if j.closed {
 		return errStopped
 	}
@@ -757,11 +771,23 @@ func (j *SegmentJournal) LoadEach(f func(*Command) error) error {
 		return int(a.loc.off - b.loc.off)
 	})
 	for _, e := range all {
-		c, err := j.readLocked(e.key, e.loc)
+		if j.closed {
+			return errStopped
+		}
+		l, ok := j.index[e.key]
+		if !ok || l.del {
+			continue
+		}
+		c, err := j.readLocked(e.key, l)
 		if err != nil {
 			return err
 		}
-		if err := f(c); err != nil {
+		j.mu.Unlock()
+		locked = false
+		err = f(c)
+		j.mu.Lock()
+		locked = true
+		if err != nil {
 			return err
 		}
 	}

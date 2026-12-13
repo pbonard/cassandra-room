@@ -741,10 +741,13 @@ func (p *proxy) stop() {
 	p.wg.Wait()
 	if p.accord != nil {
 		p.accord.Stop()
-		p.accordJournal.Close()
 	}
 	p.g.Stop()
 	p.m.Close()
+	// Last: nothing reads Accord's commands back from it any more.
+	if p.accordJournal != nil {
+		p.accordJournal.Close()
+	}
 }
 
 // background replays hints and pulls newer schemas periodically.

@@ -47,6 +47,7 @@ func TestCommandStores(t *testing.T) {
 		s.mu.Lock()
 		cmd := s.cmds[id]
 		require.NotNil(t, cmd)
+		s.reloadLocked(cmd) // finished: may have been shrunk (cache.go)
 		require.Equal(t, []Key{k}, cmd.Scope)
 		require.Equal(t, []Key{k}, cmd.owned)
 		require.Len(t, cmd.Deps, 1)
