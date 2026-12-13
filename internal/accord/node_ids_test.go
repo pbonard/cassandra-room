@@ -1,6 +1,7 @@
 package accord
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -56,4 +57,47 @@ func TestPrivilegedSwitch(t *testing.T) {
 	require.True(t, n.newTxnID(Write, key).Privileged)
 	n.cfg.NoPrivilegedCoordinator = true
 	require.False(t, n.newTxnID(Write, key).Privileged)
+}
+
+// TestSyncPointCoverCached: a node keeping thousands of finished sync points
+// over the same ranges (the epoch synchronisations a stuck node retried for
+// hours) splits each range by its replicas once per topology and bounds,
+// not once per record: per record, every sweep allocated gigabytes in
+// seconds and the node was killed for its memory at every start.
+func TestSyncPointCoverCached(t *testing.T) {
+	c := newSimCluster(t, 1, 1, 1)
+	n := c.node(0)
+	calls := 0
+	whole := func(p string) Range { return Range{Prefix: p, Lo: math.MinInt64, Hi: math.MaxInt64} }
+	n.SetTopology(&Topology{Epoch: 2, Nodes: c.ids, Replicas: c.replicas,
+		RangeReplicas: func(r Range) []RangeShard {
+			calls++
+			mid := r.Lo/2 + r.Hi/2
+			return []RangeShard{{Range: Range{Prefix: r.Prefix, Lo: r.Lo, Hi: mid}, Nodes: c.ids}, {Range: Range{Prefix: r.Prefix, Lo: mid + 1, Hi: r.Hi}, Nodes: c.ids}}
+		}})
+	n.synced.Store(2)
+	s := n.s.all[0]
+	s.mu.Lock()
+	// A bound elsewhere: the sync points are not covered, and stay.
+	s.redundant = addBound(s.redundant, whole("other"), Timestamp{Epoch: 2, HLC: 1 << 40, Node: "n0"})
+	s.covers = nil
+	ranges := []Range{whole("t1"), whole("t2"), whole("t3")}
+	for i := 0; i < 5000; i++ {
+		id := TxnID{Timestamp: Timestamp{Epoch: 2, HLC: int64(i + 1), Node: "n0"}, Kind: SyncPoint}
+		cmd := s.get(id)
+		cmd.Txn = &Txn{Kind: SyncPoint, Ranges: ranges}
+		cmd.Status = Invalidated
+	}
+	calls = 0
+	s.forgetLocked()
+	s.forgetLocked()
+	// The progress log cleans records up one by one too.
+	now := n.cfg.Now()
+	for _, cmd := range s.cmds {
+		s.cleanupLocked(cmd, now)
+	}
+	kept := len(s.cmds)
+	s.mu.Unlock()
+	require.Equal(t, 5000, kept)
+	require.LessOrEqual(t, calls, len(ranges), "ranges split %d times for 5000 records over %d ranges", calls, len(ranges))
 }

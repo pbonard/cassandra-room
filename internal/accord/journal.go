@@ -94,3 +94,52 @@ func (j *MemJournal) Compact(cs []*Command) error {
 	}
 	return nil
 }
+
+// CommandLoader is a journal that reads a command's record back on its own
+// and streams every record: a node can then keep only part of its commands'
+// state in memory (Config.CacheBytes), loading the rest when needed, and
+// replay a long journal without holding all of it decoded at once
+// (AccordJournal.loadCommand, the replay of AccordCommandStore).
+type CommandLoader interface {
+	// LoadCommand returns a command's latest record in a command store, nil
+	// if it has none.
+	LoadCommand(store int, id TxnID) (*Command, error)
+	// LoadEach calls f with the latest record of every command, one at a
+	// time, each decoded anew: f may keep it.
+	LoadEach(f func(*Command) error) error
+}
+
+func (j *MemJournal) LoadCommand(store int, id TxnID) (*Command, error) {
+	j.mu.Lock()
+	b, ok := j.cmds[recKey{store, id}]
+	j.mu.Unlock()
+	if !ok {
+		return nil, nil
+	}
+	c, err := decodeCommand(b)
+	if err != nil {
+		return nil, err
+	}
+	c.Store = store
+	return c, nil
+}
+
+func (j *MemJournal) LoadEach(f func(*Command) error) error {
+	j.mu.Lock()
+	recs := make(map[recKey][]byte, len(j.cmds))
+	for k, b := range j.cmds {
+		recs[k] = b
+	}
+	j.mu.Unlock()
+	for k, b := range recs {
+		c, err := decodeCommand(b)
+		if err != nil {
+			return err
+		}
+		c.Store = k.store
+		if err := f(c); err != nil {
+			return err
+		}
+	}
+	return nil
+}

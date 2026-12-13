@@ -1,6 +1,7 @@
 package accord
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"slices"
@@ -131,6 +132,16 @@ type command struct {
 	// recoveries counts the recoveries this node started without the
 	// command changing since: each waits twice as long as the previous.
 	recoveries int
+	// shrunk: its heavy fields (dependencies, writes, result, the
+	// transaction's statements) were dropped to keep the store within its
+	// budget (cache.go); s.reloadLocked reads them back from the journal.
+	// heavy is their size counted in the budget, seq the group commit
+	// sequence of its last record (shrunk only once durable), lru its place
+	// among those that may be shrunk.
+	shrunk bool
+	heavy  int64
+	seq    uint64
+	lru    *list.Element
 }
 
 // cfk is a key's conflict index (accord.local.CommandsForKey): every
@@ -190,6 +201,18 @@ type store struct {
 	// transaction and waits for each (a single node-wide point let a
 	// later bootstrap skip dependencies there).
 	bootstrapped []bound
+	// covers caches, per sync point range, the oldest redundancy bound over
+	// the parts of it this node replicates (syncPointCoverLocked): computed
+	// from the topologies, for each of thousands of records otherwise. Valid
+	// for the bounds, topology generation and synchronised epoch it was
+	// computed at: cleared when the bounds change, recomputed when the
+	// others do.
+	covers                 map[Range]Timestamp
+	coversTopo, coversSync int64
+	// cache bounds the memory its commands' heavy fields take (cache.go).
+	cache cacheState
+	// forgotten counts the commands forgotten since s.cmds was last rebuilt.
+	forgotten int
 }
 
 func newStore(n *Node) *store {
@@ -202,17 +225,24 @@ func (s *store) get(id TxnID) *command {
 		c = &command{Command: Command{ID: id, Store: s.idx}, changed: make(chan struct{})}
 		s.cmds[id] = c
 		s.scheduleLocked(c, s.n.cfg.Now().Add(s.n.cfg.ProgressInterval))
+	} else {
+		// Every handler takes its command here: in full (cache.go).
+		s.reloadLocked(c)
 	}
 	return c
 }
 
 // save journals a command and wakes its waiters.
 func (s *store) saveLocked(c *command) error {
+	// Never a record without its heavy fields: they are read back first
+	// (the fields changed since stay as they are).
+	s.reloadLocked(c)
 	c.lastChange = s.n.cfg.Now()
 	c.recoveries = 0
 	s.scheduleLocked(c, c.lastChange.Add(s.n.cfg.ProgressInterval))
 	if s.gc != nil {
 		s.lastSeq = s.gc.enqueue(Record{ID: c.ID, Store: s.idx, Data: encodeCommand(&c.Command)})
+		c.seq = s.lastSeq
 	} else if err := s.n.cfg.Journal.Append(&c.Command); err != nil {
 		s.n.metrics.journalErrors.Add(1)
 		return err
@@ -220,6 +250,7 @@ func (s *store) saveLocked(c *command) error {
 	s.appends++
 	close(c.changed)
 	c.changed = make(chan struct{})
+	s.trackLocked(c)
 	for _, w := range s.waiters[c.ID] {
 		if wc := s.cmds[w]; wc != nil {
 			s.maybeExecuteLocked(wc)
@@ -539,6 +570,7 @@ func (s *store) commit(ctx context.Context, r *commitReq) (*commitReply, error) 
 	var skipped []TxnID
 	for {
 		if c.Status >= PreApplied && c.Status != Invalidated {
+			s.reloadLocked(c) // shrunk while this waited
 			rep := &commitReply{Outcome: ok, Applied: true, UniqueHLC: c.UniqueHLC, Writes: c.Writes, Result: c.Result}
 			return rep, s.unlock()
 		}
@@ -1029,6 +1061,7 @@ func (s *store) beginRecoveryLocked2(r *recoverReq) (*recoverReply, error) {
 			if id == c.ID || o == nil || !id.conflicts(c.ID) || !c.ID.Timestamp.Less(o.ExecuteAt) {
 				continue
 			}
+			s.reloadLocked(o) // its dependencies decide
 			if !covers(o.Scope, k) {
 				// Its dependencies on k were not sent here (this replica
 				// gained k after o was planned): nothing to tell from them.
@@ -1061,6 +1094,9 @@ func (s *store) checkStatus(id TxnID, keys []Key) *checkStatusReply {
 	s.mu.Lock()
 	defer func() { _ = s.unlock() }() // answer only with durable state
 	c := s.cmds[id]
+	if c != nil {
+		s.reloadLocked(c) // answered with its outcome
+	}
 	if c == nil || c.Status == NotDefined {
 		if len(keys) > 0 && s.belowRedundantLocked(id, keys) {
 			var bs []bound
@@ -1120,6 +1156,8 @@ func (s *store) truncateOneLocked(c *command) {
 			f.ids = slices.Delete(f.ids, i, i+1)
 		}
 	}
+	// Dropped for good: nothing to read back before saving.
+	c.shrunk = false
 	c.Status, c.Txn, c.Deps, c.LocalDeps, c.Writes, c.Result = Truncated, nil, nil, nil, nil, nil
 	_ = s.saveLocked(c)
 }
@@ -1130,34 +1168,44 @@ func (s *store) replay(cs []*Command) {
 	defer s.mu.Unlock()
 	now := s.n.cfg.Now()
 	for _, saved := range cs {
-		if saved.Bootstrap {
-			s.bootstrapRec = saved
-			s.bootstrapped = slices.Clone(saved.Bounds)
-			for _, b := range saved.Bounds {
-				s.n.clock.Observe(max(b.TS.HLC, b.MaxHLC))
-			}
-			continue
+		s.replayOneLocked(saved, now)
+	}
+	s.appends = len(cs)
+}
+
+// replayOneLocked rebuilds a command from its journal record, and keeps the
+// store within its cache budget as it goes: a long journal is not held in
+// full at once.
+func (s *store) replayOneLocked(saved *Command, now time.Time) {
+	if saved.Bootstrap {
+		s.bootstrapRec = saved
+		s.bootstrapped = slices.Clone(saved.Bounds)
+		for _, b := range saved.Bounds {
+			s.n.clock.Observe(max(b.TS.HLC, b.MaxHLC))
 		}
-		if saved.SyncedEpoch > 0 {
-			s.syncedRec = saved
-			s.n.synced.Store(max(s.n.synced.Load(), saved.SyncedEpoch))
-			continue
-		}
-		c := &command{Command: *saved, changed: make(chan struct{}), lastChange: now, appliedAt: now}
-		s.cmds[c.ID] = c
-		s.scheduleLocked(c, now.Add(s.n.cfg.ProgressInterval))
-		s.n.clock.Observe(max(c.ID.HLC, c.ExecuteAt.HLC, c.UniqueHLC))
-		if c.Txn != nil && c.Txn.Kind == SyncPoint && c.Status != Invalidated {
-			for _, r := range c.Txn.Ranges {
-				s.barriers = addBound(s.barriers, r, c.ID.Timestamp)
-				if c.Redundant {
-					s.redundant = addBound(s.redundant, r, c.ID.Timestamp)
-					s.boundsMoved = true
-				}
+		return
+	}
+	if saved.SyncedEpoch > 0 {
+		s.syncedRec = saved
+		s.n.synced.Store(max(s.n.synced.Load(), saved.SyncedEpoch))
+		return
+	}
+	c := &command{Command: *saved, changed: make(chan struct{}), lastChange: now, appliedAt: now}
+	s.cmds[c.ID] = c
+	s.scheduleLocked(c, now.Add(s.n.cfg.ProgressInterval))
+	s.n.clock.Observe(max(c.ID.HLC, c.ExecuteAt.HLC, c.UniqueHLC))
+	if c.Txn != nil && c.Txn.Kind == SyncPoint && c.Status != Invalidated {
+		for _, r := range c.Txn.Ranges {
+			s.barriers = addBound(s.barriers, r, c.ID.Timestamp)
+			if c.Redundant {
+				s.redundant = addBound(s.redundant, r, c.ID.Timestamp)
+				s.covers = nil
+				s.boundsMoved = true
 			}
 		}
 	}
-	s.appends = len(cs)
+	s.trackLocked(c)
+	s.shrinkLocked()
 }
 
 // rescanLocked indexes commands whose keys could not be placed before (no
@@ -1349,20 +1397,21 @@ func (n *Node) ephemeralReads(r *ephemeralReq) (*ephemeralReply, error) {
 // path again: it is recovered and invalidated.
 func (s *store) forgetLocked() {
 	now := s.n.cfg.Now()
-	// The redundancy bounds over each sync point's range, computed once
-	// per sweep.
-	cover := map[Range]Timestamp{}
 	for _, c := range s.cmds {
-		s.forgetOneLocked(c, now, cover)
+		s.forgetOneLocked(c, now)
+	}
+	// A map keeps the space of what it held: once more commands were
+	// forgotten than are left (a backlog cleared), it is rebuilt.
+	if s.forgotten > 1024 && s.forgotten > len(s.cmds) {
+		s.cmds, s.waiters, s.forgotten = compactMap(s.cmds), compactMap(s.waiters), 0
 	}
 	s.forgetKeysLocked()
 }
 
 // forgetOneLocked forgets c if nothing can need it again (or invalidates
 // it, if undecided below the redundancy bound); it reports whether c was
-// forgotten. cover caches the bounds over sync points' ranges
-// (syncPointCoverLocked).
-func (s *store) forgetOneLocked(c *command, now time.Time, cover map[Range]Timestamp) bool {
+// forgotten.
+func (s *store) forgetOneLocked(c *command, now time.Time) bool {
 	id := c.ID
 	terminal := c.Status == Applied || c.Status == Invalidated || c.Status == Truncated
 	var drop bool
@@ -1385,7 +1434,7 @@ func (s *store) forgetOneLocked(c *command, now time.Time, cover map[Range]Times
 		// before a newer one replaces it.
 		drop = len(s.redundant) > 0
 		for _, r := range c.Txn.Ranges {
-			drop = drop && id.Timestamp.Less(s.syncPointCoverLocked(r, cover))
+			drop = drop && id.Timestamp.Less(s.syncPointCoverLocked(r))
 		}
 	case len(s.redundant) > 0 && len(c.Keys) > 0 && s.belowRedundantLocked(id, c.Keys):
 		// RedundantBefore: every replica applied it (or it never
@@ -1409,8 +1458,10 @@ func (s *store) forgetOneLocked(c *command, now time.Time, cover map[Range]Times
 	if s.forgetRecordLocked(id) != nil {
 		return false
 	}
+	s.untrackLocked(c)
 	delete(s.cmds, id)
 	delete(s.waiters, id)
+	s.forgotten++
 	return true
 }
 
@@ -1542,6 +1593,9 @@ func (s *store) forgetRecordLocked(id TxnID) error {
 // unlock releases the store lock, then waits until every journal record
 // queued so far is durable: a handler answers only after its changes are.
 func (s *store) unlock() error {
+	// Between handlers, not within one: a command it holds is not shrunk
+	// under it.
+	s.shrinkLocked()
 	seq := s.lastSeq
 	s.mu.Unlock()
 	if s.gc == nil || seq == 0 {

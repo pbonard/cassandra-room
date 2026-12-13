@@ -58,6 +58,9 @@ type ClusterOptions struct {
 	// AccordSegmentSize is the size past which an Accord journal segment
 	// is sealed (default accord.DefaultSegmentSize).
 	AccordSegmentSize int64
+	// AccordCacheBytes bounds the memory Accord keeps its commands' full
+	// state in (accord.cache_size); 0: no limit (accord.Config.CacheBytes).
+	AccordCacheBytes int64
 	// AccordDurabilityInterval is how often Accord's durability rounds run
 	// (30 s by default).
 	AccordDurabilityInterval time.Duration

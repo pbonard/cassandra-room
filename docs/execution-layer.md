@@ -216,7 +216,13 @@ events of their own.
   `-dynamic-data-masking` (`dynamic_data_masking_enabled`, off by default);
 - clusters (`docs/cluster.md`): `-listen-address`, `-seeds`, `-dc`,
   `-rack`, `-num-tokens`, `-replace-address`, broadcast addresses,
-  internode and client TLS, `-admin-address`, `-flags-file`.
+  internode and client TLS, `-admin-address`, `-flags-file`, `-pprof`;
+- memory: `-accord-cache-size` (what Accord keeps its commands' full state
+  in: `auto`, the default, 10% of the container's memory limit; `0`, no
+  limit; or a size such as `64MiB`; see `docs/accord.md`). Unless
+  `GOMEMLIMIT` is set, the Go runtime keeps under 80% of the container's
+  memory limit (cgroup v2 or v1): it collects as it nears it, not only once
+  the heap doubled.
 
 Table compaction options map to the engine: UnifiedCompactionStrategy
 options one to one (scaling_parameters, base_shard_count,

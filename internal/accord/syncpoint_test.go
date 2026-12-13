@@ -218,10 +218,31 @@ func TestMajorityDurability(t *testing.T) {
 		return compacted
 	}, 60*time.Second, 100*time.Millisecond, "applied records below the majority bound compacted")
 	// Back up, the node catches up through the next universal round,
-	// whose sync point waits for (and fetches) what it missed.
-	rounds := c.node(0).Stats().DurabilityRounds
+	// whose sync point waits for (and fetches) what it missed. Any replica
+	// may run it (rounds start no universal sync point while one is down,
+	// so none is pending at node 0 then): its bound covers node 0's ranges.
+	rounds := func() int64 {
+		var sum int64
+		for i := range c.ids {
+			if n := c.node(i); n != nil {
+				sum += n.Stats().DurabilityRounds
+			}
+		}
+		return sum
+	}
+	before := rounds()
 	c.start(2)
-	require.Eventually(t, func() bool { return c.node(0).Stats().DurabilityRounds > rounds }, 60*time.Second, 100*time.Millisecond)
+	require.Eventually(t, func() bool {
+		if rounds() <= before {
+			return false
+		}
+		for _, r := range c.node(0).cfg.DurabilityRanges() {
+			if c.node(0).s.dirty(r) {
+				return false
+			}
+		}
+		return true
+	}, 60*time.Second, 100*time.Millisecond, "a universal round after the replica is back, covering node 0's ranges")
 	c.settle()
 	c.check(records)
 }

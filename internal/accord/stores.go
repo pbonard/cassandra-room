@@ -670,6 +670,7 @@ func (cs *commandStores) rescan() {
 				for _, k := range cs.n.owned(c.Keys, c.ID.Epoch) {
 					to := cs.all[storeIndex(k, len(cs.all))]
 					if to != s && !slices.ContainsFunc(moves, func(m spread) bool { return m.to == to && m.cmd.ID == c.ID }) {
+						s.reloadLocked(c) // copied in full
 						moves = append(moves, spread{to, c.Command})
 					}
 				}
@@ -765,6 +766,7 @@ func (cs *commandStores) compactJournal() {
 	all := []*Command{{ID: storesRecordID, Stores: len(cs.all)}}
 	for _, s := range cs.all {
 		for _, c := range s.cmds {
+			s.reloadLocked(c) // the journal is rewritten from these
 			all = append(all, &c.Command)
 		}
 		for _, rec := range []*Command{s.bootstrapRec, s.syncedRec} {
