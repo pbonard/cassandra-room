@@ -2,6 +2,7 @@ package db
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -150,10 +151,45 @@ func (d *DB) pinKeys(u *accordUpdate, keys []accord.Key) {
 	d.pin(u, ids...)
 }
 
-// schemaHistory keeps the latest metadata snapshots.
+// schemaHistory keeps the latest metadata snapshots, and the addresses
+// nodes had.
 type schemaHistory struct {
 	mu   sync.Mutex
 	list []*Schema // oldest first
+	// addrs records, from the epoch on, each node's internode address, by
+	// epoch: from the metadata log entries kept at startup, then from each
+	// metadata installed (see hostAtAddr).
+	addrs []addrRecord
+}
+
+// addrRecord: from Epoch, the node HostID had the address Addr.
+type addrRecord struct {
+	Epoch      int64
+	Addr, Host string
+}
+
+// maxAddrRecords bounds the address history: addresses change rarely.
+const maxAddrRecords = 4096
+
+// recordAddrsLocked adds the address of each node of s that differs from
+// the latest recorded for it.
+func (h *schemaHistory) recordAddrsLocked(epoch int64, nodes map[string]*cluster.Node) {
+	for host, n := range nodes {
+		latest := ""
+		for i := len(h.addrs) - 1; i >= 0; i-- {
+			if h.addrs[i].Host == host && h.addrs[i].Epoch <= epoch {
+				latest = h.addrs[i].Addr
+				break
+			}
+		}
+		if n.Addr != "" && n.Addr != latest {
+			h.addrs = append(h.addrs, addrRecord{Epoch: epoch, Addr: n.Addr, Host: host})
+		}
+	}
+	slices.SortStableFunc(h.addrs, func(a, b addrRecord) int { return cmp.Compare(a.Epoch, b.Epoch) })
+	if len(h.addrs) > maxAddrRecords {
+		h.addrs = slices.Delete(h.addrs, 0, len(h.addrs)-maxAddrRecords)
+	}
 }
 
 const schemaHistoryLen = 64
@@ -167,7 +203,34 @@ func (d *DB) setSchema(s *Schema) {
 	if len(h.list) > schemaHistoryLen {
 		h.list = slices.Delete(h.list, 0, len(h.list)-schemaHistoryLen)
 	}
+	h.recordAddrsLocked(s.Epoch, s.Nodes)
 	h.mu.Unlock()
+}
+
+// recordLoggedAddrs adds the node addresses the metadata log entries kept
+// set, at their epochs, to the address history: those of the epochs before
+// the metadata this node started with.
+func (d *DB) recordLoggedAddrs() {
+	d.ddlMu.Lock()
+	entries := slices.Clone(d.metaLog)
+	d.ddlMu.Unlock()
+	h := &d.schemas
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, e := range entries {
+		var delta metadataDelta
+		if json.Unmarshal(e.Value, &delta) != nil {
+			continue
+		}
+		nodes := map[string]*cluster.Node{}
+		for host, raw := range delta.Changes["Nodes"] {
+			var n cluster.Node
+			if json.Unmarshal(raw, &n) == nil && n.Addr != "" {
+				nodes[host] = &n
+			}
+		}
+		h.recordAddrsLocked(e.Epoch, nodes)
+	}
 }
 
 // pinnedSchema returns a metadata snapshot whose tables are those the
@@ -281,8 +344,13 @@ func (p *proxy) startAccord() error {
 	if err != nil {
 		return err
 	}
+	// Ids of the older form (addresses) in the journal are mapped by the
+	// addresses nodes had: those the metadata log kept are known from the
+	// start.
+	d.recordLoggedAddrs()
 	n, err := accord.NewNode(accord.Config{
-		ID:        p.self,
+		// Known by host id: the same node at any address (accord_ids.go).
+		ID:        p.accordSelf(),
 		Now:       d.opts.Now,
 		Transport: accordTransport{p},
 		Data:      accordData{d},
@@ -298,14 +366,16 @@ func (p *proxy) startAccord() error {
 		// it: catch up with the node that knows it.
 		// The failure detector's view: a bootstrap's sync point does not
 		// wait for nodes it believes down.
-		Alive: func(id accord.NodeID) bool { return p.g.IsAlive(string(id)) },
+		Alive: func(id accord.NodeID) bool { return p.g.IsAlive(p.accordAddr(id)) },
 		FetchEpoch: func(from accord.NodeID, epoch int64) {
-			f := string(from)
-			if f == "" {
-				f = p.self
+			f := p.self
+			if from != "" {
+				f = p.accordAddr(from)
 			}
 			p.fetchEpoch(f, epoch)
 		},
+		Canonical:  p.accordCanonical,
+		Privileged: p.accordPrivileged,
 	})
 	if err != nil {
 		journal.Close()
@@ -313,7 +383,7 @@ func (p *proxy) startAccord() error {
 	}
 	p.accord, p.accordJournal = n, journal
 	p.m.Handle(cluster.VerbAccord, func(ctx context.Context, from string, payload []byte) ([]byte, error) {
-		return n.Handle(ctx, from, payload)
+		return n.Handle(ctx, p.accordIDAt(from), payload)
 	})
 	p.accordTopology(d.schema.Load())
 	n.Start()
@@ -345,7 +415,7 @@ func (p *proxy) accordTopology(s *Schema) {
 	var nodes []accord.NodeID
 	for _, n := range s.Nodes {
 		if n.Status != cluster.StatusLeft {
-			nodes = append(nodes, n.Addr)
+			nodes = append(nodes, accordID(n))
 		}
 	}
 	p.accord.SetTopology(&accord.Topology{Epoch: s.Epoch, Nodes: nodes,
@@ -356,7 +426,7 @@ func (p *proxy) accordTopology(s *Schema) {
 			}
 			var out []accord.NodeID
 			for _, n := range ring.Replicas(repl, k.Token) {
-				out = append(out, n.Addr)
+				out = append(out, accordID(n))
 			}
 			return out
 		},
@@ -384,12 +454,12 @@ func (p *proxy) accordTopology(s *Schema) {
 				}
 				sh := accord.RangeShard{Range: accord.Range{Prefix: r.Prefix, Lo: tok, Hi: end}}
 				for _, n := range ring.Replicas(repl, tok) {
-					sh.Nodes = append(sh.Nodes, n.Addr)
+					sh.Nodes = append(sh.Nodes, accordID(n))
 				}
 				for _, r := range []*cluster.Ring{future, old} {
 					for _, n := range r.Replicas(repl, tok) {
-						if !slices.Contains(sh.Nodes, n.Addr) && !slices.Contains(sh.Pending, n.Addr) {
-							sh.Pending = append(sh.Pending, n.Addr)
+						if !slices.Contains(sh.Nodes, accordID(n)) && !slices.Contains(sh.Pending, accordID(n)) {
+							sh.Pending = append(sh.Pending, accordID(n))
 						}
 					}
 				}
@@ -413,8 +483,8 @@ func (p *proxy) accordTopology(s *Schema) {
 			var out []accord.NodeID
 			for _, r := range []*cluster.Ring{future, old} {
 				for _, n := range r.Replicas(repl, k.Token) {
-					if !slices.Contains(out, n.Addr) {
-						out = append(out, n.Addr)
+					if !slices.Contains(out, accordID(n)) {
+						out = append(out, accordID(n))
 					}
 				}
 			}
@@ -424,8 +494,9 @@ func (p *proxy) accordTopology(s *Schema) {
 
 type accordTransport struct{ p *proxy }
 
+// Request sends to the node's current address (AccordEndpointMapper).
 func (t accordTransport) Request(ctx context.Context, to accord.NodeID, payload []byte) ([]byte, error) {
-	return t.p.m.Request(ctx, to, cluster.VerbAccord, payload)
+	return t.p.m.Request(ctx, t.p.accordAddr(to), cluster.VerbAccord, payload)
 }
 
 // accordJournalDir is the directory of the Accord journal's segments.
@@ -1242,7 +1313,8 @@ func (p *proxy) accordDurabilityRanges() []accord.Range {
 
 // accordOwnedRanges are the accord ranges of every table this node
 // replicates in a ring (only those it is the first replica of, if
-// primary).
+// primary). The node is found by host id: just restarted at another
+// address, the metadata may still name the one it had.
 func (p *proxy) accordOwnedRanges(ring *cluster.Ring, primary bool) []accord.Range {
 	s := p.d.schema.Load()
 	if ring.Empty() {
@@ -1257,7 +1329,8 @@ func (p *proxy) accordOwnedRanges(ring *cluster.Ring, primary bool) []accord.Ran
 		prefix := accordPrefix(t.Storage)
 		for _, r := range ring.Ranges() {
 			reps := ring.Replicas(k.Replication, r[1])
-			if primary && (len(reps) == 0 || reps[0].Addr != p.self) || !primary && !containsAddr(reps, p.self) {
+			mine := slices.ContainsFunc(reps, func(n *cluster.Node) bool { return n.HostID == p.d.local.HostID })
+			if primary && (len(reps) == 0 || reps[0].HostID != p.d.local.HostID) || !primary && !mine {
 				continue
 			}
 			out = append(out, accordRangesOf(prefix, r)...)
@@ -1284,7 +1357,7 @@ func accordPrefix(id lsm.TableID) string {
 	return string(binary.BigEndian.AppendUint64(nil, uint64(id)))
 }
 
-// gainedAccordRanges returns, per node, the Accord ranges of the user
+// gainedAccordRanges returns, per node (by host id), the Accord ranges of the user
 // tables it replicates in future and not in cur, among the ranges whose
 // current replicas from selects (a leaving or removed node's ranges).
 func (p *proxy) gainedAccordRanges(cur, future *cluster.Ring, from func(reps []*cluster.Node) bool) map[string][]accord.Range {
@@ -1302,7 +1375,7 @@ func (p *proxy) gainedAccordRanges(cur, future *cluster.Ring, from func(reps []*
 			}
 			for _, n := range future.Replicas(k.Replication, r[1]) {
 				if !slices.ContainsFunc(reps, func(c *cluster.Node) bool { return c.HostID == n.HostID }) {
-					out[n.Addr] = append(out[n.Addr], accordRangesOf(accordPrefix(t.Storage), r)...)
+					out[n.HostID] = append(out[n.HostID], accordRangesOf(accordPrefix(t.Storage), r)...)
 				}
 			}
 		}
@@ -1320,7 +1393,7 @@ func (p *proxy) gainedAccordRanges(cur, future *cluster.Ring, from func(reps []*
 // has no live quorum, no Accord transaction commits there meanwhile, and
 // the nodes go without the point: they fetch the earlier transactions they
 // do not know.
-func (p *proxy) accordHandoff(gained map[string][]accord.Range) (done func(), applied func(addr string) bool, err error) {
+func (p *proxy) accordHandoff(gained map[string][]accord.Range) (done func(), applied func(hostID string) bool, err error) {
 	any := func(string) bool { return true }
 	if p.accord == nil || len(gained) == 0 {
 		return func() {}, any, nil
@@ -1343,20 +1416,20 @@ func (p *proxy) accordHandoff(gained map[string][]accord.Range) (done func(), ap
 		return nil, nil, fmt.Errorf("Accord sync point before streaming: %w", err)
 	}
 	return func() {
-			for addr, rs := range gained {
+			for host, rs := range gained {
 				// Best effort: a node not told waits for (and fetches) the
 				// earlier transactions instead.
 				for try := 0; try < 3; try++ {
 					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-					err := p.accord.SendBootstrapped(ctx, accord.NodeID(addr), pts.For(rs))
+					err := p.accord.SendBootstrapped(ctx, accord.NodeID(host), pts.For(rs))
 					cancel()
 					if err == nil {
 						break
 					}
 				}
 			}
-		}, func(addr string) bool {
-			return slices.Contains(at, accord.NodeID(addr))
+		}, func(hostID string) bool {
+			return slices.Contains(at, accord.NodeID(hostID))
 		}, nil
 }
 
@@ -1371,9 +1444,9 @@ func (p *proxy) accordTableRanges() []accord.Range {
 
 // accordProximity ranks a node by distance: same rack, same data center,
 // elsewhere.
-func (p *proxy) accordProximity(addr accord.NodeID) int {
+func (p *proxy) accordProximity(id accord.NodeID) int {
 	s := p.d.schema.Load()
-	me, other := s.nodeByAddr(p.self), s.nodeByAddr(addr)
+	me, other := s.Nodes[p.d.local.HostID], s.Nodes[string(p.accordCanonical(id, 0))]
 	switch {
 	case me == nil || other == nil:
 		return 3

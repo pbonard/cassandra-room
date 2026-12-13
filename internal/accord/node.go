@@ -109,6 +109,17 @@ type Config struct {
 	// detector's view): a bootstrap's sync point does not wait for those
 	// that are not to apply it.
 	Alive func(NodeID) bool
+	// Canonical, if set, returns the id a node has in the topologies for
+	// another id of it that a transaction's id may carry (one made before
+	// node ids changed form: by a node of an older version, or kept in the
+	// journal from before), as of the transaction's epoch. Ids already in
+	// their form are returned as they are.
+	Canonical func(id NodeID, epoch int64) NodeID
+	// Privileged, if set, reports whether this node may coordinate with
+	// the privileged coordinator fast path now (every node judges such a
+	// transaction's quorums alike); not set, it always may (unless
+	// NoPrivilegedCoordinator).
+	Privileged func() bool
 }
 
 // Errors returned by Coordinate.
@@ -236,6 +247,15 @@ func NewNode(cfg Config) (*Node, error) {
 // alive reports whether a node is believed up.
 func (n *Node) alive(id NodeID) bool {
 	return id == n.cfg.ID || n.cfg.Alive == nil || n.cfg.Alive(id)
+}
+
+// coordinator returns the id, as the topologies have it, of the node that
+// made a transaction's id.
+func (n *Node) coordinator(id TxnID) NodeID {
+	if n.cfg.Canonical == nil {
+		return id.Node
+	}
+	return n.cfg.Canonical(id.Node, id.Epoch)
 }
 
 // ID returns the node's id.
@@ -375,7 +395,7 @@ func (n *Node) readOwned(keys []Key, e int64) []Key {
 // coordinator optimisation for multi-key transactions).
 func (n *Node) newTxnID(kind Kind, keys ...Key) TxnID {
 	id := TxnID{Timestamp: Timestamp{Epoch: n.epoch(), HLC: n.clock.Next(0), Node: n.cfg.ID}, Kind: kind}
-	if !n.cfg.NoPrivilegedCoordinator && len(keys) == 1 && n.votesOn(keys[0], id.Epoch) {
+	if !n.cfg.NoPrivilegedCoordinator && (n.cfg.Privileged == nil || n.cfg.Privileged()) && len(keys) == 1 && n.votesOn(keys[0], id.Epoch) {
 		id.Privileged = true
 	}
 	return id

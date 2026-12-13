@@ -32,7 +32,9 @@ import (
 	"time"
 )
 
-// NodeID is a node's messaging address.
+// NodeID identifies a node: its host id, which stays the same when its
+// address changes (Cassandra's Accord Node.Id); the transport finds the
+// address. Transaction ids from before carry an address (Config.Canonical).
 type NodeID = string
 
 // Timestamp orders transactions: epoch, then hybrid logical clock, then

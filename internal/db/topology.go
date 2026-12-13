@@ -93,7 +93,7 @@ func (p *proxy) bootstrap() error {
 		case err != nil:
 			return fmt.Errorf("db: bootstrap: Accord sync point: %w", err)
 		case at != nil:
-			applied = func(n *cluster.Node) bool { return slices.Contains(at, accord.NodeID(n.Addr)) }
+			applied = func(n *cluster.Node) bool { return slices.Contains(at, accordID(n)) }
 		}
 	}
 	future := cluster.NewFutureRing(nodeList(p.d.schema.Load()))
@@ -340,7 +340,7 @@ func (p *proxy) unbootstrap() error {
 	if err != nil {
 		return fmt.Errorf("db: decommission: %w", err)
 	}
-	if !applied(p.self) {
+	if !applied(p.d.local.HostID) {
 		return errors.New("db: decommission: the Accord sync point did not apply here before streaming; retry")
 	}
 	mine := movedBy(d.schema.Load(), d.local.HostID)
@@ -837,7 +837,7 @@ func (p *proxy) removeRanges(dead *cluster.Node, op string) error {
 			}
 			var src *cluster.Node
 			for _, n := range reps {
-				if n.HostID != dead.HostID && p.up(n) && applied(n.Addr) {
+				if n.HostID != dead.HostID && p.up(n) && applied(n.HostID) {
 					src = n
 					break
 				}

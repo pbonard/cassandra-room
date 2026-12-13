@@ -241,7 +241,7 @@ func (d *DB) startCluster(o *ClusterOptions) error {
 	m.Handle(cluster.VerbStreamFile, p.handleStreamFile)
 	m.HandleStream(p.serveStream)
 	m.Handle(cluster.VerbCounterMutation, p.handleCounterMutation)
-	p.g = cluster.NewGossiper(m, cluster.EndpointState{HostID: d.local.HostID, Epoch: d.schema.Load().Epoch}, o.Seeds)
+	p.g = cluster.NewGossiper(m, cluster.EndpointState{HostID: d.local.HostID, Epoch: d.schema.Load().Epoch, AccordHostIDs: true}, o.Seeds)
 	if o.Membership != nil {
 		p.g.SetConfig(*o.Membership)
 	}

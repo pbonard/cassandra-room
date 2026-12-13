@@ -92,6 +92,21 @@ func TestKind(t *testing.T) {
 	want := map[int]string{}
 	e.write(s, want, 0, 500, "v1")
 	e.check(s, want, gocql.Quorum)
+	// Conditional writes (Accord), also where a key has a single replica.
+	require.NoError(t, s.Query(`CREATE KEYSPACE single WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 1}`).Exec())
+	require.NoError(t, s.Query(`CREATE TABLE single.cas (k int PRIMARY KEY, v int)`).Exec())
+	e.cas(s, 0)
+	s.Close()
+
+	// A pod recreated comes back at another IP: its node is still the
+	// replica of the epochs before, and conditional writes go on, on the
+	// keys it alone holds too.
+	t.Log("recreating a pod")
+	e.recreatePod()
+	e.waitReady(3)
+	s = e.session()
+	e.check(s, want, gocql.Quorum)
+	e.cas(s, 1)
 	s.Close()
 
 	// Scale up: the fourth node bootstraps and takes its share of the data.
@@ -310,6 +325,55 @@ func (e *env) write(s *gocql.Session, want map[int]string, from, to int, value s
 		require.NoError(e.t, s.Query(`INSERT INTO app.kv (k, v) VALUES (?, ?)`, k, v).Exec(), "key %d", k)
 		want[k] = v
 	}
+}
+
+// cas runs conditional writes on keys over the whole token range of
+// single.cas (one replica each, so on every node): round 0 inserts each
+// with v = 1 (IF NOT EXISTS), round r sets it from r to r + 1 (IF v = r).
+// Each must be applied.
+func (e *env) cas(s *gocql.Session, round int) {
+	for k := 0; k < 64; k++ {
+		q := s.Query(`UPDATE single.cas SET v = ? WHERE k = ? IF v = ?`, round+1, k, round)
+		if round == 0 {
+			q = s.Query(`INSERT INTO single.cas (k, v) VALUES (?, 1) IF NOT EXISTS`, k)
+		}
+		applied, err := q.MapScanCAS(map[string]any{})
+		require.NoError(e.t, err, "round %d, key %d", round, k)
+		require.True(e.t, applied, "round %d, key %d", round, k)
+	}
+}
+
+// recreatePod deletes the data center's first pod and waits for its
+// replacement to be running at another IP.
+func (e *env) recreatePod() {
+	dc, err := e.datacenter()
+	require.NoError(e.t, err)
+	name := dc.Status.Nodes[0].Pod
+	pod := &corev1.Pod{}
+	require.NoError(e.t, e.c.Get(e.ctx, client.ObjectKey{Namespace: e.ns, Name: name}, pod))
+	oldIP, oldUID := pod.Status.PodIP, pod.UID
+	require.NoError(e.t, e.c.Delete(e.ctx, pod))
+	e.eventually(fmt.Sprintf("pod %s recreated at another IP than %s", name, oldIP), func() (bool, string) {
+		p := &corev1.Pod{}
+		if err := e.c.Get(e.ctx, client.ObjectKey{Namespace: e.ns, Name: name}, p); err != nil {
+			return false, err.Error()
+		}
+		if p.UID == oldUID || p.Status.PodIP == "" {
+			return false, "not recreated yet"
+		}
+		if p.Status.PodIP == oldIP {
+			// The same IP again: nothing to test; recreate it once more.
+			require.NoError(e.t, e.c.Delete(e.ctx, p))
+			oldUID = p.UID
+			return false, "recreated at the same IP"
+		}
+		for _, c := range p.Status.Conditions {
+			if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+				return true, ""
+			}
+		}
+		return false, "not ready"
+	})
 }
 
 // check reads the whole table at cl and compares it with want.
