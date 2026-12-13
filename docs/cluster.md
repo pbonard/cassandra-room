@@ -240,6 +240,7 @@ are read again when they change, as the client port's are):
 | `POST /api/v1/commitlog/archive` | close the commit log's segment, so every acknowledged write is archived; `{"files"}`: the archived segments (needs `-commitlog-archive-dir`) |
 | `POST /api/v1/commitlog/replay` | `{"files","tables","until"}`: replay archived segments on this node, leaving out what was written after `until` (microseconds); `tables` maps the storage ids a snapshot reported to `keyspace.table` |
 | `GET /metrics` | Prometheus metrics: client requests' latency (by kind and consistency level) and errors (timeouts, unavailables...), each table's size, sstables and memtables, its sstable bytes by repair set (repaired, unrepaired, pending), flushes, compactions and anticompactions, hints, streamed bytes (by direction, and whether by `sendfile`/`splice`, copied or in messages), nodes up and down by data center, dropped and forwarded messages, thread pools, Accord's paths, recoveries and queues, native connections, the Go runtime and process |
+| `GET /debug/pprof/` | with `-pprof` only: Go's runtime profiles of the running process (`net/http/pprof`), behind `-admin-ca` like the rest. `goroutine?debug=2` gives every goroutine's stack and how long it has waited, with no restart (a SIGQUIT dump ends the process); also `heap`, `profile` (CPU), `mutex` and `block` (sampled while `-pprof` is on), `trace` |
 
 A restore is a truncate (new, empty storage on every node) followed by each
 node importing its own snapshot files. Into a cluster of another topology
