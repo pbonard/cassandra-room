@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -40,10 +41,37 @@ func setMemoryLimit() int64 {
 	return soft
 }
 
+// cgroupMemoryPaths returns the files holding the memory limit of the
+// process's own cgroup, as /proc/self/cgroup names it: without a cgroup
+// namespace (a host's systemd unit, a container sharing the host's), the
+// root of /sys/fs/cgroup is the host's, unlimited.
+func cgroupMemoryPaths(read func(string) ([]byte, error)) []string {
+	b, err := read("/proc/self/cgroup")
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, line := range strings.Split(string(b), "\n") {
+		// hierarchy-ID:controllers:path
+		parts := strings.SplitN(strings.TrimSpace(line), ":", 3)
+		if len(parts) != 3 || parts[2] == "/" || !strings.HasPrefix(parts[2], "/") || strings.Contains(parts[2], "..") {
+			continue
+		}
+		switch {
+		case parts[0] == "0" && parts[1] == "":
+			out = append(out, "/sys/fs/cgroup"+parts[2]+"/memory.max")
+		case slices.Contains(strings.Split(parts[1], ","), "memory"):
+			out = append(out, "/sys/fs/cgroup/memory"+parts[2]+"/memory.limit_in_bytes")
+		}
+	}
+	return out
+}
+
 // containerMemoryLimit returns the memory limit of the process's cgroup, 0
-// if none (not in a container, or "max": unlimited).
+// if none (not in a container, or "max": unlimited). The cgroup's own files
+// first, then the root's (in a cgroup namespace, the process's cgroup).
 func containerMemoryLimit(read func(string) ([]byte, error)) int64 {
-	for _, f := range cgroupMemoryFiles {
+	for _, f := range append(cgroupMemoryPaths(read), cgroupMemoryFiles...) {
 		b, err := read(f)
 		if err != nil {
 			continue
@@ -74,6 +102,7 @@ const accordCacheShare = 0.1
 // MiB or GiB suffix.
 func accordCacheBytes(v string, containerLimit int64) (int64, error) {
 	v = strings.TrimSpace(v)
+	orig := v
 	if v == "auto" {
 		limit := containerLimit
 		if limit <= 0 {
@@ -91,8 +120,8 @@ func accordCacheBytes(v string, containerLimit int64) (int64, error) {
 		}
 	}
 	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-	if err != nil || n < 0 {
-		return 0, fmt.Errorf("-accord-cache-size %q: auto, 0, or a size such as 64MiB", v)
+	if err != nil || n < 0 || n > math.MaxInt64/unit {
+		return 0, fmt.Errorf("-accord-cache-size %q: auto, 0, or a size such as 64MiB", orig)
 	}
 	return n * unit, nil
 }

@@ -385,6 +385,7 @@ func (c *simCluster) settle() {
 	}
 	// Every command applied or invalidated, and every applied transaction
 	// durable (applied at all its replicas).
+	missing := map[TxnID]bool{}
 	stuck := func(log bool) bool {
 		found := false
 		for id, n := range c.net.nodes {
@@ -404,6 +405,15 @@ func (c *simCluster) settle() {
 						blocked = *cmd.blockedOn
 						if d := s.cmds[*cmd.blockedOn]; d != nil {
 							blocked = fmt.Sprintf("%v (%s exec=%v)", *cmd.blockedOn, d.Status, d.ExecuteAt)
+						} else {
+							// Not known here: on which keys, and the bounds
+							// that would let it be skipped.
+							var why []string
+							for _, k := range depKeys(cmd.Deps, *cmd.blockedOn) {
+								why = append(why, fmt.Sprintf("%v redundant=%v bootstrapped=%v majority=%v", k, boundFor(s.redundant, k), boundFor(s.bootstrapped, k), boundFor(s.majority, k)))
+							}
+							blocked = fmt.Sprintf("%v (unknown here; kind=%v shrunk=%v deps on %v)", *cmd.blockedOn, cmd.ID.Kind, cmd.shrunk, why)
+							missing[*cmd.blockedOn] = true
 						}
 					}
 					c.t.Logf("%s/%d: %v %s exec=%v promised=%v ready=%v blockedOn=%v keys=%v", id, s.idx, cmd.ID, cmd.Status, cmd.ExecuteAt, cmd.Promised, cmd.ready, blocked, cmd.Keys)
@@ -441,6 +451,20 @@ func (c *simCluster) settle() {
 				}
 			}
 			stuck(true)
+			for id := range missing {
+				for _, nid := range c.ids {
+					n := c.net.nodes[nid]
+					n.s.lockAll()
+					for _, s := range n.s.all {
+						if d := s.cmds[id]; d != nil {
+							c.t.Logf("MISSING %v at %s/%d: %s exec=%v keys=%v owned=%v durable=%v redundant=%v", id, nid, s.idx, d.Status, d.ExecuteAt, d.Keys, d.owned, d.Durable, d.Redundant)
+						} else {
+							c.t.Logf("MISSING %v at %s/%d: unknown", id, nid, s.idx)
+						}
+					}
+					n.s.unlockAll()
+				}
+			}
 			c.t.Fatal("commands neither applied nor invalidated")
 		}
 		time.Sleep(50 * time.Millisecond)

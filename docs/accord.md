@@ -44,9 +44,10 @@ Cassandra's `accord.cache_size` is 10% of the heap), the heavy fields of
 finished commands (dependencies, writes, result, the transaction's
 statements) are dropped, least recently used first, and read back from the
 journal when needed (`AccordCommandStore.loadCommand`).
-- **Which:** `Invalidated` commands, and `Applied` ones durable at every
-  replica (until then the progress log may send their writes again), once
-  their latest record is written.
+- **Which:** `Invalidated` commands, `Applied` sync points (never sent
+  again, never informed durable), and `Applied` transactions durable at
+  every replica (until then the progress log may send their writes again),
+  once their latest record is written.
 - **What stays:** what every scan of a store reads: status, timestamps,
   ballots, keys, the transaction's kind, keys and ranges, its scope (absent:
   every key). Lists of ranges are shared between records by their encoding
@@ -56,7 +57,11 @@ journal when needed (`AccordCommandStore.loadCommand`).
   answer with a command's outcome or dependencies (status, recovery, the
   progress log's re-sending), and before a command is saved again: a record
   is never written without them. Shrinking happens between handlers (when
-  one releases the store), never under one.
+  one releases the store) and at every progress-log tick (for what became
+  shrinkable once its record was written, in an idle store), never under a
+  handler. A journal that keeps itself compact (`SelfCompacting`, the
+  segment journal) is never rewritten whole by the stores: that would read
+  every command back at once.
 - **Replay:** the journal is read one record at a time (`CommandLoader`,
   the replay into `AccordCache`), each store kept within its budget as it
   goes: a long journal is never held decoded at once.

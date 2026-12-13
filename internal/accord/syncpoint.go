@@ -150,7 +150,8 @@ func (s *store) compactMajorityLocked() {
 }
 
 func (s *store) compactMajorityOneLocked(c *command) {
-	if len(s.majority) == 0 || c.Status != Applied || c.LocalDeps == nil || len(c.Keys) == 0 {
+	hasLocal := c.LocalDeps != nil || c.shrunk && c.shrunkLocalDeps
+	if len(s.majority) == 0 || c.Status != Applied || !hasLocal || len(c.Keys) == 0 {
 		return
 	}
 	for _, k := range c.Keys {
@@ -158,6 +159,9 @@ func (s *store) compactMajorityOneLocked(c *command) {
 			return
 		}
 	}
+	// Read back before dropping them: saving reads a shrunk command back,
+	// which would restore them.
+	s.reloadLocked(c)
 	c.LocalDeps = nil
 	_ = s.saveLocked(c)
 }

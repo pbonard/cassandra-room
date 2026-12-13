@@ -2,6 +2,7 @@ package accord
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -115,4 +116,137 @@ func TestCacheShrinksAndReloads(t *testing.T) {
 			require.Len(t, rep.Writes, w.writes, "%v after a restart", id)
 		}
 	}
+}
+
+// TestCacheShrinksAppliedSyncPoints: an applied sync point is never informed
+// durable, and never sent again: its dependencies (every transaction below
+// it on its ranges) are dropped past the budget like any finished command's,
+// by the progress log once its record is written (no handler needed), and
+// read back when asked for.
+func TestCacheShrinksAppliedSyncPoints(t *testing.T) {
+	prev := defaultCacheBytes
+	defaultCacheBytes = 1
+	defer func() { defaultCacheBytes = prev }()
+	c := newSimCluster(t, 3, 3, 4)
+	c.setRanges(false, 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	for i := 0; i < 12; i++ {
+		_, err := c.node(i%3).Coordinate(ctx, appendTxn(t, c.keys[i%len(c.keys)], i))
+		require.NoError(t, err)
+	}
+	id, err := c.node(1).SyncPoint(ctx, Range{Lo: math.MinInt64, Hi: math.MaxInt64}, false)
+	require.NoError(t, err)
+	c.settle()
+	for i := range c.ids {
+		n := c.node(i)
+		require.Eventually(t, func() bool {
+			n.s.lockAll()
+			defer n.s.unlockAll()
+			shrunk := false
+			for _, s := range n.s.all {
+				if sp := s.cmds[id]; sp != nil && sp.Status == Applied && !sp.shrunk && sp.heavy > 0 {
+					return false
+				} else if sp != nil && sp.shrunk {
+					shrunk = true
+				}
+			}
+			return shrunk
+		}, 10*time.Second, 20*time.Millisecond, "%s: applied sync point shrunk", c.ids[i])
+		deps := 0
+		for _, s := range n.s.all {
+			rep, err := s.syncPropose(&syncReq{ID: id})
+			require.NoError(t, err)
+			deps += len(rep.Deps)
+		}
+		require.Positive(t, deps, "%s: the sync point's dependencies read back", c.ids[i])
+	}
+}
+
+// compactCountingJournal counts the whole-journal rewrites asked of it.
+type compactCountingJournal struct {
+	*MemJournal
+	compacts int
+}
+
+func (j *compactCountingJournal) Compact(cs []*Command) error {
+	j.compacts++
+	return j.MemJournal.Compact(cs)
+}
+
+type selfCompactingJournal struct{ compactCountingJournal }
+
+func (*selfCompactingJournal) KeepsItselfCompact() {}
+
+// TestCompactJournal: a journal that keeps itself compact is never rewritten
+// by the stores (the rewrite reads every command back into memory); one
+// that is, is rewritten in full, and the commands read back for it are
+// shrunk again within the budget.
+func TestCompactJournal(t *testing.T) {
+	prev := defaultCacheBytes
+	defaultCacheBytes = 1
+	defer func() { defaultCacheBytes = prev }()
+	c := newSimCluster(t, 3, 3, 4)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	for i := 0; i < 20; i++ {
+		_, err := c.node(i%3).Coordinate(ctx, appendTxn(t, c.keys[i%len(c.keys)], i))
+		require.NoError(t, err)
+	}
+	c.settle()
+	jour := c.jours[c.ids[0]]
+	c.crash(0)
+
+	open := func(j Journal) *Node {
+		n, err := NewNode(Config{ID: c.ids[0], Transport: &simTransport{net: c.net, from: c.ids[0]}, Data: c.stores[c.ids[0]],
+			Agent: listAgent{}, Journal: j, CommandStores: c.cmdStores})
+		require.NoError(t, err)
+		for _, s := range n.s.all {
+			s.mu.Lock()
+			s.shrinkLocked()
+			s.appends = 1 << 20 // far more records than commands
+			s.mu.Unlock()
+		}
+		return n
+	}
+	finished := func(n *Node) (shrunk, full int) {
+		n.s.lockAll()
+		defer n.s.unlockAll()
+		n.s.each(func(s *store, cmd *command) {
+			if shrinkable(cmd) && cmd.heavy+boolInt(cmd.shrunk) > 0 {
+				if cmd.shrunk {
+					shrunk++
+				} else {
+					full++
+				}
+			}
+		})
+		return shrunk, full
+	}
+
+	self := &selfCompactingJournal{compactCountingJournal{MemJournal: jour}}
+	n := open(self)
+	shrunk, _ := finished(n)
+	require.Positive(t, shrunk)
+	n.s.compactJournal()
+	require.Zero(t, self.compacts, "a self-compacting journal is not rewritten")
+	require.Zero(t, n.Stats().Reloaded, "nothing read back")
+	n.Stop()
+
+	plain := &compactCountingJournal{MemJournal: jour}
+	n = open(plain)
+	n.s.compactJournal()
+	require.Equal(t, 1, plain.compacts, "rewritten")
+	require.Positive(t, n.Stats().Reloaded, "read back for the rewrite")
+	shrunk, full := finished(n)
+	require.Positive(t, shrunk)
+	require.Zero(t, full, "shrunk again after the rewrite")
+	n.Stop()
+}
+
+func boolInt(b bool) int64 {
+	if b {
+		return 1
+	}
+	return 0
 }

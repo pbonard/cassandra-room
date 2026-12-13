@@ -66,8 +66,12 @@ type groupCommit struct {
 	next    uint64 // last sequence number handed out
 	durable uint64 // last sequence number written
 	closed  bool
-	stop    chan struct{}
-	done    chan struct{}
+	// released: the node is stopping; waiters stop waiting (errStopped)
+	// for records the journal may never take, so that Stop, which waits
+	// for the requests in flight, does not wait for the journal.
+	released bool
+	stop     chan struct{}
+	done     chan struct{}
 }
 
 func newGroupCommit(j BatchJournal, onError func()) *groupCommit {
@@ -127,7 +131,7 @@ func (g *groupCommit) run() {
 func (g *groupCommit) wait(seq uint64) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for g.durable < seq && !g.closed {
+	for g.durable < seq && !g.closed && !g.released {
 		g.cond.Wait()
 	}
 	if g.durable < seq {
@@ -141,6 +145,15 @@ func (g *groupCommit) isDurable(seq uint64) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.durable >= seq
+}
+
+// release makes every wait, current and later, return errStopped once its
+// records are not yet written (the queue is still written, by close).
+func (g *groupCommit) release() {
+	g.mu.Lock()
+	g.released = true
+	g.cond.Broadcast()
+	g.mu.Unlock()
 }
 
 // close writes what is queued (unless the journal keeps failing) and stops.

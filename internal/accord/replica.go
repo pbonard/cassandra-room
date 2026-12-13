@@ -137,11 +137,13 @@ type command struct {
 	// budget (cache.go); s.reloadLocked reads them back from the journal.
 	// heavy is their size counted in the budget, seq the group commit
 	// sequence of its last record (shrunk only once durable), lru its place
-	// among those that may be shrunk.
-	shrunk bool
-	heavy  int64
-	seq    uint64
-	lru    *list.Element
+	// among those that may be shrunk. shrunkLocalDeps: a shrunk command's
+	// record still holds local dependencies (compactMajorityOneLocked).
+	shrunk          bool
+	shrunkLocalDeps bool
+	heavy           int64
+	seq             uint64
+	lru             *list.Element
 }
 
 // cfk is a key's conflict index (accord.local.CommandsForKey): every
@@ -1306,8 +1308,12 @@ func (s *store) ephemeralWait(ctx context.Context, r *ephemeralReq) *ephemeralRe
 		var wait *command
 		for _, k := range owned {
 			for _, id := range r.Deps[keyString(k)] {
-				if s.cmds[id] == nil && id.Timestamp.Less(boundFor(s.redundant, k)) {
+				o := s.cmds[id]
+				if o == nil && id.Timestamp.Less(boundFor(s.redundant, k)) {
 					continue // forgotten: durable
+				}
+				if o != nil && (o.Status == Applied || o.Status == Invalidated || o.Status == Truncated) {
+					continue // finished: not read back from the journal
 				}
 				c := s.get(id)
 				if c.Status == Applied || c.Status == Invalidated || c.Status == Truncated {

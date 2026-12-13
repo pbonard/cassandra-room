@@ -17,6 +17,14 @@ var interned struct {
 	lists map[string][]Range
 }
 
+// lookupRanges returns the shared list for an encoding of ranges, nil if
+// there is none yet.
+func lookupRanges(enc []byte) []Range {
+	interned.Lock()
+	defer interned.Unlock()
+	return interned.lists[string(enc)]
+}
+
 // internRanges returns the shared list for an encoding of ranges, ranges
 // itself if it is the first of it (or the table is full).
 func internRanges(enc []byte, ranges []Range) []Range {

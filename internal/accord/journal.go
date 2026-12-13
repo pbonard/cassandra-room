@@ -19,6 +19,13 @@ type Journal interface {
 	Delete(store int, id TxnID) error
 }
 
+// SelfCompacting is a journal that keeps itself compact (dropping the
+// records replaced or deleted on its own): the stores never rewrite it
+// through Compact, which would read every command back into memory.
+type SelfCompacting interface {
+	KeepsItselfCompact()
+}
+
 // MemJournal is an in-memory journal (for tests: it survives a node being
 // recreated from it).
 type MemJournal struct {

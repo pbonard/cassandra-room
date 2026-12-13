@@ -57,9 +57,12 @@ func heavySize(c *Command) int64 {
 }
 
 // shrinkable reports whether a command's heavy fields may be dropped: it
-// is finished here and nothing will send them again.
+// is finished here and nothing will send them again. A sync point is never
+// sent again once applied (the progress log resends only transactions'
+// writes, undurableLocked), and is never informed durable: waiting for that
+// would keep every applied sync point's dependencies in memory.
 func shrinkable(c *command) bool {
-	return c.Status == Invalidated || c.Status == Applied && c.Durable
+	return c.Status == Invalidated || c.Status == Applied && (c.Durable || c.ID.Kind == SyncPoint)
 }
 
 // trackLocked accounts for a command's heavy fields after it changed or
@@ -113,6 +116,7 @@ func (s *store) shrinkLocked() {
 }
 
 func (s *store) shrinkOneLocked(c *command) {
+	c.shrunkLocalDeps = c.LocalDeps != nil
 	c.Deps, c.LocalDeps, c.Writes, c.Result = nil, nil, nil, nil
 	if c.Txn != nil {
 		c.Txn = &Txn{Kind: c.Txn.Kind, Keys: c.Txn.Keys, Ranges: c.Txn.Ranges, Blind: c.Txn.Blind}

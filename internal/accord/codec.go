@@ -457,16 +457,28 @@ func (d *decoder) txn() *Txn {
 	k := d.uvarint()
 	t := &Txn{Kind: Kind(k >> 1), Blind: k&1 != 0, Keys: d.keys()}
 	if n := d.count(); n > 0 {
+		// The same lists over and over (an epoch's tables, a vnode range):
+		// shared, by their encoding. Looked up before decoding: almost
+		// always found, and then nothing is allocated.
 		before := d.b
-		ranges := make([]Range, n)
-		for i := range ranges {
-			ranges[i] = d.rng()
+		for range n {
+			d.bytes()
+			d.varint()
+			d.varint()
 		}
-		t.Ranges = ranges
-		if d.err == nil {
-			// The same lists over and over (an epoch's tables, a vnode range):
-			// shared, by their encoding.
-			t.Ranges = internRanges(before[:len(before)-len(d.b)], ranges)
+		enc := before[:len(before)-len(d.b)]
+		if l := lookupRanges(enc); d.err == nil && l != nil {
+			t.Ranges = l
+		} else {
+			d.b = before
+			ranges := make([]Range, n)
+			for i := range ranges {
+				ranges[i] = d.rng()
+			}
+			t.Ranges = ranges
+			if d.err == nil {
+				t.Ranges = internRanges(enc, ranges)
+			}
 		}
 	}
 	t.Read = d.nilBytes()
