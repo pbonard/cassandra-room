@@ -1256,7 +1256,7 @@ func accordStatRows(d *DB) []map[string][]byte {
 		{"replica_executed", st.ReplicaExecuted}, {"executed_here", st.ExecutedHere}, {"persist_shed", st.PersistShed},
 		{"epoch_syncs", st.EpochSyncs},
 		{"commands", int64(st.Commands)}, {"keys", int64(st.Keys)}, {"barriers", int64(st.Barriers)},
-		{"redundant_bounds", int64(st.Redundant)}, {"bootstrapped_ranges", int64(st.Bootstrapped)}, {"late_owned", st.LateOwned}, {"epoch", st.Epoch}, {"synced_epoch", st.SyncedEpoch},
+		{"redundant_bounds", int64(st.Redundant)}, {"sync_point_records", int64(st.SyncPointRecords)}, {"bootstrapped_ranges", int64(st.Bootstrapped)}, {"late_owned", st.LateOwned}, {"epoch", st.Epoch}, {"synced_epoch", st.SyncedEpoch},
 	} {
 		out = append(out, map[string][]byte{"name": textV(kv.name), "value": bigintV(kv.v)})
 	}

@@ -1349,16 +1349,20 @@ func (n *Node) ephemeralReads(r *ephemeralReq) (*ephemeralReply, error) {
 // path again: it is recovered and invalidated.
 func (s *store) forgetLocked() {
 	now := s.n.cfg.Now()
+	// The redundancy bounds over each sync point's range, computed once
+	// per sweep.
+	cover := map[Range]Timestamp{}
 	for _, c := range s.cmds {
-		s.forgetOneLocked(c, now)
+		s.forgetOneLocked(c, now, cover)
 	}
 	s.forgetKeysLocked()
 }
 
 // forgetOneLocked forgets c if nothing can need it again (or invalidates
 // it, if undecided below the redundancy bound); it reports whether c was
-// forgotten.
-func (s *store) forgetOneLocked(c *command, now time.Time) bool {
+// forgotten. cover caches the bounds over sync points' ranges
+// (syncPointCoverLocked).
+func (s *store) forgetOneLocked(c *command, now time.Time, cover map[Range]Timestamp) bool {
 	id := c.ID
 	terminal := c.Status == Applied || c.Status == Invalidated || c.Status == Truncated
 	var drop bool
@@ -1373,17 +1377,15 @@ func (s *store) forgetOneLocked(c *command, now time.Time) bool {
 		_ = s.saveLocked(c)
 	case !terminal:
 	case c.Txn != nil && c.Txn.Kind == SyncPoint:
-		// A sync point superseded by a newer redundancy bound on every
-		// one of its ranges.
+		// A sync point superseded by newer redundancy bounds over every part
+		// of its ranges this node replicates: bounds of other ranges (each
+		// durability round's own) may cover it together, as for an epoch's
+		// synchronisation over a table's whole range. Strictly newer, so
+		// that the record carrying a bound (Redundant) is not forgotten
+		// before a newer one replaces it.
 		drop = len(s.redundant) > 0
 		for _, r := range c.Txn.Ranges {
-			newer := false
-			for _, b := range s.redundant {
-				if b.R == r && id.Timestamp.Less(b.TS) {
-					newer = true
-				}
-			}
-			drop = drop && newer
+			drop = drop && id.Timestamp.Less(s.syncPointCoverLocked(r, cover))
 		}
 	case len(s.redundant) > 0 && len(c.Keys) > 0 && s.belowRedundantLocked(id, c.Keys):
 		// RedundantBefore: every replica applied it (or it never

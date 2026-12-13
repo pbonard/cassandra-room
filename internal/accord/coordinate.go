@@ -1246,7 +1246,7 @@ func (n *Node) progressLog() {
 				n.durability()
 			}()
 		}
-		if n.synced.Load() < n.epoch() && n.cfg.IsLeader != nil && n.cfg.IsLeader() && n.syncing.CompareAndSwap(false, true) {
+		if n.synced.Load() < n.epoch() && now.UnixNano() >= n.syncRetryAt.Load() && n.cfg.IsLeader != nil && n.cfg.IsLeader() && n.syncing.CompareAndSwap(false, true) {
 			n.wg.Add(1)
 			go func() {
 				defer n.wg.Done()
@@ -1507,19 +1507,70 @@ func (n *Node) syncEpochs() {
 		// One sync point over every range that changed (not one each, in
 		// turn: a node joining waits for this before it streams).
 		if ranges := n.changedRanges(prev, cur); len(ranges) > 0 {
+			// Not tried while a quorum of some shard is known to be down:
+			// the attempt could not finish, and would leave a sync point
+			// behind for nothing.
+			if !n.quorumsAlive(ranges) {
+				n.syncFailed()
+				return
+			}
 			sctx, scancel := context.WithTimeout(ctx, 2*n.recoveryTimeout())
 			_, _, _, err := n.syncPoint(sctx, ranges, syncOpts{})
 			scancel()
 			if err != nil {
-				return // retried at the next opportunity
+				n.syncFailed()
+				return // retried once the backoff has passed
 			}
 		}
+		n.syncBackoff = 0
 		n.metrics.epochSyncs.Add(1)
 		for _, to := range cur.Nodes {
 			_ = n.send(ctx, to, mEpochSynced, &epochSynced{Epoch: e}, nil)
 		}
 		n.advanceSynced(e)
 	}
+}
+
+// syncFailed delays the next synchronisation of epochs: from the progress
+// interval, doubling up to the durability interval. Only syncEpochs (one at
+// a time) calls it.
+func (n *Node) syncFailed() {
+	n.syncBackoff = min(max(2*n.syncBackoff, n.cfg.ProgressInterval), n.cfg.DurabilityInterval)
+	n.syncRetryAt.Store(n.cfg.Now().Add(n.syncBackoff).UnixNano())
+}
+
+// quorumsAlive reports whether every shard of the ranges, in every epoch a
+// sync point over them must reach, has a slow quorum of replicas believed
+// up (Config.Alive).
+func (n *Node) quorumsAlive(ranges []Range) bool {
+	for _, r := range ranges {
+		for _, s := range n.rangeTopologies(r).Shards {
+			alive := 0
+			for _, id := range s.Nodes {
+				if n.alive(id) {
+					alive++
+				}
+			}
+			if alive < s.slowQuorum() {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// allAlive reports whether every replica of a range, pending ones too, in
+// every epoch a sync point over it must reach, is believed up: a universal
+// sync point must apply at each.
+func (n *Node) allAlive(r Range) bool {
+	for _, s := range n.rangeTopologies(r).Shards {
+		for _, id := range append(slices.Clone(s.Nodes), s.Pending...) {
+			if !n.alive(id) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // changedRanges returns the parts of the epoch ranges whose replicas or
