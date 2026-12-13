@@ -31,6 +31,10 @@
 //	POST   /api/v1/commitlog/replay   {"files","tables","until"}: replays
 //	                               archived segments (point in time)
 //	GET    /metrics                Prometheus metrics
+//	GET    /debug/pprof/           Go's runtime profiles (net/http/pprof), only
+//	                               with Profiles: goroutine?debug=2 (every
+//	                               goroutine's stack), heap, profile, mutex,
+//	                               block, trace
 //
 // Errors are {"error": "..."} with a 4xx or 5xx status.
 package manage
@@ -41,6 +45,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/http/pprof"
 	"strconv"
 	"strings"
 	"sync"
@@ -338,6 +343,21 @@ func splitList(s string) []string {
 		}
 	}
 	return out
+}
+
+// Profiles serves Go's runtime profiles at /debug/pprof/ besides h: the
+// stacks of every goroutine, the heap, CPU, mutex and block profiles and
+// execution traces of the running process. Wrap it in RequireClientCert like
+// the rest of the API: the profiles show the process's internals.
+func Profiles(h http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /debug/pprof/", pprof.Index)
+	mux.HandleFunc("GET /debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
+	mux.Handle("/", h)
+	return mux
 }
 
 // RequireClientCert answers 401 to requests without a verified client

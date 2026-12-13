@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -67,6 +68,7 @@ func main() {
 		adminCA               = flag.String("admin-ca", "", "PEM CA the management API's clients must present a certificate from (except for GET /api/v1/health, /api/v1/ready and /metrics)")
 		_                     = flag.String("flags-file", "", "File of further flags, one per line (\"-name=value\"); the command line overrides them")
 		adminAddress          = flag.String("admin-address", "", "HTTP address of the management API (/api/v1/...: nodes, ring, repair, cleanup, decommission, snapshots...; see docs/cluster.md)")
+		pprofEnabled          = flag.Bool("pprof", false, "Serve Go's runtime profiles at /debug/pprof/ on the management API (-admin-address), behind -admin-ca like the rest of it, and record mutex and block profiles")
 	)
 	if err := flag.CommandLine.Parse(withFlagsFile(os.Args[1:])); err != nil {
 		os.Exit(2)
@@ -174,6 +176,13 @@ func main() {
 	if *adminAddress != "" {
 		var cfg *tls.Config
 		h := manage.Handler(database, serving.Load)
+		if *pprofEnabled {
+			h = manage.Profiles(h)
+			// Sample 1 in 10 contended mutexes, and blocking of 1ms or more:
+			// enough to find what waits, at little cost.
+			runtime.SetMutexProfileFraction(10)
+			runtime.SetBlockProfileRate(int(time.Millisecond))
+		}
 		if *adminCert != "" {
 			// Probes and scrapers present no certificate: with a CA, the
 			// handler requires one for everything else.
