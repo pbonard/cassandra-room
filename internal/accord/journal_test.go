@@ -127,6 +127,25 @@ func TestCodecRoundTrip(t *testing.T) {
 	}
 }
 
+// TestCodecTruncatedRanges: a transaction cut within its ranges is refused,
+// and its ranges are not decoded (nor allocated) for nothing.
+func TestCodecTruncatedRanges(t *testing.T) {
+	txn := &Txn{Kind: SyncPoint, Ranges: []Range{{Prefix: "ks.t", Lo: -100, Hi: 100}, {Prefix: "ks.u", Lo: 5, Hi: 9}}}
+	var e encoder
+	e.txn(txn)
+	whole := (&decoder{b: e.buf}).txn()
+	require.Equal(t, txn.Ranges, whole.Ranges)
+	var noRanges encoder
+	noRanges.txn(&Txn{Kind: SyncPoint})
+	rangesAt := len(noRanges.buf) - 2 // before the empty Read and Update
+	for cut := rangesAt + 1; cut < len(e.buf)-2; cut++ {
+		d := &decoder{b: e.buf[:cut]}
+		got := d.txn()
+		require.Error(t, d.err, "cut at %d", cut)
+		require.Nil(t, got.Ranges, "cut at %d", cut)
+	}
+}
+
 func TestCodecReadsJSON(t *testing.T) {
 	r := rand.New(rand.NewPCG(3, 4))
 	for range 200 {

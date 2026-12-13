@@ -36,6 +36,36 @@ func TestContainerMemoryLimit(t *testing.T) {
 		"/proc/self/cgroup":         "0::/\n",
 		"/sys/fs/cgroup/memory.max": "1073741824\n",
 	})), "v2, own namespace")
+	// A limit applies to everything below it, and is not copied there: the
+	// smallest of the cgroup's and its ancestors'.
+	require.Equal(t, int64(1<<30), containerMemoryLimit(files(map[string]string{
+		"/proc/self/cgroup":                    "0::/init.scope\n",
+		"/sys/fs/cgroup/init.scope/memory.max": "max\n",
+		"/sys/fs/cgroup/memory.max":            "1073741824\n",
+	})), "v2, own namespace, process in a child cgroup")
+	require.Equal(t, int64(2<<30), containerMemoryLimit(files(map[string]string{
+		"/proc/self/cgroup": "0::/room.slice/room.service\n",
+		"/sys/fs/cgroup/room.slice/room.service/memory.max": "max\n",
+		"/sys/fs/cgroup/room.slice/memory.max":              "2147483648\n",
+	})), "v2, limited slice, unlimited unit")
+	require.Equal(t, int64(256<<20), containerMemoryLimit(files(map[string]string{
+		"/proc/self/cgroup": "0::/room.slice/room.service\n",
+		"/sys/fs/cgroup/room.slice/room.service/memory.max": "4294967296\n",
+		"/sys/fs/cgroup/room.slice/memory.max":              "268435456\n",
+	})), "v2, a parent's lower limit")
+	require.Equal(t, int64(512<<20), containerMemoryLimit(files(map[string]string{
+		"/proc/self/cgroup": "4:memory:/kubepods/pod1/abc\n",
+		"/sys/fs/cgroup/memory/kubepods/pod1/abc/memory.limit_in_bytes": "9223372036854771712\n",
+		"/sys/fs/cgroup/memory/kubepods/pod1/memory.limit_in_bytes":     "536870912\n",
+	})), "v1, the pod's limit")
+}
+
+func TestCgroupMemoryPaths(t *testing.T) {
+	read := func(string) ([]byte, error) { return []byte("0::/a/b\n4:memory:/c\n2:cpu:/d\n"), nil }
+	require.Equal(t, []string{
+		"/sys/fs/cgroup/a/b/memory.max", "/sys/fs/cgroup/a/memory.max", "/sys/fs/cgroup/memory.max",
+		"/sys/fs/cgroup/memory/c/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+	}, cgroupMemoryPaths(read))
 }
 
 func TestAccordCacheBytes(t *testing.T) {
