@@ -466,8 +466,11 @@ func (d *decoder) txn() *Txn {
 			d.varint()
 			d.varint()
 		}
+		if d.err != nil {
+			return t // corrupt: the record is discarded
+		}
 		enc := before[:len(before)-len(d.b)]
-		if l := lookupRanges(enc); d.err == nil && l != nil {
+		if l := lookupRanges(enc); l != nil {
 			t.Ranges = l
 		} else {
 			d.b = before
