@@ -56,6 +56,9 @@ type EndpointState struct {
 	// native port (Cassandra's RPC_READY): clients are told of a node
 	// that joined, or came back up, only once it does.
 	Serving bool `json:",omitempty"`
+	// AccordHostIDs reports that the node knows Accord nodes by host id
+	// (older versions knew them by address).
+	AccordHostIDs bool `json:",omitempty"`
 }
 
 func (s *EndpointState) newer(o *EndpointState) bool {

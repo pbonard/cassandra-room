@@ -286,7 +286,7 @@ func (n *Node) executeAtReplicas(ctx context.Context, id TxnID, txn *Txn, deps D
 // transaction: privileged where its coordinator is a replica.
 func (n *Node) fastQuorumOf(id TxnID) func(*Shard) int {
 	return func(s *Shard) int {
-		if id.Privileged && slices.Contains(s.Nodes, id.Node) {
+		if id.Privileged && slices.Contains(s.Nodes, n.coordinator(id)) {
 			return s.privilegedFastQuorum()
 		}
 		return s.fastQuorum()
@@ -966,7 +966,7 @@ func (n *Node) recover(ctx context.Context, id TxnID, txn *Txn, keys []Key) erro
 			}
 		}
 	}
-	if r := oks[id.Node]; id.Privileged && r != nil {
+	if r := oks[n.coordinator(id)]; id.Privileged && r != nil {
 		// The privileged coordinator answered without having decided: it
 		// promised our ballot, so it can no longer take the fast path.
 		rejects = true
@@ -1799,7 +1799,7 @@ func (n *Node) readOrder(nodes []NodeID) []NodeID {
 // coordinator is known to be down (Config.Alive), as then nobody else is
 // completing it. Recoveries still back off and wait for the home shard.
 func (n *Node) stallAfter(id TxnID, after time.Duration) time.Duration {
-	if n.alive(id.Node) {
+	if n.alive(n.coordinator(id)) {
 		return after
 	}
 	return max(after/10, n.cfg.ProgressInterval)

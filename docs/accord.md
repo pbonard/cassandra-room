@@ -784,6 +784,28 @@ once below the durability sync-point bound.
 
 `internal/db/accord.go` connects the protocol to the database:
 
+- **Node ids** (`accord_ids.go`): Accord knows a node by its host id, as
+  Cassandra's knows it by its `NodeId` (`AccordTopology.tcmIdToAccord`),
+  and a message goes to the node's current address, looked up when it is
+  sent (`AccordEndpointMapper`): the latest start the node gossips, else
+  the metadata's. A message received is from the node gossiping at the
+  address it came from. A node restarted at another address (a recreated
+  pod's new IP) is still the replica the topologies of the epochs before
+  name. With addresses for ids, as before, those epochs named its old
+  address alone where it was the only replica; every transaction, and the
+  sync point that would synchronise them, must reach a quorum of each epoch
+  since the last one synchronised, and no transaction ever committed
+  again. Transaction ids from then still carry addresses (in the journal,
+  and from nodes of that version during a rolling upgrade):
+  `Config.Canonical` maps each to the node that had the address at the
+  transaction's epoch, from an address history kept from the metadata log
+  at startup and each metadata installed. A privileged transaction's
+  coordinator must be recognised among its replicas for a recovery to
+  judge its fast path with the quorum it was decided with, which a node of
+  the older version cannot for an id of the new form: nodes gossip
+  `AccordHostIDs`, and the privileged coordinator path is used only while
+  every node of the metadata that has not left does.
+
 - **Every table** runs its conditional statements (and conditional
   batches), its LOGGED batches spanning several partitions, and SERIAL
   reads on Accord: Paxos was removed, and there is no batchlog. A logged
